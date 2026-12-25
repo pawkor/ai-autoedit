@@ -83,12 +83,13 @@ def _parse_ts(s: str) -> float | None:
     return parse_creation_time(s)
 
 
-def extract_gps_track(mp4_path: Path, exiftool: str = "exiftool") -> list[dict]:
+def extract_gps_track(mp4_path: Path, exiftool: str = "exiftool") -> list[dict] | None:
     """
     Extract GPS track from a single MP4 using exiftool -ee.
     Returns list of dicts: {ts, lat, lon, alt, speed_kmh, turn_deg_s}
     sorted by ts. Deduplicates by second (Insta360 stores ~10 entries/s at 60fps).
-    Returns [] if no GPS or exiftool not available.
+    Returns [] if the file has no GPS, None if it could not be read (timeout,
+    exiftool error). Raises FileNotFoundError when exiftool is not installed.
     """
     try:
         r = subprocess.run(
@@ -96,11 +97,10 @@ def extract_gps_track(mp4_path: Path, exiftool: str = "exiftool") -> list[dict]:
              "-gpsaltitude", str(mp4_path)],
             capture_output=True, text=True, timeout=180,
         )
-    except FileNotFoundError:
-        return []   # exiftool not installed
     except subprocess.TimeoutExpired:
-        print(f"  GPS: exiftool timeout on {mp4_path.name}", file=sys.stderr)
-        return []
+        return None
+    if r.returncode != 0:
+        return None
 
     # Collect GPS fields as parallel lists — handles both interleaved (Insta360)
     # and grouped (Ace Pro 2: all timestamps first, then all lats, etc.) output.
@@ -256,66 +256,97 @@ def gps_excitement_series(
 
 _VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".mts", ".m2ts"}
 
+_CACHE_FORMAT = 2
+
+
+def _load_cache(path: Path) -> dict:
+    """{"files": {rel_path: entry}}, or {"legacy": {stem: track}} for the old
+    format, which listed only files with GPS."""
+    try:
+        data = json.loads(path.read_text())
+        if data.get("format") == _CACHE_FORMAT:
+            return data
+        # Tracks older than the alt_change_ms field have to be read again.
+        return {"legacy": {stem: t for stem, t in data.items()
+                           if t and "alt_change_ms" in t[-1]}}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
 def build_gps_index(
     work_dir: Path,
     exiftool: str = "exiftool",
     rebuild: bool = False,
+    log=print,
 ) -> dict[str, list[dict]]:
     """
-    Extract GPS tracks from all source MP4 files in work_dir.
-    Caches result to _autoframe/gps_index.json.
-    Returns {source_stem: [track_points]}.
+    GPS tracks of all source MP4 files in work_dir: {source_stem: [track_points]}.
+    _autoframe/gps_index.json remembers every checked file (size, mtime, track;
+    an empty track = no GPS), so only new and changed files are read. Files
+    exiftool failed on are not remembered and get retried next time.
     """
     auto_dir   = work_dir / "_autoframe"
     cache_path = auto_dir / "gps_index.json"
-
-    if not rebuild and cache_path.exists():
-        try:
-            data = json.loads(cache_path.read_text())
-            # Invalidate cache if it predates alt_change_ms field
-            _sample = next((v[1] for v in data.values() if len(v) > 1), None)
-            if _sample and "alt_change_ms" not in _sample:
-                print("  GPS index: cache outdated (no alt_change_ms) — rebuilding")
-            else:
-                total = sum(len(v) for v in data.values())
-                print(f"  GPS index: loaded {total} samples from cache ({len(data)} files)")
-                return data
-        except Exception:
-            pass
 
     mp4_files = [
         f for f in sorted(work_dir.rglob("*"))
         if f.suffix.lower() in _VIDEO_EXT
         and "_autoframe" not in f.parts
+        and f.is_file()
         and not f.name.lower().endswith(".lrv")
         and not f.stem.endswith("_preview")
         and not any(seg in f.stem for seg in ("-md_v", "-v0", "-v1", "-v2", "-v3", "-v4", "-v5"))
     ]
-    if not mp4_files:
-        return {}
 
-    print(f"  GPS index: extracting from {len(mp4_files)} source files…")
-    index: dict[str, list[dict]] = {}
-    found = 0
-    for mp4 in mp4_files:
-        track = extract_gps_track(mp4, exiftool=exiftool)
-        if track:
-            index[mp4.stem] = track
-            found += 1
-            print(f"    ✓ {mp4.name}: {len(track)} samples  "
-                  f"speed max {max(p['speed_kmh'] for p in track):.0f} km/h")
+    cache = {} if rebuild else _load_cache(cache_path)
+    known = cache.get("files", {})
+    legacy = cache.get("legacy", {})
+    files: dict[str, dict] = {}
+    todo: list[tuple[str, Path, dict]] = []
+    for f in mp4_files:
+        rel = str(f.relative_to(work_dir))
+        st = f.stat()
+        sig = {"size": st.st_size, "mtime": st.st_mtime_ns}
+        entry = known.get(rel)
+        if entry and all(entry.get(k) == v for k, v in sig.items()):
+            files[rel] = entry
+        elif f.stem in legacy:
+            files[rel] = {**sig, "track": legacy[f.stem]}
         else:
-            print(f"    – {mp4.name}: no GPS")
+            todo.append((rel, f, sig))
 
-    if found == 0:
-        print("  GPS index: no GPS data found — skipping annotation")
+    if todo:
+        log(f"  GPS index: reading {len(todo)} new or changed file(s), "
+            f"{len(files)} already checked")
+    failed = 0
+    for n, (rel, f, sig) in enumerate(todo, 1):
+        try:
+            track = extract_gps_track(f, exiftool=exiftool)
+        except FileNotFoundError:
+            failed = len(todo) - n + 1
+            log(f"  GPS index: {exiftool} not found")
+            break
+        if track is None:
+            failed += 1
+            log(f"    [{n}/{len(todo)}] ! {f.name}: exiftool failed")
+            continue
+        files[rel] = {**sig, "track": track}
+        log(f"    [{n}/{len(todo)}] {f.name}: " + (
+            f"{len(track)} samples  speed max {max(p['speed_kmh'] for p in track):.0f} km/h"
+            if track else "no GPS"))
+    if failed:
+        log(f"  GPS index: {failed} file(s) not checked — will retry on the next run")
+
+    if files != known:
         auto_dir.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text("{}")
-        return {}
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"format": _CACHE_FORMAT, "files": files},
+                                  separators=(",", ":")))
+        tmp.replace(cache_path)
 
-    auto_dir.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(index, separators=(",", ":")))
-    print(f"  GPS index: saved {sum(len(v) for v in index.values())} samples → {cache_path.name}")
+    index = {Path(rel).stem: e["track"] for rel, e in files.items() if e["track"]}
+    log(f"  GPS index: {sum(len(t) for t in index.values())} samples, "
+        f"GPS in {len(index)} of {len(files)} files")
     return index
 
 

@@ -560,6 +560,34 @@ async def apply_postprocess(
 
 import csv as _csv_mod
 
+def _read_scene_times(csv_dir: Path) -> dict[str, tuple[float, float]]:
+    """{scene: (start, length)} in seconds from scenedetect's *-Scenes.csv."""
+    times: dict[str, tuple[float, float]] = {}
+    for csv_f in csv_dir.glob("*-Scenes.csv"):
+        stem = csv_f.stem[:-len("-Scenes")]
+        try:
+            df = pd.read_csv(csv_f)
+            if "Scene Number" not in df.columns:
+                df = pd.read_csv(csv_f, skiprows=1)
+            for _, row in df.iterrows():
+                times[f"{stem}-scene-{int(row['Scene Number']):03d}"] = (
+                    round(float(row["Start Time (seconds)"]), 3),
+                    round(float(row["Length (seconds)"]), 2))
+        except Exception:
+            continue
+    return times
+
+
+def _write_scene_offsets(scores_csv: Path, times: dict[str, tuple[float, float]]) -> None:
+    """Set offset_sec of the scenes in times; other rows (photos, 360) keep theirs."""
+    if not scores_csv.exists():
+        return
+    df = pd.read_csv(scores_csv)
+    starts = df["scene"].map(lambda s: times.get(s, (None,))[0]).astype(float)
+    df["offset_sec"] = starts.fillna(df["offset_sec"]) if "offset_sec" in df.columns else starts
+    df.to_csv(scores_csv, index=False)
+
+
 def _back_cam_sources(cam_src_csv: Path, main_cam: str) -> set[str]:
     """Return set of source stems that belong to non-main cameras."""
     if not main_cam or not cam_src_csv.exists():
@@ -922,9 +950,15 @@ async def run(params: dict, work_dir: Path,
         from gps_index import build_gps_index
         _gps_exiftool = cp.get("paths", "exiftool", fallback="exiftool")
         yield "  GPS: scanning source files…"
-        _gps_index = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: build_gps_index(work_dir, exiftool=_gps_exiftool)
-        )
+        _loop = asyncio.get_running_loop()
+        _gps_log: asyncio.Queue = asyncio.Queue()
+        _gps_task = _loop.run_in_executor(None, lambda: build_gps_index(
+            work_dir, exiftool=_gps_exiftool,
+            log=lambda m: _loop.call_soon_threadsafe(_gps_log.put_nowait, m)))
+        _gps_task.add_done_callback(lambda _: _gps_log.put_nowait(None))
+        while (_line := await _gps_log.get()) is not None:
+            yield _line
+        _gps_index = await _gps_task
         if not _gps_index:
             yield "  GPS: no GPS data found"
         _gps_detected = any(_pt.get("speed_kmh", 0) > 0
@@ -1477,22 +1511,12 @@ async def run(params: dict, work_dir: Path,
     # available for motion analysis" (confirmed on two separate projects,
     # 2026-10-10). scenedetect's own per-source Scenes.csv already has each
     # scene's "Length (seconds)" — no ffprobe needed, just collect it here.
+    _scene_times = {}
     if not clip_first and scene_files:
-        _dur_cache_tr: dict = {}
-        for _csvf in (auto_dir / "csv").glob("*-Scenes.csv"):
-            _stem = _csvf.stem[:-len("-Scenes")]
-            try:
-                _sdf = pd.read_csv(_csvf)
-                if "Scene Number" not in _sdf.columns:
-                    _sdf = pd.read_csv(_csvf, skiprows=1)
-                for _, _srow in _sdf.iterrows():
-                    _snum = int(_srow["Scene Number"])
-                    _dur_cache_tr[f"{_stem}-scene-{_snum:03d}.mp4"] = round(
-                        float(_srow["Length (seconds)"]), 2)
-            except Exception:
-                continue
-        if _dur_cache_tr:
-            (auto_dir / "duration_cache.json").write_text(json.dumps(_dur_cache_tr))
+        _scene_times = _read_scene_times(auto_dir / "csv")
+        if _scene_times:
+            (auto_dir / "duration_cache.json").write_text(json.dumps(
+                {f"{_sc}.mp4": _len for _sc, (_, _len) in _scene_times.items()}))
 
     # ── [3b] Validate autocut clips, re-encode corrupt ones ──────────────────
     yield ""
@@ -2052,6 +2076,11 @@ async def run(params: dict, work_dir: Path,
     for _old_ph in (auto_dir / "autocut").glob("*-photo-*.mp4"):
         if _old_ph.stem not in _keep_photo_names:
             _old_ph.unlink(missing_ok=True)
+
+    # Traditional scenes: position in the source file (clip_scan writes its own)
+    if _scene_times:
+        for _csv_path in (scores_csv, auto_dir / "scene_scores_allcam.csv"):
+            _write_scene_offsets(_csv_path, _scene_times)
 
     # ── GPS annotation (optional, additive — skipped silently if no GPS data) ──
     if _gps_index:

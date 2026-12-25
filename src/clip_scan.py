@@ -193,6 +193,17 @@ class _FrameDS(Dataset):
         return img, str(p), ok
 
 
+def _release_gpu_cache() -> None:
+    """Hand PyTorch's cached memory back before NVENC needs it: on an 8 GB card
+    the cache of a default-size batch leaves the encoder without memory."""
+    if DEVICE != "cuda":
+        return
+    before = torch.cuda.memory_reserved()
+    torch.cuda.empty_cache()
+    print(f"    GPU memory held by PyTorch: {before >> 20} → "
+          f"{torch.cuda.memory_reserved() >> 20} MiB")
+
+
 def _score_frames(frame_paths: list[Path]) -> list[float]:
     """Score a list of frame paths. Returns float list same length."""
     _ensure_model()
@@ -380,6 +391,14 @@ _NVENC_CQ     = str(_cfg.getint("video", "x264_crf", fallback=15))
 _NVENC_PRESET = "p4"
 
 
+_failed_clips = 0
+
+
+def _report_failed_clips() -> None:
+    if _failed_clips:
+        print(f"! {_failed_clips} clip(s) failed to extract in this scan", flush=True)
+
+
 def _extract_clip(src: Path, start: float, duration: float, out: Path) -> bool:
     """Extract clip from source, re-encode to H264 (NVENC) for uniform codec
     in concat. Returns True only if ffmpeg exited 0 AND the output file
@@ -402,6 +421,8 @@ def _extract_clip(src: Path, start: float, duration: float, out: Path) -> bool:
     r = subprocess.run(cmd, capture_output=True)
     ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
     if not ok:
+        global _failed_clips
+        _failed_clips += 1
         out.unlink(missing_ok=True)
         print(f"  ! clip extraction failed for {out.name} (rc={r.returncode}): "
               f"{r.stderr.decode(errors='replace').strip()[-300:]}", flush=True)
@@ -550,6 +571,7 @@ if CLIP_SCAN_PHASE == "reextract":
             _w.writerows(_rows)
     print("  offset_sec refreshed in score CSVs")
     print(f"\nRe-extracted: {len(all_clips)} clips with dur={CLIP_DUR_SEC}s")
+    _report_failed_clips()
     sys.exit(0)
 
 
@@ -754,6 +776,7 @@ if CLIP_SCAN_PHASE == "all":
             raw_scores = _score_frames(frame_paths)
             elapsed = time.time() - t0
             print(f"    Scored {len(raw_scores)} frames in {elapsed:.1f}s")
+            _release_gpu_cache()
 
             # Save raw scores for future reselect
             _timestamps = [sampled_frame_ts(i, INTERVAL_SEC, dur) for i in range(len(raw_scores))]
@@ -1035,6 +1058,8 @@ if all_clips:
     print(f"\nTop 10:")
     for c in main_clips_sorted[:10]:
         print(f"  {c['scene']:50s} {c['score']:.4f}")
+    _report_failed_clips()
 else:
     print("No clips extracted.")
+    _report_failed_clips()
     sys.exit(1)
