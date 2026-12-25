@@ -4,7 +4,7 @@
 let _jobId       = null;
 let _frames      = [];     // [{scene, score, duration, path}]
 let _timeline    = [];     // [{scene, duration, clip_score, frame_url, energy}]
-let _overrides   = {};     // {scene: 'ban'}
+let _overrides   = {};     // {scene: 'ban' | 'ban-new' | 'include'}
 let _removedScenes = new Set(); // dragged from timeline to pool — dashed red, not yet banned
 let _pinnedTrack = null;   // music file path (set by modern_music.js)
 let _browseRoot  = '';     // stripped from work_dir paths for display
@@ -69,10 +69,10 @@ function _saveTimeline(jobId) {
   _saveTlTimer = setTimeout(_flushTlSave, 1500);
 }
 function _loadTimeline(job) {
+  _overrides = job?.params?.manual_overrides || {};
   const tl = job?.params?.manual_timeline;
   if (Array.isArray(tl) && tl.length > 0) {
     _timeline  = tl;
-    _overrides = job.params.manual_overrides || {};
     return true;
   }
   return false;
@@ -392,6 +392,16 @@ function toggleBan(scene) {
   renderPool();
 }
 
+// Include and ban share one slot in _overrides, so setting one clears the other.
+function toggleInclude(scene) {
+  if (_overrides[scene] === 'include') delete _overrides[scene];
+  else _overrides[scene] = 'include';
+  _removedScenes.delete(scene);
+  _hidePoolCtx();
+  _saveTimeline(_jobId);
+  renderPool();
+}
+
 function _fmtPos(sec) {
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
@@ -401,7 +411,8 @@ function _makeThumb(scene, frameUrl, score, isBanned, isBannedNew, isRemoved, is
   const div = document.createElement('div');
   const banCls = isBannedNew ? ' banned banned-new' : (isBanned ? ' banned' : '');
   const tlCls  = isInTl && !isBanned ? ' in-timeline' : '';
-  div.className = `m-thumb ${scoreClass(score)}${banCls}${isRemoved ? ' removed' : ''}${tlCls}`;
+  const isIncluded = _overrides[scene] === 'include';
+  div.className = `m-thumb ${scoreClass(score)}${banCls}${isRemoved ? ' removed' : ''}${tlCls}${isIncluded ? ' included' : ''}`;
   div.dataset.scene = scene;
   div.draggable = true;
   const scoreLabel = score >= 0.85 ? 'High score (≥0.85) — green border'
@@ -420,9 +431,17 @@ function _makeThumb(scene, frameUrl, score, isBanned, isBannedNew, isRemoved, is
       <img src="/api/file?path=${encodeURIComponent(frameUrl)}" loading="lazy" draggable="false">
       <span class="m-thumb-score">${score.toFixed(3)}</span>
       ${posHtml}
+      <button type="button" class="m-thumb-star" aria-pressed="${isIncluded}">${isIncluded ? '★' : '☆'}</button>
     </div>
     <div class="m-thumb-label"></div>`;
   div.querySelector('.m-thumb-label').textContent = scene;
+  const star = div.querySelector('.m-thumb-star');
+  const label = _tm(isIncluded ? 'm.include_remove' : 'm.include_add');
+  star.title = `${label}\n${_tm('m.tip_include')}`;
+  star.setAttribute('aria-label', label);
+  star.addEventListener('click', e => { e.stopPropagation(); toggleInclude(scene); });
+  // Keep the long-press drag of the thumbnail from arming under the button.
+  star.addEventListener('touchstart', e => e.stopPropagation(), { passive: true });
   return div;
 }
 
@@ -542,6 +561,12 @@ function _showPoolCtx(e, scene) {
   const label = document.getElementById('m-pool-ctx-label');
   if (!menu) return;
   if (label) label.textContent = _sourceStem(scene);
+  const inc = document.getElementById('m-pool-ctx-include');
+  if (inc) {
+    inc.textContent = _tm(_overrides[scene] === 'include' ? 'm.include_remove' : 'm.include_add');
+    inc.title = _tm('m.tip_include');
+    inc.onclick = () => toggleInclude(scene);
+  }
   menu.style.display = 'block';
   const x = Math.min(e.clientX, window.innerWidth  - menu.offsetWidth  - 8);
   const y = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 8);

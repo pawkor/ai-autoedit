@@ -1089,3 +1089,175 @@ class TestMatchIncluded:
         clips[0]["duration"] = 4.0        # the include only fits slot 1
         edit = match_clips(sched, clips, included={"A-clip-001"})
         assert [e["scene"] for e in edit] == ["C-clip-001", "A-clip-001"]
+
+
+# ── gps_index.json: incremental index ────────────────────────────────────────
+
+class TestGpsIndexCache:
+    @pytest.fixture
+    def proj(self, tmp_path, monkeypatch):
+        import gps_index
+        (tmp_path / "cam").mkdir()
+        self.root, self.reads, self.result = tmp_path, [], {}
+        def fake(path, exiftool="exiftool"):
+            self.reads.append(path.stem)
+            res = self.result.get(path.stem, [])
+            if isinstance(res, Exception):
+                raise res
+            return res
+        monkeypatch.setattr(gps_index, "extract_gps_track", fake)
+        return self
+
+    def add(self, name, content=b"x"):
+        (self.root / "cam" / f"{name}.mp4").write_bytes(content)
+
+    def build(self):
+        from gps_index import build_gps_index
+        self.reads.clear()
+        self.lines = []
+        return build_gps_index(self.root, log=self.lines.append)
+
+    def test_only_new_and_changed_files_are_read(self, proj):
+        proj.result["a"] = _gps_track([50.0] * 3)
+        proj.add("a"); proj.add("b")
+        assert set(proj.build()) == {"a"}
+        assert proj.reads == ["a", "b"]
+        assert set(proj.build()) == {"a"} and proj.reads == []     # "no GPS" remembered
+        proj.add("c"); proj.add("b", b"longer")
+        proj.result["b"] = _gps_track([50.0] * 3)
+        assert set(proj.build()) == {"a", "b"}
+        assert proj.reads == ["b", "c"]
+        assert any("[2/2] c.mp4" in l for l in proj.lines)
+
+    def test_deleted_files_leave_the_index(self, proj):
+        proj.result.update(a=_gps_track([50.0]), b=_gps_track([50.0]))
+        proj.add("a"); proj.add("b"); proj.build()
+        (proj.root / "cam" / "a.mp4").unlink()
+        assert set(proj.build()) == {"b"} and proj.reads == []
+
+    @pytest.mark.parametrize("failure", [None, FileNotFoundError()])
+    def test_failed_read_is_retried(self, proj, failure):
+        proj.result["a"] = failure
+        proj.add("a")
+        assert proj.build() == {}
+        assert any("retry" in l for l in proj.lines)
+        proj.result["a"] = _gps_track([50.0])
+        assert set(proj.build()) == {"a"} and proj.reads == ["a"]
+
+    def test_old_format_keeps_tracks_and_checks_the_rest_once(self, proj):
+        import json
+        old = _gps_track([50.0] * 3)
+        (proj.root / "_autoframe").mkdir()
+        (proj.root / "_autoframe" / "gps_index.json").write_text(
+            json.dumps({"a": old, "gone": old}))
+        proj.add("a"); proj.add("b")
+        assert proj.build() == {"a": old} and proj.reads == ["b"]
+        assert proj.build() == {"a": old} and proj.reads == []
+
+    @pytest.mark.parametrize("effect,expected", [
+        ({"returncode": 1, "stdout": ""}, None),
+        ({"returncode": 0, "stdout": ""}, []),
+        ("timeout", None),
+    ])
+    def test_exiftool_failure_is_not_missing_gps(self, monkeypatch, effect, expected):
+        import subprocess
+        import gps_index
+        def run(cmd, **_):
+            if effect == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 180)
+            return type("R", (), effect)()
+        monkeypatch.setattr(gps_index.subprocess, "run", run)
+        assert gps_index.extract_gps_track(Path("a.mp4")) == expected
+
+
+# ── Film length vs music length ──────────────────────────────────────────────
+
+class TestFilmLength:
+    CARD, LEN = 3.0, 90.0
+
+    @pytest.mark.parametrize("photos", [0, 3])
+    @pytest.mark.parametrize("mode", ["segments", "section", "peaks"])
+    @pytest.mark.parametrize("first_beat", [0.0, 9.0])
+    def test_film_ends_with_the_music(self, tmp_path, monkeypatch, mode, photos, first_beat):
+        import json
+        music = _music(n=int((self.LEN - first_beat) / 0.5))
+        music["duration"] = self.LEN
+        music["beat_times"] = [first_beat + t for t in music["beat_times"]]
+        music["segments"] = [{"start": 0.0, "end": self.LEN, "energy": 0.5}]
+        if mode == "peaks":
+            fps = 22050 / 512
+            env = [0.0] * int(self.LEN * fps)
+            for t in range(int(first_beat) + 1, int(self.LEN), 2):
+                env[int(t * fps)] = 1.0
+            music["onset_env_perc"] = env
+        cfg = "beats_auto = true" if mode == "peaks" else f"beats_method = {mode}"
+        p = _Project(tmp_path, monkeypatch, music=music, config=(
+            f"[music_driven]\ndedup_similarity = 0\n{cfg}\n"
+            f"[intro_outro]\nduration = {self.CARD}\n"))
+        paths = [tmp_path / f"p{i}.jpg" for i in range(photos)]
+        for f in paths:
+            f.write_bytes(b"x")
+        (p.auto / "photo_selection.json").write_text(
+            json.dumps({"photos": [str(f) for f in paths]}))
+        seq = p.run()
+        music_ss = json.loads((p.auto / "preview_sequence.json").read_text())["music_ss"]
+        assert sum(s.get("type") == "photo" for s in seq) == photos
+        film = 2 * self.CARD + sum(s["duration"] for s in seq)
+        rounding = 0.005 * len(seq) + 0.01
+        assert film <= self.LEN - music_ss + rounding
+        assert film >= self.LEN - music_ss - 1.5 - rounding      # tail-fill threshold
+
+
+# ── Traditional scenes: offset_sec from Scenes.csv ───────────────────────────
+
+class TestSceneOffsets:
+    HEAD = "Scene Number,Start Time (seconds),End Time (seconds),Length (seconds)\n"
+
+    def test_offsets_written_before_gps_and_other_rows_kept(self, tmp_path):
+        import csv
+        from gps_index import annotate_scores_csv
+        from pipeline import _read_scene_times, _write_scene_offsets
+        (tmp_path / "a-Scenes.csv").write_text(self.HEAD + "1,0.0,10.0,10.0\n2,10.0,25.5,15.5\n")
+        # scenedetect may put a timecode list above the header
+        (tmp_path / "b-Scenes.csv").write_text(
+            "Timecode List:,00:00:05.000\n" + self.HEAD + "1,0.0,5.0,5.0\n2,5.0,9.0,4.0\n")
+        times = _read_scene_times(tmp_path)
+        assert times["a-scene-002"] == (10.0, 15.5) and times["b-scene-002"] == (5.0, 4.0)
+
+        scores = tmp_path / "scene_scores.csv"
+        scores.write_text("scene,score,offset_sec\na-scene-001,0.1,\na-scene-002,0.2,\n"
+                          "b-scene-002,0.3,\nx-photo-001,1.0,0.0\nv-clip-001,0.4,77.0\n")
+        _write_scene_offsets(scores, times)
+        _write_scene_offsets(scores, times)                      # idempotent
+        _write_scene_offsets(tmp_path / "absent.csv", times)
+        rows = {r["scene"]: r for r in csv.DictReader(scores.open())}
+        assert {s: float(r["offset_sec"]) for s, r in rows.items()} == {
+            "a-scene-001": 0.0, "a-scene-002": 10.0, "b-scene-002": 5.0,
+            "x-photo-001": 0.0, "v-clip-001": 77.0}
+
+        annotate_scores_csv(scores, tmp_path, {"a": _gps_track([10.0] * 10 + [80.0] * 20)})
+        rows = {r["scene"]: r for r in csv.DictReader(scores.open())}
+        assert float(rows["a-scene-002"]["gps_speed_max"]) == 80.0
+
+    def test_column_added_when_missing(self, tmp_path):
+        import csv
+        from pipeline import _write_scene_offsets
+        scores = tmp_path / "scene_scores.csv"
+        scores.write_text("scene,score\na-scene-002,0.2\n")
+        _write_scene_offsets(scores, {"a-scene-002": (10.0, 5.0)})
+        assert float(next(csv.DictReader(scores.open()))["offset_sec"]) == 10.0
+
+
+class TestOverridesEndpoint:
+    def test_put_updates_params_and_file(self, tmp_path, monkeypatch):
+        import asyncio
+        import json
+        from webapp.routers import jobs as rj
+        saved = []
+        job = type("J", (), {"params": {}, "auto_dir": lambda s: tmp_path / "_autoframe",
+                             "save": lambda s: saved.append(dict(s.params))})()
+        monkeypatch.setitem(rj.jobs, "t", job)
+        asyncio.run(rj.put_overrides("t", {"a": "include"}))
+        assert job.params["manual_overrides"] == {"a": "include"} and saved
+        assert json.loads((tmp_path / "_autoframe" / "manual_overrides.json").read_text()) == {
+            "a": "include"}

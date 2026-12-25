@@ -11,6 +11,7 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }
   --green-hi: #22c55e; --green-mid: #4ade80; --yellow: #facc15;
   --blue: #3b82f6; --blue-dark: #1d4ed8; --purple: #a855f7;
   --red: #ef4444;
+  --accent: #6366f1; /* UI_STANDARDS.md */
   --font: system-ui, -apple-system, sans-serif;
 }
 [data-theme="light"] {
@@ -157,6 +158,13 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
                  overflow-x: auto; overflow-y: hidden; }
 .m-thumb.removed .m-thumb-img { border: 2px dashed var(--red); }
 .m-thumb.in-timeline .m-thumb-img { opacity: .55; }
+.m-thumb.included .m-thumb-img { border: 2px solid var(--accent); }
+.m-thumb-star { position: absolute; top: 0; left: 0; z-index: 2; width: 24px; height: 24px;
+                display: flex; align-items: center; justify-content: center; padding: 0;
+                border: 0; border-radius: 0 0 4px 0; background: rgba(0,0,0,.7); color: #fff;
+                font-size: 14px; line-height: 1; cursor: pointer; }
+.m-thumb-star:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+.m-thumb.included .m-thumb-star { background: var(--accent); }
 .m-thumb.in-timeline::after { content: '▶'; position: absolute; top: 3px; right: 5px; font-size: 9px; color: #60a5fa; pointer-events: none; }
 .m-thumb-pos { position: absolute; top: 3px; right: 3px; background: rgba(59,130,246,.85);
                color: #fff; font-size: 8px; font-weight: 700; padding: 1px 4px;
@@ -549,6 +557,8 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
     grid-template-columns: repeat(2, minmax(0, 1fr));
     --tile-min: 0px;
   }
+
+  .m-thumb-star { width: 40px; height: 40px; font-size: 20px; }
 
   /* Sections: hide via JS tab switching */
   #m-pool.mobile-hidden      { display: none; }

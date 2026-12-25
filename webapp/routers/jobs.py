@@ -2467,6 +2467,9 @@ async def put_overrides(job_id: str, data: dict):
     p = job.auto_dir() / "manual_overrides.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data))
+    # Build and Render rewrite the file from params.
+    job.params["manual_overrides"] = data
+    job.save()
     return {"ok": True}
 
 
