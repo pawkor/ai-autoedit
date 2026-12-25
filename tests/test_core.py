@@ -1563,3 +1563,320 @@ class TestMarksAcrossRuns:
         assert job.params["manual_overrides"] == moved
         assert bool(job.marks_at) == (exit_code == 0) == (
             not (self.auto / "scene_positions.json").exists())
+
+
+# ── Scan parameters from footage and track length ────────────────────────────
+
+class TestSuggestClipParams:
+    @pytest.mark.parametrize("footage,music,want", [
+        (8273, 321.4, (17, 3, 6)),
+        (8273, 0, (23, 4, 7)),           # no track → 240 s
+        (300, 240, (10, 2, 6)),          # lower limits
+        (40000, 200, (60, 4, 12)),       # upper limits
+    ])
+    def test_formula(self, footage, music, want):
+        from webapp.routers.jobs import _clip_params
+        got = _clip_params(footage, music)
+        assert (got["min_gap"], got["interval"], got["clip_dur"]) == want
+
+    def _suggest(self, tmp_path, monkeypatch, params, by_dir=None):
+        import asyncio
+        from webapp.routers import jobs as rj
+        secs = {"a1.mp4": 1000, "a2.mp4": 2000, "b1.mp4": 2500, "c1.mp4": 9000,
+                "out.mp4": 300, "song.mp3": 200}
+        for rel in ("a/a1.mp4", "a/a2.mp4", "b/b1.mp4", "c/c1.mp4", "out.mp4", "song.mp3",
+                    "_autoframe/x.mp4"):
+            (tmp_path / rel).parent.mkdir(exist_ok=True)
+            (tmp_path / rel).write_bytes(b"x")
+        class Proc:
+            def __init__(self, name):
+                self.name = name
+            async def communicate(self):
+                return b'{"format":{"duration":"%d"}}' % secs[self.name], b""
+        async def spawn(*cmd, **_):
+            return Proc(Path(cmd[-1]).name)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        params = {"work_dir": str(tmp_path), **params}
+        if by_dir is None:
+            return asyncio.run(rj._suggest_clip_params(tmp_path, params))
+        job = type("J", (), {"params": params})()
+        monkeypatch.setattr(rj, "jobs", {"t": job})
+        monkeypatch.setattr(rj, "in_browse_root", lambda p: True)
+        return asyncio.run(rj.suggest_clip_params_by_dir(str(tmp_path), by_dir))
+
+    def test_longest_camera_counts_and_no_trim_does_not(self, tmp_path, monkeypatch):
+        got = self._suggest(tmp_path, monkeypatch, {
+            "cameras": ["a", "b", "c"], "cam_no_trim": {"c": 1, "a": 0},
+            "selected_track": str(tmp_path / "song.mp3")})
+        assert got == {"total_sec": 3000, "min_gap": 10, "interval": 2, "clip_dur": 6}
+
+    def test_without_configured_cameras_every_directory_is_one(self, tmp_path, monkeypatch):
+        assert self._suggest(tmp_path, monkeypatch, {})["total_sec"] == 9000
+
+    def test_form_cameras_win_over_saved_ones(self, tmp_path, monkeypatch):
+        saved = {"cameras": ["a"], "cam_no_trim": {"b": 1},
+                 "selected_track": str(tmp_path / "song.mp3")}
+        assert self._suggest(tmp_path, monkeypatch, saved, "b,c")["min_gap"] == 30
+        assert self._suggest(tmp_path, monkeypatch, saved, "")["total_sec"] == 3000
+
+
+class TestLowPool:
+    def _low(self, p):
+        import json
+        p.run()
+        return json.loads((p.auto / "preview_sequence.json").read_text()).get("low_pool")
+
+    def test_warns_below_two_clips_per_slot(self, tmp_path, monkeypatch, capsys):
+        p = _Project(tmp_path, monkeypatch, n=40)
+        low = self._low(p)
+        assert low["clips"] == 40 and low["slots"] > 20
+        assert "Lower Min gap" in capsys.readouterr().out
+
+    def test_clips_outside_the_capped_pool_count(self, tmp_path, monkeypatch):
+        # The pool stops at 2 per slot, so one static clip in it is not a shortage.
+        p = _Project(tmp_path, monkeypatch, n=300)
+        p.motion["S0-clip-000"] = 0.0
+        assert self._low(p) is None
+        for s in list(p.rows)[30:]:
+            p.motion[s] = 0.0
+        assert self._low(p) is not None
+
+
+# ── Photo slots ──────────────────────────────────────────────────────────────
+
+def _slots(*cuts):
+    return [{"start": a, "end": b, "duration": b - a, "energy": 0.5, "n_beats": 4}
+            for a, b in zip(cuts, cuts[1:])]
+
+
+class TestPlacePhotos:
+    BEATS = [i * 0.5 for i in range(121)]
+
+    def place(self, slots, n, energy=lambda a, b: 0.5, points=None, min_slot=0.8):
+        from music_driven import place_photos
+        return place_photos(slots, [f"/p/{i}.jpg" for i in range(n)],
+                            points or self.BEATS, energy, min_slot)
+
+    def check(self, base, out, points):
+        assert out[0]["start"] == base[0]["start"] and out[-1]["end"] == base[-1]["end"]
+        kinds = [s.get("type") == "photo" for s in out]
+        assert not kinds[0] and not kinds[-1]
+        assert not any(a and b for a, b in zip(kinds, kinds[1:]))
+        old_cuts = {s["start"] for s in base}
+        for i, s in enumerate(out):
+            assert s["duration"] == pytest.approx(s["end"] - s["start"])
+            if i:
+                assert s["start"] == out[i - 1]["end"]
+            if kinds[i]:
+                assert 2.0 <= s["duration"] <= 3.5
+                assert s["start"] in points and s["end"] in points
+            else:
+                assert s["duration"] >= 0.8
+                assert s["start"] in old_cuts or kinds[i - 1]
+
+    def test_calmest_place_in_every_part(self):
+        base = _slots(*range(0, 61, 2))
+        calm = (8.0, 25.0, 47.0)
+        out, skipped = self.place(
+            base, 3, lambda a, b: min(abs((a + b) / 2 - c) for c in calm))
+        self.check(base, out, self.BEATS)
+        photos = [s for s in out if s.get("type") == "photo"]
+        assert not skipped and [s["path"] for s in photos] == ["/p/0.jpg", "/p/1.jpg", "/p/2.jpg"]
+        for s, c in zip(photos, calm):
+            assert abs((s["start"] + s["end"]) / 2 - c) <= 0.5
+
+    def test_other_cuts_stay(self):
+        base = _slots(*range(0, 61, 2))
+        out, _ = self.place(base, 1, lambda a, b: abs(a - 21.0))
+        cuts = {s["start"] for s in out}
+        assert {s["start"] for s in base} - cuts == {22}      # the one under the photo
+        assert cuts - {s["start"] for s in base} == {21.0, 23.0}
+
+    def test_ideal_length_when_it_fits(self):
+        out, _ = self.place(_slots(*range(0, 61, 5)), 1)
+        assert [s["duration"] for s in out if s.get("type") == "photo"] == [2.5]
+
+    def test_neighbours_keep_the_minimum(self):
+        # 1.4 s slots on a 0.7 s grid: a 0.7 s remainder is below the 0.8 s minimum.
+        beats = [round(i * 0.7, 3) for i in range(41)]
+        base = _slots(*beats[::2])
+        out, skipped = self.place(base, 2, lambda a, b: a, points=beats)
+        assert not skipped
+        self.check(base, out, beats)
+
+    def test_many_photos_never_touch_and_missing_room_is_logged(self):
+        base = _slots(*range(0, 21, 2))
+        out, skipped = self.place(base, 9)
+        self.check(base, out, self.BEATS)
+        placed = [s["path"] for s in out if s.get("type") == "photo"]
+        assert placed == sorted(placed) and len(placed) + len(skipped) == 9
+        assert skipped and all(".jpg" in line for line in skipped)
+
+    def test_peaks_mode_uses_cut_points(self):
+        base = _slots(0, 1.7, 4.0, 5.1, 6.3, 9.0, 10.2, 12.9, 14.0)
+        points = [s["start"] for s in base] + [14.0]
+        out, _ = self.place(base, 1, points=points)
+        self.check(base, out, points)
+        assert {s["start"] for s in out} <= set(points)
+
+    def test_no_photos_no_change(self):
+        base = _slots(0, 2, 4)
+        assert self.place(base, 0) == (base, [])
+
+    @pytest.mark.parametrize("n", [130, 12])
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_film_keeps_length_and_order(self, tmp_path, monkeypatch, dry_run, n):
+        import json
+        p = _Project(tmp_path, monkeypatch, n=n)
+        plain = p.run(dry_run=dry_run, top_percent=1.0)
+        paths = [tmp_path / f"p{i}.jpg" for i in range(4)]
+        for f in paths:
+            f.write_bytes(b"x")
+        (p.auto / "photo_selection.json").write_text(
+            json.dumps({"photos": [str(f) for f in paths]}))
+        seq = p.run(dry_run=dry_run, top_percent=1.0)
+        photos = [s for s in seq if s.get("type") == "photo"]
+        assert [s["path"] for s in photos] == [str(f) for f in paths]
+        assert not {seq[0].get("type"), seq[-1].get("type")} & {"photo"}
+        clips = [s["scene"] for s in seq if s.get("type") != "photo"]
+        assert len(clips) == len(set(clips))
+        t = 0.0
+        for s in seq:
+            assert s["music_start"] == pytest.approx(t, abs=0.1)
+            t += s["duration"]
+        if n == 130:
+            assert t == pytest.approx(sum(s["duration"] for s in plain), abs=0.2)
+        else:                                  # too few clips: shorter film, no reuse
+            assert len(clips) <= n
+
+
+# ── Chronology ───────────────────────────────────────────────────────────────
+
+class TestChronology:
+    DAY = 86400.0
+
+    def test_apple_date_wins_over_export_date(self):
+        from media_probe import epoch_from_tags, parse_creation_time
+        export = {"creation_time": "2026-09-27T12:47:12.000000Z"}
+        apple = {"com.apple.quicktime.creationdate": "2026-07-23T12:41:19+02:00"}
+        assert epoch_from_tags({**export, **apple}) == parse_creation_time("2026-07-23T10:41:19Z")
+        assert epoch_from_tags({**export, "com.apple.quicktime.creationdate": "?"}) == \
+            epoch_from_tags(export) == parse_creation_time("2026-09-27T12:47:12Z")
+        assert epoch_from_tags({}) is None
+
+    def test_main_session(self):
+        from music_driven import main_session
+        dur = {"a": 10, "b": 10, "x": 50, "y": 50}.get
+        day = self.DAY
+        assert main_session({}, dur) == set()
+        assert main_session({"a": 0, "b": day, "x": 2 * day, "y": 3 * day}, dur) == {"a", "b", "x", "y"}
+        assert main_session({"a": 0, "b": 10, "x": 90 * day}, dur) == {"a", "b"}
+        assert main_session({"a": 0, "b": 10, "x": 90 * day, "y": 90 * day + 5}, dur) == {"x", "y"}
+
+    def test_outlier_has_no_place_on_the_time_axis(self, tmp_path, monkeypatch, capsys):
+        import media_probe
+        import music_driven
+        cap = {}
+        real = music_driven.match_clips
+        def spy(schedule, clips, **kw):
+            cap.update(clips=clips, **kw)
+            return real(schedule, clips, **kw)
+        monkeypatch.setattr(music_driven, "match_clips", spy)
+        p = _Project(tmp_path, monkeypatch)
+        starts = {f"S{i}": 1.79e9 + i * 600 for i in range(10)}
+        starts["S9"] += 60 * self.DAY
+        (tmp_path / "cam").mkdir()
+        for s in starts:
+            (tmp_path / "cam" / f"{s}.mov").write_bytes(b"x")
+        monkeypatch.setattr(media_probe, "creation_epoch", lambda f, _p: starts[f.stem])
+        seq = p.run()
+        norm = {c["scene"]: c["clip_time_norm"] for c in cap["clips"]}
+        out = {k: v for k, v in norm.items() if k.startswith("S9")}
+        rest = [v for k, v in norm.items() if k not in out]
+        assert out and set(out.values()) == {None}
+        assert min(rest) == 0.0 and max(rest) == 1.0
+        assert cap["adjacent_gap_sec"] == pytest.approx(720)     # 600 s × 1.2
+        assert any(s["scene"].startswith("S9") for s in seq)
+        assert "S9.mov" in capsys.readouterr().out
+
+
+# ── One Build Timeline per project ───────────────────────────────────────────
+
+class TestBuildLock:
+    @pytest.fixture
+    def build(self, tmp_path, monkeypatch):
+        import asyncio
+        from webapp.routers import jobs as rj
+        self.job = type("J", (), {"log": [], "params": {}})()
+        monkeypatch.setattr(rj, "jobs", {"t": self.job})
+        self.gate, self.stopped, self.gone = asyncio.Event(), [], False
+        async def inner(_):
+            try:
+                await self.gate.wait()
+                if self.fail:
+                    raise self.fail
+                return {"sequence": []}
+            except asyncio.CancelledError:
+                self.stopped.append(True)
+                raise
+        self.fail = None
+        monkeypatch.setattr(rj, "_preview_sequence_inner", inner)
+        messages = [{"type": "http.request"}]
+        async def receive():
+            if messages:
+                return messages.pop()
+            if not self.gone:
+                await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+        req = type("R", (), {"receive": staticmethod(receive)})()
+        return lambda: rj.preview_sequence("t", req)
+
+    def test_second_request_gets_409(self, build):
+        import asyncio
+        from fastapi import HTTPException
+        async def go():
+            first = asyncio.create_task(build())
+            await asyncio.sleep(0)
+            with pytest.raises(HTTPException) as e:
+                await build()
+            assert e.value.status_code == 409 and "already running" in e.value.detail
+            self.gate.set()
+            assert await first == {"sequence": []}
+            assert await build() == {"sequence": []}           # free again
+        asyncio.run(go())
+
+    def test_released_after_error(self, build):
+        import asyncio
+        from fastapi import HTTPException
+        self.fail = HTTPException(504, "timed out")
+        self.gate.set()
+        async def go():
+            for _ in range(2):
+                with pytest.raises(HTTPException) as e:
+                    await build()
+                assert e.value.status_code == 504
+        asyncio.run(go())
+        assert not self.job._timeline_building
+
+    def test_closed_page_stops_the_build(self, build):
+        import asyncio
+        from fastapi import HTTPException
+        self.gone = True
+        with pytest.raises(HTTPException):
+            asyncio.run(build())
+        assert self.stopped == [True] and not self.job._timeline_building
+
+
+class TestOfflineTokenizer:
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_known_missing_config_is_not_asked_for(self, monkeypatch, missing):
+        import huggingface_hub
+        import open_clip
+        import hf_policy
+        monkeypatch.setattr(open_clip, "get_model_config", lambda n: (
+            {"text_cfg": {"hf_tokenizer_name": "org/repo"}} if n == "sig" else {"text_cfg": {}}))
+        monkeypatch.setattr(open_clip, "get_tokenizer", lambda n, **kw: (n, sorted(kw)))
+        monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
+                            lambda *_: huggingface_hub._CACHED_NO_EXIST if missing else None)
+        assert hf_policy.get_tokenizer("sig") == ("sig", ["config"] if missing else [])
+        assert hf_policy.get_tokenizer("ViT-L-14") == ("ViT-L-14", [])

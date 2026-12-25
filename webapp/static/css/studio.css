@@ -105,6 +105,7 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
                     padding: 6px 12px; background: var(--bg1); border-bottom: 1px solid var(--border); }
 .m-section-title { font-size: 10px; font-weight: 700; letter-spacing: .06em; color: var(--text); }
 .m-section-meta { font-size: 10px; color: var(--muted); }
+#m-timeline-warn { color: var(--yellow); }
 .m-label { display: block; font-size: 10px; font-weight: 600; color: var(--sub);
            text-transform: uppercase; letter-spacing: .05em; margin-bottom: 3px; }
 .m-badge { font-size: 9px; font-weight: 700; letter-spacing: .05em; padding: 1px 5px;

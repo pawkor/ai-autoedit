@@ -267,14 +267,15 @@ def gps_excitement_series(
 
 def _probe_times(path: Path, ffprobe: str) -> dict | None:
     """{"created": epoch or None, "duration": seconds}, None if unreadable."""
+    from media_probe import TIME_TAGS, epoch_from_tags
     try:
         r = subprocess.run(
             [ffprobe, "-v", "quiet", "-show_entries",
-             "format=duration:format_tags=creation_time", "-of", "json", str(path)],
+             f"format=duration:{TIME_TAGS}", "-of", "json", str(path)],
             capture_output=True, text=True, timeout=30,
         )
         fmt = json.loads(r.stdout)["format"]
-        return {"created": _parse_ts(fmt.get("tags", {}).get("creation_time", "")),
+        return {"created": epoch_from_tags(fmt.get("tags", {})),
                 "duration": float(fmt["duration"])}
     except (subprocess.SubprocessError, OSError, ValueError, KeyError):
         return None

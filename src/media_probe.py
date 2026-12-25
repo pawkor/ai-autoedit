@@ -46,6 +46,17 @@ def parse_creation_time(ts: str):
     return None
 
 
+TIME_TAGS = "format_tags=creation_time,com.apple.quicktime.creationdate"
+
+
+def epoch_from_tags(tags: dict):
+    """Recording time from ffprobe TIME_TAGS, epoch or None. An exported iPhone
+    video keeps the real date only in the Apple field; its creation_time is the
+    export date."""
+    return (parse_creation_time(tags.get("com.apple.quicktime.creationdate", ""))
+            or parse_creation_time(tags.get("creation_time", "")))
+
+
 def sampled_frame_ts(i: int, interval: float, dur: float) -> float:
     """Source time of the i-th (0-based) frame produced by ffmpeg `fps=1/N`:
     the filter returns the frame from the MIDDLE of each interval."""
@@ -169,17 +180,16 @@ def save_motion_cache(cache_path: Path, cache: dict, valid_scenes: set | None = 
 
 def creation_epoch(path: Path, ffprobe: str = "ffprobe",
                    timeout: float = 10.0):
-    """format_tags.creation_time of a media file → epoch float, or None.
+    """Recording time from the metadata of a media file → epoch float, or None.
     No filesystem-mtime fallback here: per CLAUDE.md, metadata is the only
     trusted time source — callers wanting a fallback must opt in loudly."""
     try:
         r = subprocess.run(
             [ffprobe, "-v", "quiet",
-             "-show_entries", "format_tags=creation_time",
+             "-show_entries", TIME_TAGS,
              "-of", "json", str(path)],
             capture_output=True, text=True, timeout=timeout)
-        tags = (json.loads(r.stdout or "{}").get("format", {})
-                .get("tags") or {})
-        return parse_creation_time(tags.get("creation_time", ""))
+        return epoch_from_tags(json.loads(r.stdout or "{}").get("format", {})
+                               .get("tags") or {})
     except Exception:
         return None

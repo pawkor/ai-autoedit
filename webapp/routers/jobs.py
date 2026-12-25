@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import pandas as pd
-from fastapi import APIRouter, HTTPException, Query, Body
+from fastapi import APIRouter, HTTPException, Query, Body, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -1185,9 +1185,35 @@ async def render_short(job_id: str, data: dict = Body(default={})):
 
 
 @router.post("/api/jobs/{job_id}/preview-sequence")
-async def preview_sequence(job_id: str):
-    """Run music_driven --dry-run → return preview_sequence.json content."""
-    return await _preview_sequence_inner(job_id)
+async def preview_sequence(job_id: str, request: Request):
+    """Run music_driven --dry-run → return preview_sequence.json content.
+    One at a time per job: they all write the same file."""
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(404)
+    if getattr(job, "_timeline_building", False):
+        raise HTTPException(409, "Build Timeline is already running for this project")
+    job._timeline_building = True
+
+    async def _client_gone():
+        # request.is_disconnected() never reports True behind http middlewares.
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    task = asyncio.create_task(_preview_sequence_inner(job_id))
+    gone = asyncio.create_task(_client_gone())
+    try:
+        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            # Nobody is left to receive the result: a reloaded page starts over.
+            job.log.append("Build Timeline stopped: the page was closed or reloaded")
+            raise HTTPException(499, "Client closed the request")
+        return task.result()
+    finally:
+        task.cancel()
+        gone.cancel()
+        await asyncio.gather(task, gone, return_exceptions=True)
+        job._timeline_building = False
 
 
 async def _preview_sequence_inner(job_id: str):
@@ -1266,6 +1292,7 @@ async def _preview_sequence_inner(job_id: str):
     cmd += ["--top-percent", str(top_pct)]
 
     _build_lines: list[str] = []
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1316,7 +1343,7 @@ async def _preview_sequence_inner(job_id: str):
         # Client disconnect / shutdown / decode error — the dry-run subprocess
         # (own session, may have ffprobe children) must not be orphaned, and
         # the follow-socket needs a terminal status.
-        if proc.returncode is None:
+        if proc is not None and proc.returncode is None:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             except Exception:
@@ -2701,24 +2728,8 @@ async def detect_cam_offsets(job_id: str, data: dict = Body(default={})):
         )
         if not files:
             return None
-        first = files[0]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                ffprobe, "-v", "quiet", "-print_format", "json",
-                "-show_entries", "format_tags=creation_time",
-                str(first),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-            out, _ = await proc.communicate()
-            info = json.loads(out)
-            ct_str = info.get("format", {}).get("tags", {}).get("creation_time", "")
-            if not ct_str:
-                return None
-            from datetime import datetime
-            ct = datetime.fromisoformat(ct_str.replace("Z", "+00:00"))
-            return ct.timestamp()
-        except Exception:
-            return None
+        import media_probe
+        return await asyncio.to_thread(media_probe.creation_epoch, files[0], ffprobe)
 
     times: dict[str, float | None] = {}
     for cam in cameras:
@@ -3200,105 +3211,86 @@ async def get_photos(job_id: str):
     return {"photos": result}
 
 
+def _clip_params(footage_sec: float, music_sec: float) -> dict:
+    """Scan parameters that give about 3 clips per ~2 s slot of the track."""
+    slots = (music_sec or 240.0) / 2
+    def whole(x: float, lo: int, hi: int) -> int:
+        return min(hi, max(lo, int(x + 0.5)))
+    min_gap = whole(footage_sec / (3 * slots), 10, 60)
+    return {"min_gap": min_gap, "interval": whole(min_gap / 6, 2, 4),
+            "clip_dur": whole(min_gap * 0.3, 6, 12)}
+
+
+async def _suggest_clip_params(work_dir: Path, params: dict) -> dict:
+    """Based on the camera with the most footage: shots of one moment exclude
+    each other across cameras, and no-trim cameras are not scanned for clips."""
+    from media_probe import VIDEO_EXTS
+    _gcfg = configparser.ConfigParser()
+    _gcfg.read(str(APP_DIR / "config.ini"))
+    ffprobe_bin = _gcfg.get("paths", "ffprobe", fallback="ffprobe")
+
+    async def _duration(f: Path) -> float:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffprobe_bin, "-v", "quiet", "-print_format", "json",
+                "-show_entries", "format=duration",
+                str(f),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await proc.communicate()
+            return float(json.loads(out).get("format", {}).get("duration", 0))
+        except Exception:
+            return 0.0
+
+    no_trim = {c.lower() for c, v in (params.get("cam_no_trim") or {}).items() if v}
+    cameras = params.get("cameras") or []
+    cameras = [c for c in cameras if c.lower() not in no_trim] or cameras
+
+    def _camera(f: Path) -> str | None:
+        rel = f.relative_to(work_dir)
+        if cameras:
+            return next((c for c in cameras if rel.is_relative_to(c)), None)
+        return rel.parts[0] if len(rel.parts) > 1 else ""
+
+    files = [(cam, f) for f in work_dir.rglob("*")
+             if f.suffix.lower() in VIDEO_EXTS and "_autoframe" not in f.parts
+             and (cam := _camera(f)) is not None]
+    if not files:
+        raise HTTPException(422, "No video files found in work_dir")
+    totals: dict[str, float] = {}
+    for (cam, _), dur in zip(files, await asyncio.gather(*[_duration(f) for _, f in files])):
+        totals[cam] = totals.get(cam, 0.0) + dur
+    total_sec = max(totals.values())
+    if total_sec <= 0:
+        raise HTTPException(422, "Could not read durations from video files")
+
+    track = Path(_expand_path(params.get("selected_track") or params.get("music_file") or "") or "/")
+    music_sec = await _duration(track) if track.is_file() else 0.0
+    return {**_clip_params(total_sec, music_sec), "total_sec": round(total_sec)}
+
+
 @router.get("/api/jobs/{job_id}/suggest-clip-params")
 async def suggest_clip_params(job_id: str):
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(404)
-
-    work_dir = job.work_dir()
-    VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".mts", ".m2ts", ".ts"}
-    _gcfg = configparser.ConfigParser()
-    _gcfg.read(str(APP_DIR / "config.ini"))
-    ffprobe_bin = _gcfg.get("paths", "ffprobe", fallback="ffprobe")
-
-    async def _duration(f: Path) -> float:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                ffprobe_bin, "-v", "quiet", "-print_format", "json",
-                "-show_entries", "format=duration",
-                str(f),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-            out, _ = await proc.communicate()
-            info = json.loads(out)
-            return float(info.get("format", {}).get("duration", 0))
-        except Exception:
-            return 0.0
-
-    video_files = [
-        f for f in work_dir.rglob("*")
-        if f.suffix.lower() in VIDEO_EXT and "_autoframe" not in f.parts
-    ]
-    if not video_files:
-        raise HTTPException(422, "No video files found in work_dir")
-
-    durations = await asyncio.gather(*[_duration(f) for f in video_files])
-    total_sec = sum(durations)
-    if total_sec <= 0:
-        raise HTTPException(422, "Could not read durations from video files")
-
-    clip_dur = min(12, max(6, round(total_sec / 180)))
-    min_gap  = min(120, max(20, round(total_sec / 30 / 5) * 5))
-    interval = max(3, clip_dur // 3)
-
-    return {
-        "clip_dur":  clip_dur,
-        "interval":  interval,
-        "min_gap":   min_gap,
-        "total_sec": round(total_sec),
-    }
+    return await _suggest_clip_params(job.work_dir(), job.params)
 
 
 @router.get("/api/suggest-clip-params")
-async def suggest_clip_params_by_dir(work_dir: str = Query(...)):
+async def suggest_clip_params_by_dir(work_dir: str = Query(...), cameras: str = Query("")):
+    """cameras: comma-separated, as set in the form (without no-trim ones)."""
     wd = Path(work_dir).resolve()
     if not in_browse_root(wd):
         raise HTTPException(400, f"Directory outside browse root: {wd}")
     if not wd.is_dir():
         raise HTTPException(404, "Directory not found")
-
-    VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".mts", ".m2ts", ".ts"}
-    _gcfg = configparser.ConfigParser()
-    _gcfg.read(str(APP_DIR / "config.ini"))
-    ffprobe_bin = _gcfg.get("paths", "ffprobe", fallback="ffprobe")
-
-    async def _duration(f: Path) -> float:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                ffprobe_bin, "-v", "quiet", "-print_format", "json",
-                "-show_entries", "format=duration",
-                str(f),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-            out, _ = await proc.communicate()
-            info = json.loads(out)
-            return float(info.get("format", {}).get("duration", 0))
-        except Exception:
-            return 0.0
-
-    video_files = [
-        f for f in wd.rglob("*")
-        if f.suffix.lower() in VIDEO_EXT and "_autoframe" not in f.parts
-    ]
-    if not video_files:
-        raise HTTPException(422, "No video files found in directory")
-
-    durations = await asyncio.gather(*[_duration(f) for f in video_files])
-    total_sec = sum(durations)
-    if total_sec <= 0:
-        raise HTTPException(422, "Could not read durations from video files")
-
-    clip_dur = min(12, max(6, round(total_sec / 180)))
-    min_gap  = min(120, max(20, round(total_sec / 30 / 5) * 5))
-    interval = max(3, clip_dur // 3)
-
-    return {
-        "clip_dur":  clip_dur,
-        "interval":  interval,
-        "min_gap":   min_gap,
-        "total_sec": round(total_sec),
-    }
+    job = next((j for j in jobs.values()
+                if Path(j.params.get("work_dir") or "/").resolve() == wd), None)
+    params = dict(job.params) if job else read_job_config(wd)
+    if cameras:
+        params.update(cameras=cameras.split(","), cam_no_trim={})
+    return await _suggest_clip_params(wd, params)
 
 
 @router.delete("/api/jobs/{job_id}/result-file")

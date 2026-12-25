@@ -1340,10 +1340,7 @@ def match_clips(schedule: list[dict], clips: list[dict],
     # High #1). Recompute cumulatively from the actual assigned durations —
     # identical to the existing saved-sequence recompute below, and a no-op
     # when nothing was trimmed (schedule starts are already cumulative).
-    _t_run = 0.0
-    for _e in edit:
-        _e["music_start"] = round(_t_run, 3)
-        _t_run += float(_e["duration"])
+    _set_music_starts(edit)
 
     covered = sum(e["duration"] for e in edit)
     unique  = len({e["scene"] for e in edit})
@@ -1599,31 +1596,99 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
     print(f"{_ts()}  → {output.name}  ({video_dur:.1f}s  {len(trimmed)} shots)")
 
 
-# ── Photo slot insertion ──────────────────────────────────────────────────────
+# ── Photo slots ───────────────────────────────────────────────────────────────
 
-def _insert_photos(edit: list[dict], photo_paths: list[str]) -> list[dict]:
-    """Evenly distribute photo stills through the edit list and recalculate music_start."""
-    if not photo_paths or not edit:
-        return edit
-    n = len(edit)
-    result = list(edit)
-    positions = [int((i + 1) * n / (len(photo_paths) + 1)) for i in range(len(photo_paths))]
-    for pos, path in sorted(zip(positions, photo_paths), key=lambda x: x[0], reverse=True):
-        result.insert(pos, {
-            "type":       "photo",
-            "path":       path,
-            "duration":   2.5,
-            "energy":     0.5,
-            "clip_score": 1.0,
-            "music_start": 0.0,
-            "scene":      f"photo_{pos}",
-        })
+_PHOTO_SEC = (2.0, 2.5, 3.5)   # min, ideal, max
+
+
+def _carve(slots: list[dict], a: float, b: float, min_slot: float) -> list[dict] | None:
+    """Slots with a photo at a..b, or None if it does not fit there. Slots inside
+    disappear, the ones at the edges get shorter, all other cuts stay."""
+    eps = 1e-3
+    before = [s for s in slots if s["end"] <= a + eps]
+    after  = [s for s in slots if s["start"] >= b - eps]
+    under  = slots[len(before):len(slots) - len(after)]
+    if any(s.get("type") == "photo" for s in under):
+        return None
+    left, right = (under[0]["start"] < a - eps, under[-1]["end"] > b + eps) if under else (False, False)
+    if left and right and len(under) == 1:
+        return None
+    if left:
+        before.append({**under[0], "end": a, "duration": a - under[0]["start"]})
+    if right:
+        after.insert(0, {**under[-1], "start": b, "duration": under[-1]["end"] - b})
+    if (not before or not after
+            or before[-1].get("type") == "photo" or after[0].get("type") == "photo"
+            or (left and before[-1]["duration"] < min_slot - eps)
+            or (right and after[0]["duration"] < min_slot - eps)):
+        return None
+    a, b = before[-1]["end"], after[0]["start"]
+    return before + [{"type": "photo", "start": a, "end": b, "duration": b - a}] + after
+
+
+def place_photos(schedule: list[dict], photo_paths: list[str], points: list[float],
+                 energy_at, min_slot: float) -> tuple[list[dict], list[str]]:
+    """
+    Give every photo a slot in the music: one in each of N equal parts of the
+    film, at the calmest place. The film keeps its length and its other cuts.
+    points: allowed photo edges (beats, or cut points in peaks mode).
+    energy_at(start, end): how loud the music is there.
+    Returns (schedule with "photo" slots, log lines about photos left out).
+    """
+    if not photo_paths or not schedule:
+        return schedule, []
+    lo_sec, ideal, hi_sec = _PHOTO_SEC
+    t0, total = schedule[0]["start"], schedule[-1]["end"] - schedule[0]["start"]
+    slots, skipped, eps = list(schedule), [], 1e-3
+    for k, path in enumerate(photo_paths):
+        lo = t0 + total * k / len(photo_paths)
+        hi = t0 + total * (k + 1) / len(photo_paths)
+        pts = [p for p in points if lo - eps <= p <= hi + eps]
+        best = None
+        for i, a in enumerate(pts):
+            ends = sorted((b for b in pts[i + 1:] if lo_sec - eps <= b - a <= hi_sec + eps),
+                          key=lambda b: abs(b - a - ideal))
+            for b in ends:
+                carved = _carve(slots, a, b, min_slot)
+                if carved:
+                    energy = energy_at(a, b)
+                    rank = (round(energy, 4), abs((a + b) / 2 - (lo + hi) / 2))
+                    if best is None or rank < best[0]:
+                        best = (rank, carved, energy)
+                    break
+        if best is None:
+            skipped.append(f"  ! Photo skipped: {Path(path).name} — no room between "
+                           f"{lo - t0:.0f}s and {hi - t0:.0f}s of the film")
+            continue
+        slots = best[1]
+        photo = next(s for s in slots if s.get("type") == "photo" and "path" not in s)
+        photo.update(path=path, energy=best[2])
+    return slots, skipped
+
+
+def _set_music_starts(edit: list[dict]) -> None:
+    """Clips play back to back, so each one starts where the previous ends."""
     t = 0.0
-    for slot in result:
+    for slot in edit:
         slot["music_start"] = round(t, 3)
-        t += slot["duration"]
-    return result
+        t += float(slot.get("duration", 0))
 
+
+def main_session(starts: dict[str, float], duration_of, max_gap: float = 86400.0) -> set[str]:
+    """Sources recorded together: split where the gap between recordings exceeds
+    max_gap and keep the group with the most files (tie: the most footage)."""
+    groups: list[list[str]] = []
+    for name in sorted(starts, key=starts.get):
+        if groups and starts[name] - starts[groups[-1][-1]] <= max_gap:
+            groups[-1].append(name)
+        else:
+            groups.append([name])
+    if not groups:
+        return set()
+    size = max(map(len, groups))
+    top = [g for g in groups if len(g) == size]
+    return set(top[0] if len(top) == 1 else
+               max(top, key=lambda g: sum(duration_of(n) for n in g)))
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -1719,10 +1784,7 @@ def assemble(
         # Drag-drop in the UI does not refresh per-slot music_start. Reset them
         # cumulatively from 0 so audio aligns with the rendered video.
         # The beat-aligned track offset is kept separately in music_ss.
-        _t_run = 0.0
-        for slot in edit:
-            slot["music_start"] = round(_t_run, 3)
-            _t_run += float(slot.get("duration", 0))
+        _set_music_starts(edit)
         music_ss = float(seq_data.get("music_ss") or 0.0)
 
         # Cap sequence so that clips + intro + outro <= music length.
@@ -1819,6 +1881,7 @@ def assemble(
                 if "source" in _csr and "camera" in _csr:
                     _src_cam_map[_csr["source"]] = _csr["camera"]
     _src_epoch: dict[str, float] = {}
+    _src_path: dict[str, Path] = {}
     # .insv restricted to the front-lens VID_*_00_* file — it carries the
     # recording's identity; LRV previews and _10_ companions would pollute
     # the cadence/normalisation statistics with duplicate epochs.
@@ -1829,8 +1892,9 @@ def assemble(
         try:
             _ep3 = creation_epoch(_svf, ffprobe)
             if _ep3 is None: continue
-            _cam3 = _src_cam_map.get(_svf.stem, "")
+            _cam3 = _src_cam_map.get(_svf.stem, "") if _src_cam_map else _svf.parent.name
             _src_epoch[_svf.stem] = _ep3 + _src_cam_off.get(_cam3, 0.0)
+            _src_path[_svf.stem] = _svf
         except Exception:
             pass
 
@@ -2087,18 +2151,7 @@ def assemble(
 
     # Reserve intro + outro card time; trim slots that exceed available window.
     _reserve    = _card_dur * 2
-    _photo_reserve = 0.0
-    _photo_sel_file_early = auto_dir / "photo_selection.json"
-    if _photo_sel_file_early.exists():
-        try:
-            _psel_early = _json.loads(_photo_sel_file_early.read_text())
-            _n_photos = len([p for p in _psel_early.get("photos", []) if Path(p).exists()])
-            _photo_reserve = _n_photos * 2.5
-            if _photo_reserve:
-                print(f"  Photos: reserving {_photo_reserve:.1f}s ({_n_photos} × 2.5s) from music window", flush=True)
-        except Exception:
-            pass
-    avail_dur   = music_info["duration"] - music_ss - _reserve - _photo_reserve
+    avail_dur   = music_info["duration"] - music_ss - _reserve
     # Slot times are absolute; after intro sync the first one is not at 0.
     avail_end   = schedule[0]["start"] + avail_dur
     schedule = [s for s in schedule if s["start"] < avail_end]
@@ -2119,6 +2172,32 @@ def assemble(
             })
             t += slot_dur
         print(f"  Tail fill: +{tail_gap:.1f}s  schedule now {len(schedule)} slots")
+
+    # Photos take their slots now; match_clips() fills the remaining ones.
+    _photo_paths: list[str] = []
+    try:
+        _photo_paths = [p for p in _json.loads(
+            (auto_dir / "photo_selection.json").read_text()).get("photos", []) if Path(p).exists()]
+    except FileNotFoundError:
+        pass
+    except Exception as _pe:
+        print(f"  Photos: failed to load selection — {_pe}", flush=True)
+    _loudness = beats["section_energy"] or beats["beat_energy"]
+
+    def _energy_at(a: float, b: float) -> float:
+        i, j = np.searchsorted(beat_times, [a - 1e-3, b - 1e-3])
+        i = min(int(i), len(_loudness) - 1)
+        return float(np.mean(_loudness[i:max(int(j), i + 1)]))
+
+    def _with_photos(base: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
+        """(slots for clips, all slots, log lines about photos left out)"""
+        points = ([x["start"] for x in base] + [base[-1]["end"]]
+                  if _beats_auto and _onset_env_perc else beat_times) if base else []
+        full, skipped = place_photos(base, _photo_paths, points, _energy_at, _min_ultra)
+        return [x for x in full if x.get("type") != "photo"], full, skipped
+
+    _base_schedule = schedule
+    schedule, _full_schedule, _photo_log = _with_photos(_base_schedule)
 
     # Build stem → camera mapping for camera-level diversity in match_clips()
     stem_to_camera: dict[str, str] = {}
@@ -2141,31 +2220,15 @@ def assemble(
         print(f"  Camera map: {len(stem_to_camera)} sources → {_cams}")
 
     # Build stem → normalised creation_time [0, 1] for chronological arc
-    # 0 = first recording of the day, 1 = last recording of the day
-    stem_to_time: dict[str, float] = {}
-    from media_probe import is_time_source as _is_ts2, creation_epoch as _cep2
-    # Read cam_offsets from config (same keys as [cam_offsets] in config.ini)
-    _cam_offsets: dict[str, float] = {}
-    if _cp.has_section("cam_offsets"):
-        for _k, _v in _cp.items("cam_offsets"):
-            try:
-                _cam_offsets[_k] = float(_v)
-            except ValueError:
-                pass
-    for _vf in sorted(work_dir.rglob("*")):
-        if not _is_ts2(_vf):
-            continue
-        if "_autoframe" in _vf.parts:
-            continue
-        try:
-            _epoch = _cep2(_vf, ffprobe)
-            if _epoch is None:
-                continue
-            _cam = stem_to_camera.get(_vf.stem, "")
-            _epoch += _cam_offsets.get(_cam, 0.0)
-            stem_to_time[_vf.stem] = _epoch
-        except Exception:
-            pass
+    # 0 = first recording of the trip, 1 = last. Recordings from another time
+    # stay in the pool, but outside the chronology.
+    _in_chron = main_session(
+        _src_epoch, lambda n: _probe_clip_duration(_src_path[n], ffprobe))
+    for _n in sorted(set(_src_epoch) - _in_chron, key=_src_epoch.get):
+        print(f"  ! Outside the chronology: {_src_path[_n].name} "
+              f"({datetime.fromtimestamp(_src_epoch[_n]):%Y-%m-%d %H:%M}) — "
+              f"more than 24h from the other recordings")
+    stem_to_time = {n: _src_epoch[n] for n in _in_chron}
     if len(stem_to_time) >= 2:
         _t_min   = min(stem_to_time.values())
         _t_max   = max(stem_to_time.values())
@@ -2464,9 +2527,26 @@ def assemble(
         if _post_added:
             print(f"  Post-motion balance: +{_post_added} clips added for camera pattern coverage")
 
+    # Clips to choose from. The pool above stops at 2 per slot, so count the
+    # usable ones left outside it too.
+    _low_pool = None
+    if dry_run:
+        _in_pool = {c["scene"] for c in clips}
+        _avail = len(clips) + sum(
+            1 for k, v in _fallback if k not in _in_pool and v >= _min_clip
+            and not (_min_motion > 1.0
+                     and (_m := motion_cache_lookup(_mcache_dr, k, autocut_dir / f"{k}.mp4"))
+                     and _m["lvl"] < _min_motion))
+        if _avail < 2 * len(schedule):
+            _low_pool = {"clips": _avail, "slots": len(schedule)}
+            print(f"  ! Little to choose from: {_avail} clips for {len(schedule)} slots "
+                  f"({_avail / len(schedule):.1f} per slot). Lower Min gap in Analyze to get more")
+
     if len(clips) < len(schedule):
         print(f"  ⚠ Only {len(clips)} unique clips for {len(schedule)} slots — schedule trimmed (no reuse)")
-        schedule = schedule[:len(clips)]
+        while len(schedule) > len(clips):
+            _base_schedule = _base_schedule[:-1]
+            schedule, _full_schedule, _photo_log = _with_photos(_base_schedule)
 
     # GPS bonus: normalize speed/turn across pool, attach gps_norm to each clip
     _gps_weight = float(_cp.get("scene_selection", "gps_weight", fallback="0.0") or "0.0")
@@ -2510,13 +2590,14 @@ def assemble(
     # Chronology at CLIP granularity: the file-start-based norm gave every
     # clip of one long recording an identical arc position, which is exactly
     # the "session blocks" monotony. Re-derive from actual capture times.
-    _sts = [c["source_start"] for c in clips if c.get("source_start") is not None]
+    _sts = [c["source_start"] for c in clips if _clip_source(c["scene"]) in _in_chron
+            and c.get("source_start") is not None]
     if len(_sts) >= 2 and (max(_sts) - min(_sts)) > 1.0:
         _t_lo = min(_sts)
         _t_span = max(_sts) - _t_lo
         for c in clips:
             _st = c.get("source_start")
-            if _st is not None:
+            if _st is not None and _clip_source(c["scene"]) in _in_chron:
                 c["clip_time_norm"] = (_st - _t_lo) / _t_span
         # A single long recording has no file-level epochs (stem_to_time
         # empty → weight zeroed above), yet per-clip times DO give a valid
@@ -2539,7 +2620,7 @@ def assemble(
         # creation_time + cam offset) — clip-derived starts carry the first
         # clip's in-file offset and distort the statistic.
         import statistics as _stats
-        _file_starts = sorted(_src_epoch.values()) if _src_epoch else []
+        _file_starts = sorted(_src_epoch[n] for n in _in_chron)
         _gaps = [b - a for a, b in zip(_file_starts, _file_starts[1:])
                  if b - a > 1.0]
         if len(_gaps) >= 3:
@@ -2565,17 +2646,17 @@ def assemble(
     if not edit:
         raise RuntimeError("Clip matching produced no edit")
 
-    # Inject selected photos (evenly spaced through timeline)
-    _photo_sel_file = auto_dir / "photo_selection.json"
-    if _photo_sel_file.exists():
-        try:
-            _psel = _json.loads(_photo_sel_file.read_text())
-            _photo_paths = [p for p in _psel.get("photos", []) if Path(p).exists()]
-            if _photo_paths:
-                edit = _insert_photos(edit, _photo_paths)
-                print(f"  Photos: inserted {len(_photo_paths)} stills into timeline", flush=True)
-        except Exception as _pe:
-            print(f"  Photos: failed to load selection — {_pe}", flush=True)
+    if _photo_paths:
+        _clips_it = iter(edit)
+        edit = [{**slot, "clip_score": 1.0, "scene": f"photo_{i}"}
+                if slot.get("type") == "photo" else next(_clips_it)
+                for i, slot in enumerate(_full_schedule)]
+        _set_music_starts(edit)
+        _placed = [e for e in edit if e.get("type") == "photo"]
+        print(f"  Photos: {len(_placed)} of {len(_photo_paths)} placed in calm parts: "
+              + ", ".join(f"{e['music_start']:.0f}s" for e in _placed), flush=True)
+        for _line in _photo_log:
+            print(_line, flush=True)
 
     # 5a. Dry-run: write sequence JSON and exit without encoding
     if dry_run:
@@ -2615,7 +2696,8 @@ def assemble(
         out_json = auto_dir / "preview_sequence.json"
         out_json.write_text(_json.dumps(
             {"sequence": seq, "music": str(music_path),
-             "music_ss": round(music_ss, 3)}, indent=2))
+             "music_ss": round(music_ss, 3),
+             **({"low_pool": _low_pool} if _low_pool else {})}, indent=2))
         print(f"Dry-run complete → {len(seq)} slots → {out_json}")
         return out_json
 

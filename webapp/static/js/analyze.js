@@ -520,16 +520,23 @@ async function analyzeRefreshCams(dir) {
 }
 window.analyzeRefreshCams = analyzeRefreshCams;
 
+// Fills Clip dur / Interval / Min gap for the cameras in the form; no-trim
+// cameras are not scanned for clips.
+async function _fillSuggestedParams(dir) {
+  const cams = [...document.querySelectorAll('#m-analyze-cam-list .m-analyze-cam-row')]
+    .filter(r => !r.querySelector('.m-cam-no-trim')?.checked)
+    .map(r => r.querySelector('select')?.value.trim()).filter(Boolean);
+  const r = await fetch(`/api/suggest-clip-params?work_dir=${encodeURIComponent(dir)}` +
+                        `&cameras=${encodeURIComponent(cams.join(','))}`);
+  const data = r.ok ? await r.json() : null;
+  if (data?.clip_dur == null) return;
+  document.getElementById('m-analyze-clip-dur').value = data.clip_dur;
+  document.getElementById('m-analyze-interval').value = data.interval;
+  document.getElementById('m-analyze-min-gap').value  = data.min_gap;
+}
+
 async function _autoSuggestOnDirSelect(dir, cams) {
-  try {
-    const r = await fetch(`/api/suggest-clip-params?work_dir=${encodeURIComponent(dir)}`);
-    const data = r.ok ? await r.json() : null;
-    if (data?.clip_dur != null) {
-      document.getElementById('m-analyze-clip-dur').value = data.clip_dur;
-      document.getElementById('m-analyze-interval').value = data.interval;
-      document.getElementById('m-analyze-min-gap').value  = data.min_gap;
-    }
-  } catch {}
+  try { await _fillSuggestedParams(dir); } catch {}
   if (cams.length === 2) {
     const patEl = document.getElementById('m-settings-cam-pattern');
     if (patEl && !patEl.value.trim()) patEl.value = 'abab';
@@ -923,13 +930,7 @@ async function suggestClipParams() {
   const orig = btn.textContent;
   btn.textContent = '…';
   try {
-    const r = await fetch(`/api/suggest-clip-params?work_dir=${encodeURIComponent(dir)}`);
-    const data = r.ok ? await r.json() : null;
-    if (data?.clip_dur != null) {
-      document.getElementById('m-analyze-clip-dur').value = data.clip_dur;
-      document.getElementById('m-analyze-interval').value = data.interval;
-      document.getElementById('m-analyze-min-gap').value  = data.min_gap;
-    }
+    await _fillSuggestedParams(dir);
   } catch (e) {
     alert('Could not suggest params: ' + (e?.message || e));
   } finally {

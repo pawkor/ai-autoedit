@@ -75,6 +75,18 @@ function _loadTimeline(job) {
   _overrides = job?.params?.manual_overrides || {};
   const tl = job?.params?.manual_timeline;
   _timeline  = Array.isArray(tl) ? tl : [];
+  _showLowPool(null);
+}
+
+// Set by Build Timeline when there were fewer than 2 clips per slot.
+function _showLowPool(p) {
+  const el = document.getElementById('m-timeline-warn');
+  if (el) el.textContent = p
+    ? _tm('m.low_pool').replace('{clips}', p.clips).replace('{slots}', p.slots) : '';
+}
+
+function _sequenceError(data) {
+  return data?._status === 409 ? _tm('m.build_busy') : (data?._error || 'check server log');
 }
 // A scan may have moved the marks to other scene names: take them from the
 // server and drop the unsaved snapshot, which still has the old names.
@@ -106,7 +118,7 @@ const api = {
       const txt = await r.text().catch(() => '');
       let detail = '';
       try { detail = JSON.parse(txt)?.detail || txt; } catch { detail = txt; }
-      return { _error: detail || `HTTP ${r.status}` };
+      return { _error: detail || `HTTP ${r.status}`, _status: r.status };
     } catch { return null; }
   },
   async patch(url, body = {}) {
@@ -646,7 +658,9 @@ async function rebuildTimeline() {
   // Drop any pending debounced save and wait out an in-flight one — either
   // would restore the old timeline after this PATCH clears it.
   await _cancelTlSave();
+  const prevTimeline = _timeline;
   _timeline = [];
+  _showLowPool(null);
   await api.patch(`/api/jobs/${jobId}/params`, {
     selected_track: _pinnedTrack,
     manual_timeline: null,
@@ -680,7 +694,12 @@ async function rebuildTimeline() {
 
   if (!data?.sequence) {
     const meta = document.getElementById('m-timeline-meta');
-    const msg = data?._error || 'check server log';
+    const msg = _sequenceError(data);
+    if (data?._status === 409) {   // nothing was rebuilt: put the timeline back
+      _timeline = prevTimeline;
+      if (_timeline.length)
+        await api.patch(`/api/jobs/${jobId}/params`, { manual_timeline: _timeline });
+    }
     if (meta) meta.textContent = `failed: ${msg}`;
     alert(`Sequence failed:\n${msg}`);
     return;
@@ -694,6 +713,7 @@ async function rebuildTimeline() {
   _removedScenes.clear();
   _saveTimeline(jobId);
   drawTimeline();
+  _showLowPool(data.low_pool);
   renderPool();
   enableActions(true);
 }
@@ -1460,20 +1480,29 @@ let _previewActive = false;
 
 async function previewTimeline() {
   if (!_jobId) return;
+  // Build empties the timeline while it runs, and an empty one makes this
+  // request a second Build.
+  if (window._timelineBuildBusy) { alert(_tm('m.build_busy')); return; }
+  window._timelineBuildBusy = true;
   _previewActive = true;
   const btn = document.getElementById('m-btn-preview');
   if (btn) { btn.disabled = true; _btnLabelTarget(btn).textContent = _tm('m.busy_seq'); }
 
   // Flush manual timeline to server so preview-sequence uses it instead of dry-run
-  if (_timeline.length > 0) {
-    await api.patch(`/api/jobs/${_jobId}/params`, {
-      manual_timeline: _timeline,
-      manual_overrides: _overrides,
-    });
+  let data;
+  try {
+    if (_timeline.length > 0) {
+      await api.patch(`/api/jobs/${_jobId}/params`, {
+        manual_timeline: _timeline,
+        manual_overrides: _overrides,
+      });
+    }
+    data = await api.post(`/api/jobs/${_jobId}/preview-sequence`);
+  } finally {
+    window._timelineBuildBusy = false;
   }
-  const data = await api.post(`/api/jobs/${_jobId}/preview-sequence`);
   if (btn) { btn.disabled = false; _btnIdle('m-btn-preview'); }
-  if (!data?.sequence?.length) { if (_previewActive) alert('Preview failed:\n' + (data?._error || 'check server log')); return; }
+  if (!data?.sequence?.length) { if (_previewActive) alert('Preview failed:\n' + _sequenceError(data)); return; }
   if (!_timeline.length) _timeline = data.sequence;
   _timelineMusic = data.music || null;
   drawTimeline();

@@ -116,6 +116,7 @@
         <div class="m-section-header">
           <span class="m-section-title" data-i18n="m.timeline">TIMELINE</span>
           <span id="m-timeline-meta" class="m-section-meta"></span>
+          <span id="m-timeline-warn" class="m-section-meta"></span>
         </div>
         <div id="m-timeline">
           <div class="m-track-row">
@@ -396,7 +397,7 @@
                    data-i18n-tip="m.tip_min_gap" data-tip="Minimum time between extracted clips (seconds). Prevents overlapping clips from the same moment.">
               <span data-i18n="m.lbl_min_gap">Min gap</span>
               <input id="m-analyze-min-gap" class="m-input" type="number"
-                     min="5" max="300" step="5" value="30"
+                     min="5" max="300" step="1" value="30"
                      style="width:60px;margin:0 2px">
               <span>s</span>
             </label>
