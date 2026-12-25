@@ -63,6 +63,40 @@ def sampled_frame_ts(i: int, interval: float, dur: float) -> float:
     return min((i + 0.5) * interval, dur)
 
 
+def keyframe_times(path, ffmpeg: str = "ffmpeg") -> list[float]:
+    """Times of the video keyframes, read without decoding. [] on failure."""
+    r = subprocess.run(
+        [ffmpeg, "-v", "error", "-discard", "nokey", "-i", str(path),
+         "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    tb, times = 0.0, []
+    for line in r.stdout.splitlines():
+        if line.startswith("#tb 0:"):
+            num, den = line.split(":")[1].split("/")
+            tb = int(num) / int(den)
+        elif line and line[0] != "#" and "F=0x" not in line:   # F= marks non-keyframes
+            times.append(int(line.split(",")[2]) * tb)
+    return sorted(times)
+
+
+def nearest_keyframes(keys: list[float], interval: float, dur: float) -> list[float] | None:
+    """One keyframe per sampling interval, the closest to its middle. None when
+    keyframes are too sparse for that. Same number of frames as ffmpeg fps=1/N."""
+    if not keys or max(b - a for a, b in zip([0.0, *keys], [*keys, dur])) > interval / 2:
+        return None
+    return [min(keys, key=lambda t: abs(t - (i + 0.5) * interval))
+            for i in range(max(1, int(dur / interval + 0.5)))]
+
+
+def expr_sum(terms: list[str]) -> str:
+    """Sum for the ffmpeg expression parser, which refuses long flat chains."""
+    while len(terms) > 1:
+        terms = [f"({'+'.join(terms[i:i + 8])})" for i in range(0, len(terms), 8)]
+    return terms[0] if terms else "0"
+
+
 def probe_nvenc(ffmpeg: str = "ffmpeg", timeout: float = 15.0) -> tuple[bool, str]:
     """Real NVENC runtime probe: encodes one frame to a null sink.
 

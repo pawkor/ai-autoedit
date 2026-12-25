@@ -60,7 +60,7 @@ import torch
 import open_clip
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
-from media_probe import sampled_frame_ts
+from media_probe import expr_sum, keyframe_times, nearest_keyframes, sampled_frame_ts
 
 # ── Config ────────────────────────────────────────────────────────────────────
 _script_dir = Path(__file__).resolve().parent
@@ -288,7 +288,8 @@ def _pick_peaks(stem: str, raw_scores: list[float], timestamps: list[float],
 
     With GPS the ranking series is per-file 0-1 CLIP + weighted excitement; it
     only decides WHERE the peaks are. SCORE_FLOOR and every stored score stay
-    on the raw CLIP scale. Without GPS both series are the same."""
+    on the raw CLIP scale. Without GPS both series are the same.
+    A file with at least one scored frame always gets a peak."""
     smoothed = _smooth(raw_scores, SMOOTH_WIN)
     ranking = smoothed
     exc = _gps_excitement(stem, timestamps)
@@ -297,7 +298,12 @@ def _pick_peaks(stem: str, raw_scores: list[float], timestamps: list[float],
         span = max(raw_scores) - lo
         norm = [(s - lo) / span if span >= 1e-4 else 0.5 for s in raw_scores]
         ranking = _smooth([c + GPS_PEAK_WEIGHT * g for c, g in zip(norm, exc)], SMOOTH_WIN)
-    return smoothed, ranking, _find_peaks(ranking, min_gap_frames, SCORE_FLOOR, smoothed)
+    peaks = _find_peaks(ranking, min_gap_frames, SCORE_FLOOR, smoothed)
+    if not peaks and ranking:
+        # Low scores only, or a very short file.
+        peaks = [max(range(len(ranking)), key=ranking.__getitem__)]
+        print(f"    No peaks above floor — fallback to best frame (score={smoothed[peaks[0]]:.3f})")
+    return smoothed, ranking, peaks
 
 
 def _clip_window_start(ts: float, file_dur: float) -> float:
@@ -346,12 +352,41 @@ def _hw(src: Path) -> list[str]:
     return ["-hwaccel", "cuda"] if _video_codec(src) == "hevc" else []
 
 
-def _extract_frames_to_dir(src: Path, out_dir: Path, interval: float) -> list[Path]:
+def _extract_keyframes_to_dir(src: Path, out_dir: Path, interval: float,
+                              dur: float) -> tuple[list[Path], list[float]] | None:
+    """One keyframe per interval, decoding nothing else. None when keyframes are
+    too sparse or the decoder did not return every one of them."""
+    times = nearest_keyframes(keyframe_times(src, FFMPEG), interval, dur)
+    if not times:
+        return None
+    wanted = expr_sum([f"between(t,{t - 0.002:.4f},{t + 0.002:.4f})" for t in times])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = out_dir / "select.txt"
+    script.write_text(f"select='{wanted}',scale=trunc(iw/4)*2:trunc(ih/4)*2")
+    r = subprocess.run([
+        FFMPEG, "-y", "-discard", "nokey", "-skip_frame", "nokey", *_hw(src), "-i", str(src),
+        "-filter_script:v", str(script), "-fps_mode", "passthrough",
+        "-q:v", "5", str(out_dir / "%06d.jpg"),
+    ], capture_output=True)
+    frames = sorted(out_dir.glob("*.jpg"))
+    if r.returncode == 0 and len(frames) == len(times):
+        return frames, times
+    for f in frames:
+        f.unlink()
+    return None
+
+
+def _extract_frames_to_dir(src: Path, out_dir: Path, interval: float,
+                           dur: float) -> tuple[list[Path], list[float]]:
     """Extract 1 frame per interval sec → out_dir/000001.jpg, 000002.jpg, …
+    and their times in the file. Uses keyframes only when they are dense enough.
     Returns whatever frames actually landed — a nonzero ffmpeg exit still
     returns the (possibly partial) list rather than raising, so callers must
     decide for themselves whether a short list means "short video" or
     "extraction failed partway"; this logs which it was."""
+    quick = _extract_keyframes_to_dir(src, out_dir, interval, dur)
+    if quick:
+        return quick
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         FFMPEG, "-y", *_hw(src), "-i", str(src),
@@ -364,7 +399,7 @@ def _extract_frames_to_dir(src: Path, out_dir: Path, interval: float) -> list[Pa
         print(f"  ! frame extraction failed for {src.name} (rc={r.returncode}, "
               f"{len(frames)} frame(s) landed before failure): "
               f"{r.stderr.decode(errors='replace').strip()[-300:]}", flush=True)
-    return frames
+    return frames, [sampled_frame_ts(i, interval, dur) for i in range(len(frames))]
 
 
 def _extract_single_frame(src: Path, ts: float, out: Path, file_dur: float) -> bool:
@@ -606,14 +641,6 @@ if CLIP_SCAN_PHASE == "reselect":
         for old in frames_dir.glob(f"{sf.stem}-clip-*_f0.jpg"):
             old.unlink()
         smoothed, _, peak_idxs = _pick_peaks(sf.stem, raw_scores, timestamps, min_gap_frames)
-        if not peak_idxs:
-            print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: no peaks")
-            # Keep the coverage complete: an explicit empty-peaks entry.
-            _peaks_dir.mkdir(parents=True, exist_ok=True)
-            (_peaks_dir / f"{sf.stem}.json").write_text(
-                _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
-                             "interval": INTERVAL_SEC, "peaks": []}))
-            continue
         _peaks_list = []
         file_dur = _probe_duration(sf)
         for i, peak_i in enumerate(peak_idxs, 1):
@@ -720,9 +747,6 @@ if CLIP_SCAN_PHASE == "all":
                     _ts = _rd.get("timestamps", [i * INTERVAL_SEC for i in range(len(_rs))])
                     print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: scores cached — re-picking peaks")
                     _smoothed, _, _peak_idxs = _pick_peaks(sf.stem, _rs, _ts, min_gap_frames)
-                    if not _peak_idxs:
-                        print(f"    No peaks found")
-                        continue
                     cam_clip_n = sum(1 for c in all_clips if c["scene"].startswith(sf.stem + "-clip-"))
                     _peaks_list = []
                     for _old in autocut_dir.glob(f"{sf.stem}-clip-*.mp4"):
@@ -768,7 +792,7 @@ if CLIP_SCAN_PHASE == "all":
 
         with tempfile.TemporaryDirectory(prefix="clip_scan_") as tmp:
             tmp_dir = Path(tmp)
-            frame_paths = _extract_frames_to_dir(sf, tmp_dir, INTERVAL_SEC)
+            frame_paths, _timestamps = _extract_frames_to_dir(sf, tmp_dir, INTERVAL_SEC, dur)
             if not frame_paths:
                 print(f"    WARNING: no frames extracted — skipping")
                 continue
@@ -780,20 +804,13 @@ if CLIP_SCAN_PHASE == "all":
             _release_gpu_cache()
 
             # Save raw scores for future reselect
-            _timestamps = [sampled_frame_ts(i, INTERVAL_SEC, dur) for i in range(len(raw_scores))]
             (_raw_scores_dir / f"{sf.stem}.json").write_text(
                 _json.dumps({"interval": INTERVAL_SEC, "prompts": PROMPTS_HASH,
                              "timestamps": _timestamps, "scores": raw_scores})
             )
 
-            smoothed, ranking, peak_idxs = _pick_peaks(
+            smoothed, _, peak_idxs = _pick_peaks(
                 sf.stem, raw_scores, _timestamps, min_gap_frames)
-            if not peak_idxs:
-                # Fallback: all-negative scores or very short file — use best frame
-                best_i = int(max(range(len(ranking)), key=lambda i: ranking[i]))
-                print(f"    No peaks above floor — fallback to best frame (score={smoothed[best_i]:.3f})")
-                peak_idxs = [best_i]
-
             print(f"    Peaks: {len(peak_idxs)}  (scores: {[round(smoothed[i],3) for i in peak_idxs[:8]]})")
 
             cam_clip_n  = sum(1 for c in all_clips if c["scene"].startswith(sf.stem + "-clip-"))
