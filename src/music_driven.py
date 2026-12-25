@@ -1599,6 +1599,8 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
 # ── Photo slots ───────────────────────────────────────────────────────────────
 
 _PHOTO_SEC = (2.0, 2.5, 3.5)   # min, ideal, max
+_PHOTO_LEAD_SEC = 15.0         # no photos in the first seconds of the film
+_PHOTO_GAP_SEC = (10.0, 4.0)   # between photos: normal, smallest
 
 
 def _carve(slots: list[dict], a: float, b: float, min_slot: float) -> list[dict] | None:
@@ -1626,24 +1628,17 @@ def _carve(slots: list[dict], a: float, b: float, min_slot: float) -> list[dict]
     return before + [{"type": "photo", "start": a, "end": b, "duration": b - a}] + after
 
 
-def place_photos(schedule: list[dict], photo_paths: list[str], points: list[float],
-                 energy_at, min_slot: float) -> tuple[list[dict], list[str]]:
-    """
-    Give every photo a slot in the music: one in each of N equal parts of the
-    film, at the calmest place. The film keeps its length and its other cuts.
-    points: allowed photo edges (beats, or cut points in peaks mode).
-    energy_at(start, end): how loud the music is there.
-    Returns (schedule with "photo" slots, log lines about photos left out).
-    """
-    if not photo_paths or not schedule:
-        return schedule, []
+def _place_photos(schedule: list[dict], photo_paths: list[str], points: list[float],
+                  energy_at, min_slot: float, gap: float) -> tuple[list[dict], list[str]]:
+    """place_photos() with a fixed distance between photos."""
     lo_sec, ideal, hi_sec = _PHOTO_SEC
-    t0, total = schedule[0]["start"], schedule[-1]["end"] - schedule[0]["start"]
-    slots, skipped, eps = list(schedule), [], 1e-3
+    t0, end = schedule[0]["start"], schedule[-1]["end"]
+    first = t0 + _PHOTO_LEAD_SEC
+    part = max(0.0, end - first) / len(photo_paths)
+    slots, skipped, eps, earliest = list(schedule), [], 1e-3, first
     for k, path in enumerate(photo_paths):
-        lo = t0 + total * k / len(photo_paths)
-        hi = t0 + total * (k + 1) / len(photo_paths)
-        pts = [p for p in points if lo - eps <= p <= hi + eps]
+        lo, hi = first + part * k, first + part * (k + 1)
+        pts = [p for p in points if max(lo, earliest) - eps <= p <= hi + eps]
         best = None
         for i, a in enumerate(pts):
             ends = sorted((b for b in pts[i + 1:] if lo_sec - eps <= b - a <= hi_sec + eps),
@@ -1663,7 +1658,46 @@ def place_photos(schedule: list[dict], photo_paths: list[str], points: list[floa
         slots = best[1]
         photo = next(s for s in slots if s.get("type") == "photo" and "path" not in s)
         photo.update(path=path, energy=best[2])
+        earliest = photo["end"] + gap
     return slots, skipped
+
+
+def place_photos(schedule: list[dict], photo_paths: list[str], points: list[float],
+                 energy_at, min_slot: float) -> tuple[list[dict], list[str]]:
+    """
+    Give every photo a slot in the music: one in each of N equal parts of the
+    film after its first seconds, at the calmest place. The film keeps its length
+    and its other cuts. The distance between photos shrinks only when that lets
+    more of them in.
+    points: allowed photo edges (beats, or cut points in peaks mode).
+    energy_at(start, end): how loud the music is there.
+    Returns (schedule with "photo" slots, log lines about spacing and photos left out).
+    """
+    if not photo_paths or not schedule:
+        return schedule, []
+    widest, tightest = _PHOTO_GAP_SEC
+    span = schedule[-1]["end"] - schedule[0]["start"] - _PHOTO_LEAD_SEC
+    room = max(0, int((span + tightest) / (tightest + _PHOTO_SEC[1])))
+    surplus: list[str] = []
+    if len(photo_paths) > room:
+        # Leave out evenly spread ones, not the last ones.
+        keep = {int((i + 0.5) * len(photo_paths) / room) for i in range(room)}
+        surplus = [f"  ! Photo skipped: {Path(p).name} — the film has room for {room} photos"
+                   for i, p in enumerate(photo_paths) if i not in keep]
+        photo_paths = [p for i, p in enumerate(photo_paths) if i in keep]
+        if not photo_paths:
+            return schedule, surplus
+    best, used, gap = None, widest, widest
+    while gap >= tightest and (best is None or best[1]):
+        got = _place_photos(schedule, photo_paths, points, energy_at, min_slot, gap)
+        if best is None or len(got[1]) < len(best[1]):
+            best, used = got, gap
+        gap -= 0.5
+    slots, log = best
+    if used < widest:
+        log = [f"  Photos: spacing reduced from {widest:.0f}s to {used:g}s "
+               f"to fit {len(photo_paths)} photos"] + log
+    return slots, log + surplus
 
 
 def _set_music_starts(edit: list[dict]) -> None:
