@@ -828,7 +828,15 @@ class TestClipScan:
         monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
         monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_entry([60.0] * 45)})
         monkeypatch.setattr(clip_scan, "SCORE_FLOOR", 0.5)
-        assert clip_scan._pick_peaks("src", self.RAW, self.TS, 1)[2] == []
+        # Nothing above the floor: only the best frame, not every GPS peak.
+        assert len(clip_scan._pick_peaks("src", self.RAW, self.TS, 1)[2]) == 1
+
+    @pytest.mark.parametrize("raw", [[0.05], [0.03, 0.06], [0.05, 0.06, 0.07], [0.9, 0.5, 0.1],
+                                     [-0.3, -0.1, -0.2, -0.4]])
+    def test_scored_file_always_gets_a_peak(self, clip_scan, raw):
+        smoothed, ranking, peaks = clip_scan._pick_peaks("src", raw, self.TS[:len(raw)], 1)
+        assert peaks == [ranking.index(max(ranking))]
+        assert clip_scan._pick_peaks("src", [], [], 1)[2] == []
 
     def test_flat_clip_scores_leave_ranking_to_gps(self, clip_scan, monkeypatch):
         monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
@@ -1569,8 +1577,9 @@ class TestMarksAcrossRuns:
 
 class TestSuggestClipParams:
     @pytest.mark.parametrize("footage,music,want", [
-        (8273, 321.4, (17, 3, 6)),
-        (8273, 0, (23, 4, 7)),           # no track → 240 s
+        (8273, 321.4, (10, 2, 6)),
+        (16000, 321.4, (17, 3, 6)),
+        (16000, 0, (22, 4, 7)),          # no track → 240 s
         (300, 240, (10, 2, 6)),          # lower limits
         (40000, 200, (60, 4, 12)),       # upper limits
     ])
@@ -1616,7 +1625,7 @@ class TestSuggestClipParams:
     def test_form_cameras_win_over_saved_ones(self, tmp_path, monkeypatch):
         saved = {"cameras": ["a"], "cam_no_trim": {"b": 1},
                  "selected_track": str(tmp_path / "song.mp3")}
-        assert self._suggest(tmp_path, monkeypatch, saved, "b,c")["min_gap"] == 30
+        assert self._suggest(tmp_path, monkeypatch, saved, "b,c")["min_gap"] == 15
         assert self._suggest(tmp_path, monkeypatch, saved, "")["total_sec"] == 3000
 
 
@@ -1657,11 +1666,13 @@ class TestPlacePhotos:
         return place_photos(slots, [f"/p/{i}.jpg" for i in range(n)],
                             points or self.BEATS, energy, min_slot)
 
-    def check(self, base, out, points):
+    def check(self, base, out, points, gap=10.0):
         assert out[0]["start"] == base[0]["start"] and out[-1]["end"] == base[-1]["end"]
         kinds = [s.get("type") == "photo" for s in out]
         assert not kinds[0] and not kinds[-1]
-        assert not any(a and b for a, b in zip(kinds, kinds[1:]))
+        photos = [s for s in out if s.get("type") == "photo"]
+        assert all(s["start"] >= base[0]["start"] + 15 - 1e-3 for s in photos)
+        assert all(b["start"] - a["end"] >= gap - 1e-3 for a, b in zip(photos, photos[1:]))
         old_cuts = {s["start"] for s in base}
         for i, s in enumerate(out):
             assert s["duration"] == pytest.approx(s["end"] - s["start"])
@@ -1676,7 +1687,7 @@ class TestPlacePhotos:
 
     def test_calmest_place_in_every_part(self):
         base = _slots(*range(0, 61, 2))
-        calm = (8.0, 25.0, 47.0)
+        calm = (20.0, 38.0, 52.0)
         out, skipped = self.place(
             base, 3, lambda a, b: min(abs((a + b) / 2 - c) for c in calm))
         self.check(base, out, self.BEATS)
@@ -1693,31 +1704,50 @@ class TestPlacePhotos:
         assert cuts - {s["start"] for s in base} == {21.0, 23.0}
 
     def test_ideal_length_when_it_fits(self):
-        out, _ = self.place(_slots(*range(0, 61, 5)), 1)
+        out, _ = self.place(_slots(*range(0, 76, 5)), 1,
+                            points=[i * 0.5 for i in range(151)])
         assert [s["duration"] for s in out if s.get("type") == "photo"] == [2.5]
 
     def test_neighbours_keep_the_minimum(self):
         # 1.4 s slots on a 0.7 s grid: a 0.7 s remainder is below the 0.8 s minimum.
         beats = [round(i * 0.7, 3) for i in range(41)]
         base = _slots(*beats[::2])
-        out, skipped = self.place(base, 2, lambda a, b: a, points=beats)
+        out, skipped = self.place(base, 1, lambda a, b: a, points=beats)
         assert not skipped
         self.check(base, out, beats)
 
-    def test_many_photos_never_touch_and_missing_room_is_logged(self):
-        base = _slots(*range(0, 21, 2))
-        out, skipped = self.place(base, 9)
-        self.check(base, out, self.BEATS)
+    def test_spacing_shrinks_before_photos_are_skipped(self):
+        base = _slots(*range(0, 61, 2))
+        out, log = self.place(base, 5)                 # 9 s per photo
+        placed = [s for s in out if s.get("type") == "photo"]
+        assert len(placed) == 5 and len(log) == 1 and "spacing reduced from 10s to" in log[0]
+        gap = float(log[0].split(" to ")[1].split("s")[0])
+        assert 4 <= gap < 10
+        self.check(base, out, self.BEATS, gap)
+
+    def test_too_many_photos_are_skipped_by_name(self):
+        base = _slots(*range(0, 61, 2))
+        out, log = self.place(base, 20)
+        self.check(base, out, self.BEATS, 4.0)
         placed = [s["path"] for s in out if s.get("type") == "photo"]
-        assert placed == sorted(placed) and len(placed) + len(skipped) == 9
-        assert skipped and all(".jpg" in line for line in skipped)
+        skipped = [line for line in log if "skipped" in line]
+        assert 6 <= len(placed) and len(placed) + len(skipped) == 20
+        assert all(".jpg" in line for line in skipped)
+
+    def test_wide_spacing_stays_when_shrinking_does_not_help(self):
+        # No beats in the last third: that photo cannot be placed anyway.
+        base = _slots(*range(0, 61, 2))
+        out, log = self.place(base, 3, points=[p for p in self.BEATS if p < 44])
+        self.check(base, out, self.BEATS, 10.0)
+        assert len(log) == 1 and "skipped" in log[0]
 
     def test_peaks_mode_uses_cut_points(self):
-        base = _slots(0, 1.7, 4.0, 5.1, 6.3, 9.0, 10.2, 12.9, 14.0)
-        points = [s["start"] for s in base] + [14.0]
-        out, _ = self.place(base, 1, points=points)
-        self.check(base, out, points)
-        assert {s["start"] for s in out} <= set(points)
+        cuts = (0, 1.7, 4.0, 5.1, 6.3, 9.0, 10.2, 12.9, 14.0, 16.3, 18.0, 20.7, 22.0, 24.5, 26.0)
+        base = _slots(*cuts)
+        out, _ = self.place(base, 1, points=list(cuts))
+        self.check(base, out, cuts)
+        assert any(s.get("type") == "photo" for s in out)
+        assert {s["start"] for s in out} <= set(cuts)
 
     def test_no_photos_no_change(self):
         base = _slots(0, 2, 4)
@@ -1736,7 +1766,10 @@ class TestPlacePhotos:
             json.dumps({"photos": [str(f) for f in paths]}))
         seq = p.run(dry_run=dry_run, top_percent=1.0)
         photos = [s for s in seq if s.get("type") == "photo"]
-        assert [s["path"] for s in photos] == [str(f) for f in paths]
+        got = [s["path"] for s in photos]
+        assert got and got == [str(f) for f in paths if str(f) in got]
+        if n == 130:
+            assert len(got) == 4
         assert not {seq[0].get("type"), seq[-1].get("type")} & {"photo"}
         clips = [s["scene"] for s in seq if s.get("type") != "photo"]
         assert len(clips) == len(set(clips))
@@ -1880,3 +1913,92 @@ class TestOfflineTokenizer:
                             lambda *_: huggingface_hub._CACHED_NO_EXIST if missing else None)
         assert hf_policy.get_tokenizer("sig") == ("sig", ["config"] if missing else [])
         assert hf_policy.get_tokenizer("ViT-L-14") == ("ViT-L-14", [])
+
+
+# ── Keyframe sampling ────────────────────────────────────────────────────────
+
+class TestKeyframeSampling:
+    def test_one_frame_per_interval_closest_to_its_middle(self):
+        from media_probe import nearest_keyframes
+        keys = [i * 0.534 for i in range(188)]                    # 100 s, Ace Pro 2 spacing
+        got = nearest_keyframes(keys, 3.0, 100.0)
+        assert len(got) == 33 and set(got) <= set(keys)
+        for i, t in enumerate(got):
+            assert i * 3 <= t < (i + 1) * 3
+            assert abs(t - (i + 0.5) * 3) <= 0.267 + 1e-9
+
+    @pytest.mark.parametrize("keys,interval,dur", [
+        ([i * 1.001 for i in range(60)], 2.0, 60.0),               # just over half
+        ([0.0, 1.0, 4.0, 5.0], 3.0, 6.0),                          # one long gap
+        ([2.0, 3.0, 4.0], 3.0, 5.0),                               # starts late
+        ([0.0, 1.0], 3.0, 4.0),                                    # nothing at the end
+        ([], 3.0, 9.0),
+    ])
+    def test_sparse_keyframes_are_refused(self, keys, interval, dur):
+        from media_probe import nearest_keyframes
+        assert nearest_keyframes(keys, interval, dur) is None
+
+    def test_keyframe_list_skips_other_packets(self, monkeypatch):
+        import media_probe
+        out = ("#tb 0: 1/600\n#codec_id 0: hevc\n"
+               "0,  -21,    0, 10, 360905, 0x3499d314\n"
+               "0,  -11,   40, 10,  48306, 0xa7f65be7, F=0x0\n"
+               "0,  560,  600, 10, 360905, 0x3499d315, S=1, 4, 0x1\n")
+        monkeypatch.setattr(media_probe.subprocess, "run",
+                            lambda *a, **k: type("R", (), {"returncode": 0, "stdout": out})())
+        assert media_probe.keyframe_times("x") == [0.0, 1.0]
+
+
+# ── Fade without re-encoding the film ────────────────────────────────────────
+
+class TestFadeFramePlan:
+    @staticmethod
+    def plan(*clips):
+        """clips: (start in frames, frame count), each starting with a keyframe."""
+        import pipeline
+        from fractions import Fraction
+        pts = [Fraction(s).limit_denominator(1000) + i for s, n in clips for i in range(n)]
+        keys = [i == 0 for _, n in clips for i in range(n)]
+        order = sorted(range(len(pts)), key=lambda i: (pts[i], i))
+        assert order == list(range(len(pts))), "test films are in order"
+        return pipeline._frame_plan(pts, keys)
+
+    def test_exact_joins_keep_every_frame(self):
+        drop, pos = self.plan((0, 5), (5, 5))
+        assert drop == [] and pos == list(range(10))
+
+    def test_gap_is_kept(self):
+        assert self.plan((0, 5), (7, 3)) == ([], [0, 1, 2, 3, 4, 7, 8, 9])
+
+    def test_overlap_drops_the_last_frame_of_a_clip_never_a_keyframe(self):
+        # Every clip is a quarter of a frame early: the lag adds up to one drop.
+        clips = [(0, 5)] + [(5 * i - i * 0.25 + 0.0, 5) for i in range(1, 9)]
+        import pipeline
+        from fractions import Fraction
+        pts, keys = [], []
+        for s, n in clips:
+            for i in range(n):
+                pts.append(max(Fraction(s) + i, pts[-1] if pts else Fraction(0)))
+                keys.append(i == 0)
+        drop, pos = pipeline._frame_plan(pts, keys)
+        assert drop and all(i % 5 == 4 for i in drop)
+        assert len(pos) == len(pts) - len(drop) and pos == sorted(set(pos))
+
+    def test_falls_back_to_full_encode(self, monkeypatch, tmp_path):
+        import asyncio
+        import pipeline
+        calls = []
+
+        async def edges(*a):
+            raise ValueError("no suitable keyframes")
+
+        async def run(cmd):
+            calls.append(cmd)
+            return 0, ""
+        monkeypatch.setattr(pipeline, "_fade_only_edges", edges)
+        monkeypatch.setattr(pipeline, "_run", run)
+        monkeypatch.setattr(pipeline, "_check_ffmpeg_stage", lambda *a: None)
+        line = asyncio.run(pipeline._fade_highlight(
+            tmp_path / "a.mp4", tmp_path / "b.mp4", 30.0, 1.0, "ffmpeg", "ffprobe", [], []))
+        assert "whole film (no suitable keyframes)" in line
+        assert "fade=t=in:st=0:d=1.0,fade=t=out:st=29.000:d=1.0" in calls[0]
