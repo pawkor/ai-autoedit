@@ -84,6 +84,11 @@ body.ui-alternative #m-build-overlay .m-spinner { align-self: flex-start; }
   body.ui-alternative .m-modal { max-width: calc(100vw - 20px) !important; max-height: calc(100dvh - 20px); overflow-y: auto; }
   body.ui-alternative .m-modal-body { padding: 12px; }
   /* Dialogs must cover the mobile chrome: sheet is 1100, bottom nav 1150,
-     sidebar 1200 — the base overlay (1000) rendered underneath them. */
-  body.ui-alternative .m-modal-overlay { z-index: 1300; }
+     sidebar 1200 — the base overlay (1000) rendered underneath them.
+     .m-results-overlay is a distinct class from .m-modal-overlay (own
+     800 base z-index) and was missing from this correction — fullscreen
+     Results stayed under the bottom nav/open Controls sheet on phone
+     (Codex audit finding #9). */
+  body.ui-alternative .m-modal-overlay,
+  body.ui-alternative .m-results-overlay { z-index: 1300; }
 }

@@ -43,6 +43,15 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 .m-proj-item { padding: 7px 8px; border-radius: 5px; cursor: pointer;
                border-left: 2px solid transparent; margin-bottom: 2px;
                white-space: nowrap; color: var(--sub); }
+/* 2-line project label (2026-10-10): year/event on top, month.day below —
+   parsed from the drifted directory-naming conventions by
+   _parseProjectLabel() in studio.js. Each line keeps its own ellipsis so a
+   long event name truncates without pushing the date to one side. Color
+   inherits from .m-proj-item/:hover/.active above, unchanged. */
+.m-proj-label { display: block; padding-right: 20px; }
+.m-proj-line1 { display: block; overflow: hidden; text-overflow: ellipsis; }
+.m-proj-line2 { display: block; overflow: hidden; text-overflow: ellipsis;
+                font-size: 10px; color: var(--muted); margin-top: 1px; }
 .m-proj-item:hover { background: var(--bg2); color: var(--text); }
 .m-proj-item.active { background: var(--bg2); border-left-color: var(--green-hi); color: var(--text); }
 
@@ -105,7 +114,7 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
                gap: 8px; padding: 10px; align-content: flex-start; }
 
 /* ── Pool thumbnail ──────────────────────────────────────────────────── */
-.m-thumb { cursor: grab; }
+.m-thumb { cursor: grab; min-width: 0; }
 .m-thumb:active { cursor: grabbing; }
 .m-thumb-img { position: relative; border-radius: 4px; overflow: hidden;
                border: 2px solid var(--bg2); transition: transform .15s, border-color .15s; }
@@ -178,6 +187,11 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
                 border-radius: 6px; overflow: hidden; border: 1px solid var(--border);
                 box-shadow: 0 8px 24px rgba(0,0,0,.6); z-index: 500; pointer-events: none; }
 #m-tl-preview video { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* Photo preview used to be a hardcoded 480×270px <img> regardless of the
+   wrapper's responsive width (clipped by overflow:hidden on phone, where
+   the wrapper shrinks to 220px — Codex audit finding #11) — follow the
+   wrapper like the video does instead of a fixed size. */
+#m-tl-preview img   { width: 100%; height: 100%; object-fit: contain; }
 .m-clip.drag-over { border-color: var(--green-hi); box-shadow: 0 0 0 2px var(--green-hi); }
 .m-thumb.touch-dragging, .m-clip.touch-dragging { opacity: .5; outline: 2px dashed var(--blue); }
 .m-clip-insert { flex-shrink: 0; width: 3px; min-height: 44px; border-radius: 2px;
@@ -220,6 +234,11 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 .m-btn-ghost { background: var(--bg2); color: var(--text); border: 1px solid var(--border); }
 .m-btn-sm    { padding: 3px 9px; font-size: 10px; }
 .m-btn-full  { width: 100%; }
+/* Icon+label split (2026-10-08) — lets phone layouts hide just the text
+   and keep the icon, instead of hiding the whole button (see mobile
+   media query: Preview/Shorts used to have display:none with no
+   replacement — Codex audit finding #1). */
+.m-btn-icon  { margin-right: 4px; }
 
 /* ── HW monitor ──────────────────────────────────────────────────────── */
 #m-hw-monitor { flex: 0 1 auto; }
@@ -265,7 +284,8 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 .m-mtrack:hover { background: var(--bg2); }
 .m-mtrack.pinned { background: var(--bg0); border-left-color: var(--blue); }
 .m-mtrack.used { border-left-color: var(--green-mid); }
-.m-mtrack-used { font-size: 9px; color: var(--green-mid); white-space: nowrap; text-align: right; cursor: default; }
+.m-mtrack-used { font-size: 9px; color: var(--green-mid); white-space: nowrap; text-align: right;
+                 cursor: default; overflow: hidden; text-overflow: ellipsis; }
 .m-mtrack-cb { margin: 0; width: 12px; height: 12px; cursor: pointer; accent-color: var(--blue); }
 .m-mtrack-play { padding: 0 !important; width: 20px; height: 20px; font-size: 9px;
                  display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -354,6 +374,12 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ── Shared row pattern ─────────────────────────────────────────────────────── */
+/* Directory browser row name (analyze.js + music_modal.js share this
+   pattern) — was an inline style.flex='1' with no min-width/truncation,
+   so a long directory name overflowed the row on a phone (Codex audit
+   finding #7). */
+.m-browse-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                  white-space: nowrap; }
 .m-mtrack-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px;
                 font-size: 12px; border-radius: 3px; }
 .m-mtrack-row:hover { background: var(--bg2); }
@@ -364,9 +390,10 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 .m-analyze-cams { display: flex; flex-direction: column; gap: 4px; margin-top: 8px;
                   max-height: 130px; overflow-y: auto; }
 
-.m-analyze-cam-row { display: flex; align-items: center; gap: 6px; }
+.m-analyze-cam-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .m-analyze-cam-row select {
   flex: 1;
+  min-width: 0;
   background: var(--bg2);
   color: var(--text);
   border: 1px solid var(--border);
@@ -401,7 +428,8 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 .m-upload-row select,
 .m-upload-row textarea { flex: 1; }
 .m-upload-row textarea { resize: vertical; min-height: 60px; }
-.m-upload-privacy { display: flex; gap: 12px; align-items: center; padding-top: 4px; }
+.m-upload-privacy { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+                     padding-top: 4px; min-width: 0; }
 .m-upload-privacy label { display: flex; align-items: center; gap: 4px;
                            cursor: pointer; color: var(--text); }
 .m-upload-status { font-size: 12px; color: var(--muted); min-height: 16px;
@@ -485,14 +513,40 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 
   /* Topbar: hide secondary items */
   #m-hw-monitor { display: none !important; }
-  #m-btn-preview { display: none !important; }
-  #m-btn-shorts  { display: none !important; }
   #m-lang-btn    { display: none !important; }
   #m-btn-log     { display: none !important; } /* in bottom nav instead */
 
-  /* Pool grid: 2 columns */
+  /* Preview/Shorts/Results/Render: icon-only, not hidden (2026-10-08) —
+     Preview and Shorts used to be display:none with no mobile equivalent
+     at all (Codex audit finding #1: previewTimeline()/openShortsModal()
+     were completely unreachable on phone). Icon-only keeps all four
+     reachable in the same topbar space the text labels needed. */
+  #m-btn-results .m-btn-label,
+  #m-btn-preview .m-btn-label,
+  #m-btn-shorts  .m-btn-label,
+  #m-btn-render  .m-btn-label { display: none; }
+  #m-btn-results, #m-btn-preview, #m-btn-shorts, #m-btn-render {
+    padding: 5px 9px;
+  }
+  #m-btn-results .m-btn-icon,
+  #m-btn-preview .m-btn-icon,
+  #m-btn-shorts  .m-btn-icon,
+  #m-btn-render  .m-btn-icon { margin-right: 0; }
+
+  /* Music track row: the "used in trip" badge column was `auto` (sizes to
+     content, unbounded) — a long trip-directory name overflowed the
+     8-column grid on a phone (Codex audit finding #4). Cap it; ellipsis
+     above now has a width to actually truncate against. */
+  .m-mtrack { grid-template-columns: 14px 20px 1fr 40px 50px 14px 70px 24px; }
+
+  /* Pool grid: 2 columns. minmax(0,1fr) (not bare 1fr) + .m-thumb's
+     min-width:0 above — a long scene name's ellipsis-on-overflow label
+     doesn't shrink the GRID ITEM'S own content-based minimum, so without
+     these the item (and column) grows past the phone width regardless of
+     the visual truncation (Codex audit finding #10; Alternative mode
+     already had minmax(0,1fr), Classic didn't). */
   #m-pool-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     --tile-min: 0px;
   }
 
@@ -507,6 +561,25 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
      player above a full-width list instead. */
   .m-results-body { flex-direction: column; }
   .m-results-list-col { width: 100%; flex-shrink: 1; }
+  /* Rows still overflowed after the column fix above: name + music badge +
+     size/dur + download + delete + 1-2 upload buttons never fit one line
+     on a phone (Codex audit finding #8). Wrap the name onto its own line,
+     metadata/actions flow onto the next — same stacking idea as above. */
+  .m-rf { flex-wrap: wrap; }
+  .m-rf-name { flex-basis: 100%; }
+
+  /* Settings rows (e.g. Beats/shot: method select + fast/mid/slow inputs +
+     adjacent-gap, ~445px required — Codex audit finding #3) never fit the
+     345-384px mobile body. Wrap the label onto its own line, let the rest
+     flow onto the next; #m-beats-manual (nested fast/mid/slow group) wraps
+     independently so it doesn't force one unbroken line either. */
+  .m-settings-row { flex-wrap: wrap; }
+  .m-settings-label { flex-basis: 100%; }
+  #m-beats-manual { flex-wrap: wrap; }
+  /* Global Settings: Insta360 SDK path can be a long unbroken segment
+     with no slash to wrap at (Codex audit finding #7) — force it to
+     respect the row width instead of overflowing past it. */
+  #m-app-insta360-status { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
   /* Modals: full width on phone */
   .m-modal {

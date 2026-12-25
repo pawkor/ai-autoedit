@@ -120,6 +120,56 @@ function trimPath(p) {
 // ── Project list ──────────────────────────────────────────────────────────────
 let _projSortAsc = false;
 
+// Directory naming has drifted across years of trips (2026-10-10): plain
+// YYYY/MM/DD, YYYY/MM-Place/MM.DD, YYYY/MM/DD-Place, YYYY/MM.DD-DD-Place/MM.DD
+// (date-range trip + specific day), and YYYY/MM/Place/DD.MM-name (Norwegia/
+// Toskania — note DD.MM, reversed from the MM.DD used elsewhere). Parses
+// left-to-right, refining as it goes: a later, more specific segment (e.g.
+// the exact day under a date-range trip folder) overwrites an earlier,
+// coarser guess. Day/month ordering in a "NN.NN" segment is disambiguated
+// against whichever month is already known from an ancestor segment —
+// works for both MM.DD and DD.MM conventions without hardcoding either.
+function _parseProjectLabel(relPath) {
+  const segs = (relPath || '').split('/').filter(Boolean);
+  let year = null, month = null, day = null, place = null;
+
+  for (const seg of segs) {
+    let m;
+    if (!year && (m = seg.match(/^(\d{4})$/))) { year = m[1]; continue; }
+
+    // "MM.DD[-DD][-name]" or "DD.MM[-name]" — two dotted numbers, optional
+    // day-range, optional trailing name.
+    if ((m = seg.match(/^(\d{1,2})\.(\d{1,2})(?:-\d{1,2})?(?:-(.+))?$/))) {
+      const a = m[1], b = m[2], nm = m[3];
+      if (month && b === month) day = a;
+      else if (month && a === month) day = b;
+      else { month = a; day = b; }
+      if (nm && !place) place = nm;
+      continue;
+    }
+
+    // "NN-name" — month+place if no month yet, otherwise day+place.
+    if ((m = seg.match(/^(\d{1,2})-(.+)$/))) {
+      if (!month) { month = m[1]; if (!place) place = m[2]; }
+      else { day = m[1]; if (!place) place = m[2]; }
+      continue;
+    }
+
+    // Bare 1-2 digit segment — month if missing, else day.
+    if ((m = seg.match(/^(\d{1,2})$/))) {
+      if (!month) month = m[1]; else if (!day) day = m[1];
+      continue;
+    }
+
+    // Pure name, no digits — the event/place folder (e.g. "Norwegia").
+    if (!place) place = seg;
+  }
+
+  const line1 = [year, place].filter(Boolean).join(' ') || year || place || '—';
+  const line2 = (month && day) ? `${month}.${day}` : (month || day || '');
+  return { line1, line2 };
+}
+
 function toggleProjectSort() {
   _projSortAsc = !_projSortAsc;
   const btn = document.getElementById('m-sort-btn');
@@ -161,11 +211,13 @@ async function refreshProjectList() {
     ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   list.innerHTML = sorted.map(j => {
     const name = trimPath(j.work_dir) || j.id;
-    const segs = name.split('/');
-    const label = segs.length > 2 ? segs.slice(-2).join('/') : name;
+    const { line1, line2 } = _parseProjectLabel(name);
     return `<div class="m-proj-item${j.id === _jobId ? ' active' : ''}"
                  data-id="${j.id}" onclick="openProject('${j.id}')">
-              <span style="display:block;padding-right:20px" title="${_esc(name)}">${_esc(label)}</span>
+              <span class="m-proj-label" title="${_esc(name)}">
+                <span class="m-proj-line1">${_esc(line1)}</span>
+                <span class="m-proj-line2">${_esc(line2)}</span>
+              </span>
               <button class="m-proj-del" onclick="deleteProject('${j.id}',event)" title="Remove project">✕</button>
             </div>`;
   }).join('');
@@ -785,12 +837,16 @@ function _showTlPreview(clipEl, frameUrl) {
     if (v) v.style.display = '';
     if (v && v.src !== src) { v.src = src; v.load(); }
     if (v) v.play().catch(() => {});
+    pv.style.display = 'block';   // measure actual size — CSS shrinks it to
+                                   // 220px on phone (hardcoded 484/278 used
+                                   // to render it off-screen, Codex #11)
+    const pvW = pv.offsetWidth  || 484;
+    const pvH = pv.offsetHeight || 278;
     const rect = clipEl.getBoundingClientRect();
     const wrap  = document.getElementById('m-timeline-wrap');
     const wRect = wrap?.getBoundingClientRect();
-    pv.style.left    = Math.max(4, Math.min(rect.left, window.innerWidth - 484)) + 'px';
-    pv.style.top     = wRect ? (wRect.top - 278) + 'px' : (rect.top - 278) + 'px';
-    pv.style.display = 'block';
+    pv.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - pvW - 4)) + 'px';
+    pv.style.top  = Math.max(4, wRect ? (wRect.top - pvH) : (rect.top - pvH)) + 'px';
   }, 1000);
 }
 
@@ -818,12 +874,14 @@ function _showTlPhotoPreview(clipEl, imgSrc) {
     if (v) { v.pause(); v.src = ''; v.style.display = 'none'; }
     pi.src = imgSrc;
     pi.style.display = 'block';
+    pv.style.display = 'block';   // measure actual size (see _showTlPreview)
+    const pvW = pv.offsetWidth  || 484;
+    const pvH = pv.offsetHeight || 278;
     const rect = clipEl.getBoundingClientRect();
     const wrap  = document.getElementById('m-timeline-wrap');
     const wRect = wrap?.getBoundingClientRect();
-    pv.style.left    = Math.max(4, Math.min(rect.left, window.innerWidth - 484)) + 'px';
-    pv.style.top     = wRect ? (wRect.top - 278) + 'px' : (rect.top - 278) + 'px';
-    pv.style.display = 'block';
+    pv.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - pvW - 4)) + 'px';
+    pv.style.top  = Math.max(4, wRect ? (wRect.top - pvH) : (rect.top - pvH)) + 'px';
   }, 400);
 }
 
@@ -1171,19 +1229,65 @@ function _connectJobProgress(jobId, followDone = false) {
 }
 window._connectJobProgress = _connectJobProgress;
 
+// 2026-10-10: mobile browsers suspend JS (and with it the job-progress
+// WebSocket's event loop) while a tab is backgrounded — screen lock, app
+// switch. No 'close' event fires while suspended, so the ws.onclose
+// reconnect-and-resync logic above never runs: a job that finishes while
+// the phone is locked leaves Render/Shorts buttons and the status bar
+// stuck showing "busy" forever, even though the server already moved on
+// (confirmed in production: GPU/VRAM idle, job status="done" on disk, UI
+// still showing "Rendering…"/"⏳ Encoding…"). Re-check real job/shorts
+// status whenever the tab becomes visible again.
+async function _resyncJobStatus() {
+  if (!_jobId) return;
+  const jobId = _jobId;
+  const j = await api.get(`/api/jobs/${jobId}`).catch(() => null);
+  if (!j || _jobId !== jobId) return;
+
+  const stillRunning = j.status === 'running' || j.status === 'queued';
+  if (stillRunning) {
+    _setRenderBusy(true);
+    if (!_jobWs) _connectJobProgress(jobId, true);
+  } else {
+    _setRenderBusy(false);
+    if (_jobWs) { _jobWs.close(); _jobWs = null; }
+    _hideStatus();
+  }
+
+  _setShortsRenderBusy(!!j.shorts_running);
+  if (!j.shorts_running && !stillRunning) {
+    loadResults();
+    loadPool(jobId);
+  }
+}
+window._resyncJobStatus = _resyncJobStatus;
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) _resyncJobStatus();
+});
+
 // Busy/idle button labels through i18n — hardcoded English here used to
 // overwrite the translated captions applied via data-i18n.
+// 2026-10-10: these buttons now have an icon span that must survive a
+// busy/idle cycle (see m-btn-icon/m-btn-label, mobile icon-only fix) — the
+// i18n data lives on the inner .m-btn-label span, not the button itself,
+// so every helper here targets that child, never el.textContent directly.
+function _btnLabelTarget(el) {
+  return (el && el.querySelector('.m-btn-label')) || el;
+}
 function _btnIdle(id) {
   const el = document.getElementById(id);
-  if (el && el.dataset.i18n && typeof _tm === 'function')
-    el.textContent = _tm(el.dataset.i18n);
+  if (!el) return;
+  const target = _btnLabelTarget(el);
+  if (target.dataset.i18n && typeof _tm === 'function')
+    target.textContent = _tm(target.dataset.i18n);
 }
 function _setRenderBusy(busy) {
   ['m-btn-render'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
     el.disabled = busy;
-    if (busy) el.textContent = _tm('m.busy_render');
+    if (busy) _btnLabelTarget(el).textContent = _tm('m.busy_render');
     else _btnIdle(id);
   });
 }
@@ -1192,7 +1296,7 @@ function _setShortsRenderBusy(busy) {
   const el = document.getElementById('m-btn-shorts');
   if (!el) return;
   el.disabled = busy;
-  if (busy) el.textContent = _tm('m.busy_shorts');
+  if (busy) _btnLabelTarget(el).textContent = _tm('m.busy_shorts');
   else _btnIdle('m-btn-shorts');
 }
 
@@ -1290,7 +1394,7 @@ async function previewTimeline() {
   if (!_jobId) return;
   _previewActive = true;
   const btn = document.getElementById('m-btn-preview');
-  if (btn) { btn.disabled = true; btn.textContent = _tm('m.busy_seq'); }
+  if (btn) { btn.disabled = true; _btnLabelTarget(btn).textContent = _tm('m.busy_seq'); }
 
   // Flush manual timeline to server so preview-sequence uses it instead of dry-run
   if (_timeline.length > 0) {
@@ -1311,7 +1415,7 @@ async function previewTimeline() {
   if (modal) modal.style.display = 'flex';
   if (video) {
     video.src = '';
-    if (btn) { btn.disabled = true; btn.textContent = _tm('m.busy_encode'); }
+    if (btn) { btn.disabled = true; _btnLabelTarget(btn).textContent = _tm('m.busy_encode'); }
     const hlsNative = video.canPlayType('application/vnd.apple.mpegurl') !== '';
     if (hlsNative) {
       // Safari / WKWebView — HLS native

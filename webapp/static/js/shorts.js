@@ -85,7 +85,7 @@ function _appendDirRow(list, path, label, selectedDirs, usedRaw) {
 
   const name = document.createElement('span');
   name.textContent = '📁 ' + label;
-  name.style.flex = '1';
+  name.className = 'm-browse-name';
 
   row.appendChild(cb);
   row.appendChild(name);

@@ -255,7 +255,7 @@ async function _loadBrowser(path) {
     icon.style.color = 'var(--muted)'; icon.textContent = '📁';
 
     const name = document.createElement('span');
-    name.style.flex = '1'; name.textContent = e.name;
+    name.className = 'm-browse-name'; name.textContent = e.name;
 
     row.appendChild(icon);
     row.appendChild(name);

@@ -72,17 +72,17 @@
                   data-i18n-title="m.title_log" title="Show log">Log</button>
           <button id="m-btn-results" class="m-btn m-btn-ghost" onclick="openResultsModal()"
                   style="display:none"
-                  data-i18n="m.btn_results" data-i18n-title="m.title_results"
-                  title="Show render results">▤ Results</button>
+                  data-i18n-title="m.title_results"
+                  title="Show render results"><span class="m-btn-icon">▤</span><span class="m-btn-label" data-i18n="m.btn_results">Results</span></button>
           <button id="m-btn-preview" class="m-btn m-btn-ghost" onclick="previewTimeline()" disabled
-                  data-i18n="m.btn_preview" data-i18n-title="m.title_preview"
-                  title="Preview beat-aligned scene order">▶ Preview</button>
+                  data-i18n-title="m.title_preview"
+                  title="Preview beat-aligned scene order"><span class="m-btn-icon">▶</span><span class="m-btn-label" data-i18n="m.btn_preview">Preview</span></button>
           <button id="m-btn-shorts" class="m-btn m-btn-ghost" onclick="openShortsModal()" disabled
-                  data-i18n="m.btn_shorts_top" data-i18n-title="m.title_shorts_top"
-                  title="Generate short clips">▶ Shorts</button>
+                  data-i18n-title="m.title_shorts_top"
+                  title="Generate short clips"><span class="m-btn-icon">⚡</span><span class="m-btn-label" data-i18n="m.btn_shorts_top">Shorts</span></button>
           <button id="m-btn-render" class="m-btn m-btn-green" onclick="renderTimeline()" disabled
-                  data-i18n="m.btn_render_top" data-i18n-title="m.title_render"
-                  title="Render highlight video">⬡ Render</button>
+                  data-i18n-title="m.title_render"
+                  title="Render highlight video"><span class="m-btn-icon">⬡</span><span class="m-btn-label" data-i18n="m.btn_render_top">Render</span></button>
           <button id="m-lang-btn" class="m-btn m-btn-ghost" onclick="toggleLang()"
                   title="Switch language / Zmień język">EN</button>
           <button id="m-theme-btn" class="m-btn m-btn-ghost" onclick="modernToggleTheme()"
@@ -238,7 +238,7 @@
   <!-- Timeline clip hover preview -->
   <div id="m-tl-preview" style="display:none">
     <video muted loop playsinline preload="auto"></video>
-    <img id="m-tl-preview-img" style="display:none;width:480px;height:270px;object-fit:contain;background:#000">
+    <img id="m-tl-preview-img" style="display:none;background:#000">
   </div>
 
   <!-- Music modal -->
@@ -706,7 +706,7 @@
         </div>
         <div class="m-upload-row">
           <span class="m-upload-label" data-i18n="m.lbl_playlist">Playlist</span>
-          <div style="flex:1;display:flex;flex-direction:column;gap:4px">
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
             <select id="m-yt-playlist" class="m-input"></select>
             <button class="m-btn m-btn-sm" style="align-self:flex-start"
                     onclick="mYtToggleNewPlaylist()"
@@ -782,7 +782,7 @@
         </div>
         <div class="m-upload-row">
           <span class="m-upload-label" data-i18n="m.lbl_playlist">Playlist</span>
-          <div style="flex:1;display:flex;flex-direction:column;gap:4px">
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
             <select id="m-yts-playlist" class="m-input"></select>
             <button class="m-btn m-btn-sm" style="align-self:flex-start"
                     onclick="mYtsToggleNewPlaylist()"
