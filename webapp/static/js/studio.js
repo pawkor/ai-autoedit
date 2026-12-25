@@ -68,14 +68,29 @@ function _saveTimeline(jobId) {
   };
   _saveTlTimer = setTimeout(_flushTlSave, 1500);
 }
+let _marksAt = null;        // job.marks_at the loaded marks belong to
+let _i360Running = false;   // 360 scan of the open project (job status stays "done")
 function _loadTimeline(job) {
+  _marksAt   = job?.marks_at ?? null;
   _overrides = job?.params?.manual_overrides || {};
   const tl = job?.params?.manual_timeline;
-  if (Array.isArray(tl) && tl.length > 0) {
-    _timeline  = tl;
-    return true;
-  }
-  return false;
+  _timeline  = Array.isArray(tl) ? tl : [];
+}
+// A scan may have moved the marks to other scene names: take them from the
+// server and drop the unsaved snapshot, which still has the old names.
+// Returns false when no scan has finished since the marks were loaded.
+async function _reloadMarks(jobId) {
+  let job = await api.get(`/api/jobs/${jobId}`);
+  if (!job || _jobId !== jobId || (job.marks_at ?? null) === _marksAt) return false;
+  await _cancelTlSave();
+  job = await api.get(`/api/jobs/${jobId}`);
+  if (!job || _jobId !== jobId) return false;
+  _cancelTlSave();
+  _removedScenes.clear();
+  _loadTimeline(job);
+  drawTimeline();
+  await loadPool(jobId);
+  return true;
 }
 
 // ── API ───────────────────────────────────────────────────────────────────────
@@ -233,6 +248,7 @@ async function openProject(id) {
   _timeline = [];
   _overrides = {};
   _pinnedTrack = null;
+  _i360Running = false;
 
   // Disconnect previous job WebSocket and reset per-job UI
   if (_jobWs) { _jobWs.close(); _jobWs = null; }
@@ -272,6 +288,8 @@ async function openProject(id) {
   // Reconnect progress if this job is still running
   if (job.status === 'running' || job.status === 'queued') {
     _connectJobProgress(id);
+  } else if (job.i360_running) {
+    _follow360(id);
   }
 
   _resultsVideo = null;
@@ -1154,6 +1172,12 @@ function _fmtEta(sec) {
   return s > 0 ? `~${m}m ${s}s` : `~${m}m`;
 }
 
+function _follow360(jobId) {
+  _i360Running = true;
+  _connectJobProgress(jobId, true);
+}
+window._follow360 = _follow360;
+
 function _connectJobProgress(jobId, followDone = false) {
   if (_jobWs) { _jobWs.close(); _jobWs = null; }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -1162,7 +1186,7 @@ function _connectJobProgress(jobId, followDone = false) {
   let total = 0;
   let current = 0;
   let startTime = null;
-  let currentPhase = 'rendering';
+  let currentPhase = _i360Running ? 'analyzing' : 'rendering';
   let followWaiting = followDone;
 
   ws.onmessage = e => {
@@ -1180,17 +1204,19 @@ function _connectJobProgress(jobId, followDone = false) {
       } else if (st === 'done') {
         // Follow-mode sockets initially receive the job's old "done" state
         // before Build Timeline changes it to a live timeline operation.
-        if (followWaiting && window._timelineBuildBusy) return;
+        if (followWaiting && (window._timelineBuildBusy || _i360Running)) return;
         _showStatus('done', '✓ complete', 100, 'done');
         _setRenderBusy(false);
         ws.close();
         setTimeout(_hideStatus, 4000);
         loadResults();
-        if (_jobId) loadPool(_jobId);
+        _reloadMarks(jobId).then(reloaded => {
+          if (!reloaded && _jobId) loadPool(_jobId);
+        });
       } else if (st === 'failed' || st === 'killed') {
         // Follow-mode: the socket first replays the job's OLD terminal status
         // (a previously failed/killed render) — ignore it, keep following.
-        if (followWaiting && window._timelineBuildBusy) return;
+        if (followWaiting && (window._timelineBuildBusy || _i360Running)) return;
         _showStatus('failed', '✗ ' + (st === 'killed' ? 'cancelled' : 'error'), 100, 'error');
         _clearWorkerBars();
         _setRenderBusy(false);
@@ -1213,6 +1239,11 @@ function _connectJobProgress(jobId, followDone = false) {
         }
         _showStatus(_phaseLabel(currentPhase), label, pct, 'running');
       }
+    } else if (msg.type === 'i360_status') {
+      _i360Running = false;
+      _hideStatus();
+      ws.close();
+      _reloadMarks(jobId);
     } else if (msg.type === 'shorts_status') {
       if (msg.running) {
         _showStatus('shorts', 'Generating short…', null, 'running');
@@ -1245,9 +1276,13 @@ function _connectJobProgress(jobId, followDone = false) {
       if (_jobId !== jobId || _jobWs) return;
       if (j && (j.status === 'running' || j.status === 'queued')) {
         _connectJobProgress(jobId, followDone);
+      } else if (j?.i360_running) {
+        _follow360(jobId);
       } else if (j) {
+        _i360Running = false;
         _setRenderBusy(false);
         loadResults();
+        _reloadMarks(jobId);
       }
     }, 3000);
   };
@@ -1273,7 +1308,12 @@ async function _resyncJobStatus() {
   if (stillRunning) {
     _setRenderBusy(true);
     if (!_jobWs) _connectJobProgress(jobId, true);
+  } else if (j.i360_running) {
+    _setRenderBusy(false);
+    if (!_jobWs) _follow360(jobId);
+    return;
   } else {
+    _i360Running = false;
     _setRenderBusy(false);
     if (_jobWs) { _jobWs.close(); _jobWs = null; }
     _hideStatus();
@@ -1282,13 +1322,16 @@ async function _resyncJobStatus() {
   _setShortsRenderBusy(!!j.shorts_running);
   if (!j.shorts_running && !stillRunning) {
     loadResults();
-    loadPool(jobId);
+    if (!await _reloadMarks(jobId)) loadPool(jobId);
   }
 }
 window._resyncJobStatus = _resyncJobStatus;
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) _resyncJobStatus();
+  // A suspended tab would send its pending save only after waking up, over the
+  // marks a scan has moved in the meantime.
+  if (document.hidden) _flushTlSave();
+  else _resyncJobStatus();
 });
 
 // Busy/idle button labels through i18n — hardcoded English here used to

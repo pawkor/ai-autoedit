@@ -18,6 +18,7 @@ import csv
 import json
 import math
 import re
+import statistics
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -27,6 +28,9 @@ from pathlib import Path
 # Below this the receiver reports noise, not riding (it can appear to spin at
 # 180 deg/s while parked).
 MOVING_MIN_KMH = 5.0
+
+# Allowed jitter between a camera's clock error and its median.
+_CLOCK_SLACK_S = 60.0
 
 
 # ── Geometry helpers ──────────────────────────────────────────────────────────
@@ -191,17 +195,21 @@ def gps_excitement_series(
     track: list[dict],
     frame_offsets: list[float],
     altitude_threshold_m: float = 400.0,
+    start: float | None = None,
 ) -> list[float]:
     """
     Compute GPS excitement for each frame (given as offsets in seconds from video start).
     Excitement = turn_rate + alt_change + altitude_bonus, normalized to 0-1;
     0 for samples slower than MOVING_MIN_KMH.
-    The recording starts at track[0]["ts"]: satellite time, unlike the camera
-    clock, is always right.
+    start: when the recording began, in satellite time (see recording_starts);
+    default = first sample.
     Returns [0.0]*len(frame_offsets) when no GPS data.
     """
     if not track or not frame_offsets:
         return [0.0] * len(frame_offsets)
+
+    if start is None:
+        start = track[0]["ts"]
 
     # Raw excitement per GPS point
     moving = [pt.get("speed_kmh", 0.0) >= MOVING_MIN_KMH for pt in track]
@@ -236,7 +244,10 @@ def gps_excitement_series(
     # Nearest GPS lookup per frame offset
     result: list[float] = []
     for offset in frame_offsets:
-        abs_ts = track[0]["ts"] + offset
+        abs_ts = start + offset
+        if abs_ts < ts_arr[0]:
+            result.append(0.0)
+            continue
         lo, hi, best = 0, len(ts_arr) - 1, 0
         while lo <= hi:
             mid = (lo + hi) // 2
@@ -250,6 +261,69 @@ def gps_excitement_series(
         result.append(ex_arr[closest] if abs(ts_arr[closest] - abs_ts) <= 30 else 0.0)
 
     return result
+
+
+# ── Recording start on the GPS time axis ──────────────────────────────────────
+
+def _probe_times(path: Path, ffprobe: str) -> dict | None:
+    """{"created": epoch or None, "duration": seconds}, None if unreadable."""
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "quiet", "-show_entries",
+             "format=duration:format_tags=creation_time", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        fmt = json.loads(r.stdout)["format"]
+        return {"created": _parse_ts(fmt.get("tags", {}).get("creation_time", "")),
+                "duration": float(fmt["duration"])}
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+        return None
+
+
+def recording_starts(files: dict[str, dict], log=print) -> dict[str, float]:
+    """
+    When each recording began, in satellite time: {rel_path: epoch}. Files whose
+    track cannot belong to them are left out.
+    files: {rel_path: {track, created, duration}}, tracks not empty.
+
+    The camera clock may be years off, but by the same amount for the whole
+    camera (= directory), so the median of track[0] - creation_time gives the
+    clock error and exposes a late fix. A camera may also store one track in
+    several files; only the earliest recording keeps it.
+    """
+    cameras: dict[str, list[str]] = {}
+    for rel in sorted(files, key=lambda r: (files[r].get("created") is None,
+                                            files[r].get("created") or 0.0, r)):
+        cameras.setdefault(str(Path(rel).parent), []).append(rel)
+
+    starts: dict[str, float] = {}
+    for rels in cameras.values():
+        owner: dict[float, str] = {}
+        for rel in rels:
+            first = files[rel]["track"][0]["ts"]
+            if first in owner:
+                log(f"  GPS: {Path(rel).name} skipped: same track as {Path(owner[first]).name}")
+            else:
+                owner[first] = rel
+        clock_err = {rel: first - files[rel]["created"] for first, rel in owner.items()
+                     if files[rel].get("created") is not None and files[rel].get("duration")}
+        median = statistics.median_low(clock_err.values()) if clock_err else 0.0
+        for first, rel in owner.items():
+            if rel not in clock_err:
+                starts[rel] = first
+                continue
+            dev = clock_err[rel] - median
+            if dev < -_CLOCK_SLACK_S:
+                log(f"  GPS: {Path(rel).name} skipped: track starts {-dev:.0f}s "
+                    f"before the recording")
+            elif dev > files[rel]["duration"]:
+                log(f"  GPS: {Path(rel).name} skipped: track starts {dev:.0f}s after the "
+                    f"recording began, but it is only {files[rel]['duration']:.0f}s long")
+            else:
+                starts[rel] = files[rel]["created"] + median
+                if dev > _CLOCK_SLACK_S:
+                    log(f"  GPS: {Path(rel).name} corrected by {dev:.0f}s: late GPS fix")
+    return starts
 
 
 # ── Index builder ─────────────────────────────────────────────────────────────
@@ -278,9 +352,11 @@ def build_gps_index(
     exiftool: str = "exiftool",
     rebuild: bool = False,
     log=print,
-) -> dict[str, list[dict]]:
+    ffprobe: str = "ffprobe",
+) -> dict[str, dict]:
     """
-    GPS tracks of all source MP4 files in work_dir: {source_stem: [track_points]}.
+    Usable GPS of the source MP4 files in work_dir:
+    {source_stem: {"start": recording start in satellite time, "track": [points]}}.
     _autoframe/gps_index.json remembers every checked file (size, mtime, track;
     an empty track = no GPS), so only new and changed files are read. Files
     exiftool failed on are not remembered and get retried next time.
@@ -337,6 +413,10 @@ def build_gps_index(
     if failed:
         log(f"  GPS index: {failed} file(s) not checked — will retry on the next run")
 
+    for rel, entry in files.items():
+        if entry["track"] and "duration" not in entry:
+            files[rel] = {**entry, **(_probe_times(work_dir / rel, ffprobe) or {})}
+
     if files != known:
         auto_dir.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(".tmp")
@@ -344,26 +424,15 @@ def build_gps_index(
                                   separators=(",", ":")))
         tmp.replace(cache_path)
 
-    index = {Path(rel).stem: e["track"] for rel, e in files.items() if e["track"]}
-    log(f"  GPS index: {sum(len(t) for t in index.values())} samples, "
+    starts = recording_starts({rel: e for rel, e in files.items() if e["track"]}, log)
+    index = {Path(rel).stem: {"start": start, "track": files[rel]["track"]}
+             for rel, start in starts.items()}
+    log(f"  GPS index: {sum(len(g['track']) for g in index.values())} samples, "
         f"GPS in {len(index)} of {len(files)} files")
     return index
 
 
 # ── Clip time helpers ─────────────────────────────────────────────────────────
-
-def _clip_start_ts(clip_path: Path, ffprobe: str = "ffprobe") -> float | None:
-    """Return clip creation_time as unix timestamp, or None."""
-    try:
-        r = subprocess.run(
-            [ffprobe, "-v", "quiet", "-show_entries", "format_tags=creation_time",
-             "-of", "csv=p=0", str(clip_path)],
-            capture_output=True, text=True, timeout=10,
-        )
-        return _parse_ts(r.stdout.strip())
-    except Exception:
-        return None
-
 
 def _clip_duration(clip_path: Path, ffprobe: str = "ffprobe") -> float:
     """Return clip duration in seconds, or 10.0 as fallback."""
@@ -413,18 +482,14 @@ from scene_id import SCENE_SUFFIX_RE as _STEM_RE
 def annotate_scores_csv(
     scores_csv: Path,
     autocut_dir: Path,
-    gps_index: dict[str, list[dict]],
+    gps_index: dict[str, dict],
     ffprobe: str = "ffprobe",
-    cam_offsets: dict[str, float] | None = None,
-    work_dir: Path | None = None,
 ) -> bool:
     """
-    Add GPS columns to scores_csv in-place.
-    cam_offsets: {camera_name: offset_seconds} — same as [cam_offsets] in config.ini.
-    work_dir: used to find source files when clips lack creation_time (NVENC strips it).
+    Set the GPS columns of scores_csv in-place; clips without GPS get empty ones.
     Returns True if at least one clip was annotated.
     """
-    if not scores_csv.exists() or not gps_index:
+    if not scores_csv.exists():
         return False
 
     text = scores_csv.read_text()
@@ -433,58 +498,29 @@ def annotate_scores_csv(
         return False
 
     existing_cols = list(rows[0].keys())
-    cam_offsets = cam_offsets or {}
     annotated = 0
 
     for row in rows:
         scene = row["scene"]
-        src_stem = _STEM_RE.sub("", scene)
-        track = gps_index.get(src_stem)
-        if not track:
-            for col in GPS_COLS:
-                row.setdefault(col, "")
+        row.update(dict.fromkeys(GPS_COLS, ""))
+        gps = gps_index.get(_STEM_RE.sub("", scene))
+        if not gps:
             continue
-
-        clip_path = autocut_dir / f"{scene}.mp4"
-
-        # GPS track timestamps are absolute UTC (from satellites) — reliable
-        # even when device clock is wrong (Insta360 default-date bug).
-        # Skip ffprobe on clips: NVENC strips creation_time anyway, saving
-        # 1 subprocess call per clip (hundreds of calls per project).
         try:
-            clip_start = track[0]["ts"] + float(row.get("offset_sec") or 0)
-        except (TypeError, ValueError, IndexError):
-            clip_start = _clip_start_ts(clip_path, ffprobe=ffprobe)
-
-        if clip_start is None:
-            for col in GPS_COLS:
-                row.setdefault(col, "")
+            clip_start = gps["start"] + float(row.get("offset_sec") or 0)
+        except ValueError:
             continue
-
-        # Apply camera time offset (e.g. helmet cam drift)
-        # Detect camera from source stem → camera_sources.csv or stem subdirectory
-        # For simplicity, check which camera directory this source belongs to
-        _cam_dir = None
-        for cam_name in cam_offsets:
-            if (clip_path.parent.parent / cam_name / f"{src_stem}.mp4").exists():
-                _cam_dir = cam_name
-                break
-        if _cam_dir and _cam_dir in cam_offsets:
-            clip_start += cam_offsets[_cam_dir]
-
-        clip_dur = _clip_duration(clip_path, ffprobe=ffprobe)
-        metrics  = _gps_metrics(track, clip_start, clip_dur)
+        clip_dur = _clip_duration(autocut_dir / f"{scene}.mp4", ffprobe=ffprobe)
+        metrics  = _gps_metrics(gps["track"], clip_start, clip_dur)
         if metrics:
             row.update(metrics)
             annotated += 1
-        else:
-            for col in GPS_COLS:
-                row.setdefault(col, "")
 
     if annotated == 0:
-        print("  GPS annotate: no clips matched GPS track "
-              "(check cam_offsets or creation_time metadata)")
-        return False
+        if gps_index:
+            print("  GPS annotate: no clips matched GPS track")
+        if not set(GPS_COLS) & set(existing_cols):
+            return False
 
     # Write back — preserve existing columns, append new GPS ones
     all_cols = existing_cols + [c for c in GPS_COLS if c not in existing_cols]
@@ -493,9 +529,10 @@ def annotate_scores_csv(
         lines.append(",".join(str(row.get(c, "")) for c in all_cols))
     scores_csv.write_text("\n".join(lines) + "\n")
 
-    print(f"  GPS annotate: {annotated}/{len(rows)} clips ← "
-          f"speed/turn from {len(gps_index)} source files")
-    return True
+    if annotated:
+        print(f"  GPS annotate: {annotated}/{len(rows)} clips ← "
+              f"speed/turn from {len(gps_index)} source files")
+    return annotated > 0
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -522,15 +559,8 @@ if __name__ == "__main__":
     ffprobe  = cfg.get("paths", "ffprobe",  fallback=args.ffprobe)
     exiftool = cfg.get("paths", "exiftool", fallback=args.exiftool)
 
-    cam_offsets: dict[str, float] = {}
-    if cfg.has_section("cam_offsets"):
-        for k, v in cfg.items("cam_offsets"):
-            try:
-                cam_offsets[k] = float(v)
-            except ValueError:
-                pass
-
-    gps_index = build_gps_index(work_dir, exiftool=exiftool, rebuild=args.rebuild)
+    gps_index = build_gps_index(work_dir, exiftool=exiftool,
+                                rebuild=args.rebuild, ffprobe=ffprobe)
     if not gps_index:
         print("No GPS data found.")
         sys.exit(0)
@@ -541,6 +571,6 @@ if __name__ == "__main__":
 
     ok = annotate_scores_csv(
         scores_csv, autocut_dir, gps_index,
-        ffprobe=ffprobe, cam_offsets=cam_offsets,
+        ffprobe=ffprobe,
     )
     print("Done." if ok else "No changes made.")

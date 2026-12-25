@@ -944,7 +944,7 @@ async def run(params: dict, work_dir: Path,
         yield f"  {len(cameras)}-cam: {' / '.join(cameras)}"
 
     # ── GPS index + auto-weight — before the scan, which reads gps_weight ─────
-    _gps_index: dict = {}
+    _gps_index: Optional[dict] = None   # None = detection failed
     _gps_detected = False
     try:
         from gps_index import build_gps_index
@@ -953,7 +953,7 @@ async def run(params: dict, work_dir: Path,
         _loop = asyncio.get_running_loop()
         _gps_log: asyncio.Queue = asyncio.Queue()
         _gps_task = _loop.run_in_executor(None, lambda: build_gps_index(
-            work_dir, exiftool=_gps_exiftool,
+            work_dir, exiftool=_gps_exiftool, ffprobe=ffprobe,
             log=lambda m: _loop.call_soon_threadsafe(_gps_log.put_nowait, m)))
         _gps_task.add_done_callback(lambda _: _gps_log.put_nowait(None))
         while (_line := await _gps_log.get()) is not None:
@@ -963,7 +963,7 @@ async def run(params: dict, work_dir: Path,
             yield "  GPS: no GPS data found"
         _gps_detected = any(_pt.get("speed_kmh", 0) > 0
                             for _sf in source_files
-                            for _pt in _gps_index.get(_sf.stem, []))
+                            for _pt in _gps_index.get(_sf.stem, {}).get("track", []))
         if _gps_detected and cp.getfloat("scene_selection", "gps_weight", fallback=0.0) == 0.0:
             _GPS_AUTO_WEIGHT = 0.35
             _local_cp = configparser.ConfigParser()
@@ -2083,22 +2083,20 @@ async def run(params: dict, work_dir: Path,
             _write_scene_offsets(_csv_path, _scene_times)
 
     # ── GPS annotation (optional, additive — skipped silently if no GPS data) ──
-    if _gps_index:
+    if _gps_index is not None:
         try:
             from gps_index import annotate_scores_csv as _gps_annotate
             _allcam = auto_dir / "scene_scores_allcam.csv"
-            _gps_csv = _allcam if _allcam.exists() else scores_csv
-            _cam_offsets: dict[str, float] = {}
-            if cp.has_section("cam_offsets"):
-                for _k, _v in cp.items("cam_offsets"):
-                    try: _cam_offsets[_k] = float(_v)
-                    except ValueError: pass
-            _gps_ok = await asyncio.get_event_loop().run_in_executor(
-                None, lambda: _gps_annotate(
-                    _gps_csv, auto_dir / "autocut", _gps_index,
-                    ffprobe=ffprobe, cam_offsets=_cam_offsets, work_dir=work_dir,
-                )
-            )
+            _gps_ok = False
+            for _gps_csv in (_allcam, scores_csv):
+                # The main CSV is annotated only without an all-camera one, but
+                # columns it already has must not go stale.
+                if not _gps_csv.exists() or (
+                        _gps_csv != _allcam and _allcam.exists()
+                        and "gps_speed_max" not in pd.read_csv(_gps_csv, nrows=0).columns):
+                    continue
+                _gps_ok |= await asyncio.to_thread(
+                    _gps_annotate, _gps_csv, auto_dir / "autocut", _gps_index, ffprobe=ffprobe)
             if _gps_ok:
                 yield "  GPS scores annotated"
         except Exception as _gps_err:

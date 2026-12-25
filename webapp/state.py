@@ -43,6 +43,7 @@ SCRIPT_DIR = APP_DIR / "src"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import pipeline  # noqa: E402
+import scene_marks  # noqa: E402
 
 
 def insta360_sdk_path() -> Path | None:
@@ -254,6 +255,8 @@ class Job:
         self.selected_track: Optional[str] = None
         self.progress: int = 0
         self.progress_label: str = ''
+        # When the scenes were last rebuilt; Studio reloads its marks on change.
+        self.marks_at: Optional[float] = None
 
     def to_dict(self) -> dict:
         return {
@@ -269,6 +272,7 @@ class Job:
             "shorts_running": self.shorts_running,
             "progress":       self.progress,
             "progress_label": self.progress_label,
+            "marks_at":       self.marks_at,
         }
 
     def save(self):
@@ -291,6 +295,7 @@ class Job:
         j.ended_at       = data.get("ended_at")
         j.analyze_result = data.get("analyze_result")
         j.selected_track = data.get("selected_track")
+        j.marks_at       = data.get("marks_at")
         return j
 
     def work_dir(self) -> Path:
@@ -511,6 +516,19 @@ def _enqueue_job_task(job: "Job", coro) -> "asyncio.Task":
 
 # ── Job runner ─────────────────────────────────────────────────────────────────
 
+async def transfer_scene_marks(job: Job, rescanned: bool = True) -> None:
+    """Move bans, includes and the timeline to the rebuilt scenes."""
+    positions = await asyncio.to_thread(scene_marks.read_positions, job.auto_dir())
+    # No await from here to save(): a ban made meanwhile must not be lost.
+    changed, lines = scene_marks.transfer(job.params, job.auto_dir(), positions)
+    if rescanned or changed:
+        job.marks_at = time.time()
+    job.save()
+    for line in lines:
+        job.log.append(line)
+        await job.broadcast({"type": "log", "line": line})
+
+
 async def _run_job(job: Job, analyze_only: bool = False, selected_track: Optional[str] = None):
     async with job_semaphore:
         job.status = "running"
@@ -523,6 +541,7 @@ async def _run_job(job: Job, analyze_only: bool = False, selected_track: Optiona
 
         _cancelled = False
         try:
+            await asyncio.to_thread(scene_marks.snapshot, job.auto_dir())
             run_params = {**job.params,
                           "max_detect_workers": int(wcfg("max_detect_workers", str(os.cpu_count() or 4))),
                           "batch_size":         int(wcfg("clip_batch_size", "64")),
@@ -543,6 +562,7 @@ async def _run_job(job: Job, analyze_only: bool = False, selected_track: Optiona
                             job.log.append(f"[{_ts}] {line}")
                             line = f"[{_ts}] {line}"
                         await job.broadcast({"type": "log", "line": line})
+            await transfer_scene_marks(job, rescanned=analyze_only)
             if analyze_only:
                 job.status = "done"
                 job.phase  = "analyzed"

@@ -499,6 +499,7 @@ async function runInsta360Scan() {
     .catch(() => null);
   if (btn) btn.disabled = false;
   if (!r || r._error) { alert('360 scan failed to start: ' + (r?._error || 'see server log')); return; }
+  _follow360(jobId);
   closeProjectModal();
   if (typeof openLogModal === 'function') openLogModal();
 }
@@ -594,6 +595,14 @@ async function runAnalyze() {
   if (status) status.textContent = 'Starting…';
 
   const params = _collectProjectParams(dir);
+
+  // The server moves the saved bans and includes to the new scenes.
+  if (await _flushTlSave() === null) {
+    if (btn)     btn.disabled = false;
+    if (saveBtn) saveBtn.disabled = false;
+    if (status)  status.textContent = 'Timeline save failed — try again';
+    return;
+  }
 
   // Persist the Output/Render block BEFORE starting the analysis so the
   // pipeline reads the just-typed title/beats/photos_dir from config.ini —

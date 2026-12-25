@@ -33,6 +33,8 @@ from webapp.state import (
     _LogList,
     Job,
     _run_job,
+    scene_marks,
+    transfer_scene_marks,
     _enqueue_job_task,
     wcfg,
     _prom_ok,
@@ -364,6 +366,13 @@ def save_prompts_to_config(cfg_path: Path, positive: str, negative: str):
     cleaned = re.sub(r'\[clip_prompts\].*?(?=\n\[|\Z)', '', content, flags=re.DOTALL)
     cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
     cfg_path.write_text(new_section + ("\n\n" + cleaned if cleaned else "") + "\n")
+
+
+def _keep_marks(old: dict, new: dict) -> None:
+    """Analyze does not send these; an empty value is a value too."""
+    for k in ("manual_overrides", "manual_timeline"):
+        if k in old:
+            new[k] = old[k]
 
 
 def _resolve_params(d: dict, work_dir: Path) -> dict:
@@ -808,6 +817,7 @@ async def create_job(params: JobParams, analyze_only: bool = Query(default=True)
         for _k in _preserve_keys:
             if not d.get(_k) and existing_idle.params.get(_k):
                 d[_k] = existing_idle.params[_k]
+        _keep_marks(existing_idle.params, d)
         existing_idle.params      = d
         existing_idle.log         = _LogList(JOBS_DIR / f"{existing_idle.id}.log")
         existing_idle.status      = "queued"
@@ -893,6 +903,7 @@ async def rerun_job(job_id: str, params: JobParams):
     for _k in ("cam_no_trim", "cam_crop_16x9"):
         if d.get(_k) is None and job.params.get(_k) is not None:
             d[_k] = job.params[_k]
+    _keep_marks(job.params, d)
     job.params         = d
     job.log            = _LogList(JOBS_DIR / f"{job.id}.log")
     job.status         = "queued"
@@ -974,6 +985,7 @@ async def get_job(job_id: str):
     if not job:
         raise HTTPException(404)
     d = job.to_dict()
+    d["i360_running"] = getattr(job, "_i360_running", False)
     try:
         work_dir = job.work_dir()
         if work_dir and work_dir.is_dir():
@@ -1386,6 +1398,7 @@ async def insta360_scan(job_id: str):
         try:
             job.log.append("— 360 scan started —")
             await job.broadcast({"type": "log", "line": job.log[-1]})
+            await asyncio.to_thread(scene_marks.snapshot, job.auto_dir())
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, str(SCRIPT_DIR / "insta360_scan.py"),
                 job.params["work_dir"],
@@ -1402,6 +1415,8 @@ async def insta360_scan(job_id: str):
                     job.log.append(line)
                     await job.broadcast({"type": "log", "line": line})
             await proc.wait()
+            if proc.returncode == 0:
+                await transfer_scene_marks(job)
             _tail = f"— 360 scan finished (exit {proc.returncode}) —"
             job.log.append(_tail)
             await job.broadcast({"type": "log", "line": _tail})
@@ -1414,6 +1429,7 @@ async def insta360_scan(job_id: str):
                 pass
         finally:
             job._i360_running = False
+            await job.broadcast({"type": "i360_status", "running": False})
 
     asyncio.create_task(_run())
     return {"ok": True}

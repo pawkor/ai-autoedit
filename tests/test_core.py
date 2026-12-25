@@ -721,6 +721,11 @@ def _gps_track(speeds, t0=1_000_000.0):
             for i, v in enumerate(speeds)]
 
 
+def _gps_entry(*args, **kw):
+    track = _gps_track(*args, **kw)
+    return {"start": track[0]["ts"], "track": track}
+
+
 class TestGpsExcitement:
     def test_standstill_has_zero_excitement(self):
         from gps_index import gps_excitement_series
@@ -800,7 +805,7 @@ class TestClipScan:
     def test_peaks_without_gps_unchanged(self, clip_scan, monkeypatch):
         import random
         rnd = random.Random(7)
-        moving = {"src": _gps_track([60.0] * 700)}
+        moving = {"src": _gps_entry([60.0] * 700)}
         for weight, idx in ((0.0, moving), (0.5, {})):   # weight off / no track
             monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", weight)
             monkeypatch.setattr(clip_scan, "_gps_idx", idx)
@@ -814,20 +819,20 @@ class TestClipScan:
     def test_gps_moves_peak_but_scores_stay_raw(self, clip_scan, monkeypatch):
         monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
         monkeypatch.setattr(clip_scan, "_gps_idx",
-                            {"src": _gps_track([0.0] * 9 + [60.0] * 9 + [0.0] * 25)})
+                            {"src": _gps_entry([0.0] * 9 + [60.0] * 9 + [0.0] * 25)})
         smoothed, _, peaks = clip_scan._pick_peaks("src", self.RAW, self.TS, 20)
         assert 9 <= self.TS[peaks[0]] <= 18            # the ridden part wins
         assert smoothed == clip_scan._smooth(self.RAW, clip_scan.SMOOTH_WIN)
 
     def test_floor_applies_to_raw_clip_with_gps(self, clip_scan, monkeypatch):
         monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
-        monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_track([60.0] * 45)})
+        monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_entry([60.0] * 45)})
         monkeypatch.setattr(clip_scan, "SCORE_FLOOR", 0.5)
         assert clip_scan._pick_peaks("src", self.RAW, self.TS, 1)[2] == []
 
     def test_flat_clip_scores_leave_ranking_to_gps(self, clip_scan, monkeypatch):
         monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
-        monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_track([0.0] * 45)})
+        monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_entry([0.0] * 45)})
         _, ranking, _ = clip_scan._pick_peaks("src", [0.1, 0.10005] * 6, self.TS[:12], 1)
         assert ranking == pytest.approx([0.5] * 12)
 
@@ -1124,13 +1129,13 @@ class TestGpsIndexCache:
         assert proj.reads == ["a", "b"]
         assert set(proj.build()) == {"a"} and proj.reads == []     # "no GPS" remembered
         proj.add("c"); proj.add("b", b"longer")
-        proj.result["b"] = _gps_track([50.0] * 3)
+        proj.result["b"] = _gps_track([50.0] * 3, t0=2e6)
         assert set(proj.build()) == {"a", "b"}
         assert proj.reads == ["b", "c"]
         assert any("[2/2] c.mp4" in l for l in proj.lines)
 
     def test_deleted_files_leave_the_index(self, proj):
-        proj.result.update(a=_gps_track([50.0]), b=_gps_track([50.0]))
+        proj.result.update(a=_gps_track([50.0]), b=_gps_track([50.0], t0=2e6))
         proj.add("a"); proj.add("b"); proj.build()
         (proj.root / "cam" / "a.mp4").unlink()
         assert set(proj.build()) == {"b"} and proj.reads == []
@@ -1151,8 +1156,9 @@ class TestGpsIndexCache:
         (proj.root / "_autoframe" / "gps_index.json").write_text(
             json.dumps({"a": old, "gone": old}))
         proj.add("a"); proj.add("b")
-        assert proj.build() == {"a": old} and proj.reads == ["b"]
-        assert proj.build() == {"a": old} and proj.reads == []
+        expected = {"a": {"start": old[0]["ts"], "track": old}}
+        assert proj.build() == expected and proj.reads == ["b"]
+        assert proj.build() == expected and proj.reads == []
 
     @pytest.mark.parametrize("effect,expected", [
         ({"returncode": 1, "stdout": ""}, None),
@@ -1235,7 +1241,8 @@ class TestSceneOffsets:
             "a-scene-001": 0.0, "a-scene-002": 10.0, "b-scene-002": 5.0,
             "x-photo-001": 0.0, "v-clip-001": 77.0}
 
-        annotate_scores_csv(scores, tmp_path, {"a": _gps_track([10.0] * 10 + [80.0] * 20)})
+        annotate_scores_csv(scores, tmp_path, {
+            "a": {"start": 1_000_000.0, "track": _gps_track([10.0] * 10 + [80.0] * 20)}})
         rows = {r["scene"]: r for r in csv.DictReader(scores.open())}
         assert float(rows["a-scene-002"]["gps_speed_max"]) == 80.0
 
@@ -1261,3 +1268,298 @@ class TestOverridesEndpoint:
         assert job.params["manual_overrides"] == {"a": "include"} and saved
         assert json.loads((tmp_path / "_autoframe" / "manual_overrides.json").read_text()) == {
             "a": "include"}
+
+
+# ── Recording start on the GPS time axis ─────────────────────────────────────
+
+class TestRecordingStarts:
+    CLOCK = 5_000_000.0     # camera clock error
+
+    def run(self, **files):
+        """files: name=(created, seconds to the first fix, duration)"""
+        from gps_index import recording_starts
+        self.lines = []
+        return recording_starts({
+            f"cam/{n}.mp4": {"track": _gps_track([50.0], t0=(c or 0) + self.CLOCK + late),
+                             "created": c, "duration": dur}
+            for n, (c, late, dur) in files.items()}, log=self.lines.append)
+
+    def test_constant_clock_error_and_late_fix(self):
+        starts = self.run(a=(0, 0, 600), b=(1000, 300, 600), c=(2000, 5, 600), d=(3000, 0, 600))
+        assert starts == {f"cam/{n}.mp4": self.CLOCK + c
+                          for n, c in dict(a=0, b=1000, c=2000, d=3000).items()}
+        assert len(self.lines) == 1 and "b.mp4 corrected by 300s" in self.lines[0]
+
+    def test_repeated_track_stays_in_the_earliest_recording(self):
+        # The Toskania 22.07 case: the copies outnumber the original.
+        starts = self.run(d=(3000, -3000, 1800), b=(1000, -1000, 1800),
+                          a=(0, 0, 1800), c=(2000, -2000, 1800))
+        assert starts == {"cam/a.mp4": self.CLOCK}
+        assert sum("same track as a.mp4" in l for l in self.lines) == 3
+
+    @pytest.mark.parametrize("late,why", [(-61, "before the recording"), (601, "only 600s long")])
+    def test_impossible_offset_is_skipped(self, late, why):
+        starts = self.run(a=(0, 0, 600), b=(1000, late, 600), c=(2000, 0, 600))
+        assert set(starts) == {"cam/a.mp4", "cam/c.mp4"}
+        assert len(self.lines) == 1 and "b.mp4 skipped" in self.lines[0] and why in self.lines[0]
+
+    @pytest.mark.parametrize("late", [-60, 600])
+    def test_range_limits_are_inclusive(self, late):
+        assert "cam/b.mp4" in self.run(a=(0, 0, 600), b=(1000, late, 600), c=(2000, 0, 600))
+
+    def test_single_file_and_missing_creation_time_use_the_first_fix(self):
+        assert self.run(a=(0, 90, 600)) == {"cam/a.mp4": self.CLOCK + 90}
+        starts = self.run(a=(0, 0, 600), b=(1000, 0, 600), x=(None, 7, 600))
+        assert starts["cam/x.mp4"] == self.CLOCK + 7 and self.lines == []
+
+    def test_each_directory_is_one_camera(self):
+        from gps_index import recording_starts
+        files = {rel: {"track": _gps_track([50.0], t0=t0), "created": 0.0 + i, "duration": 60}
+                 for i, (rel, t0) in enumerate({"root.mp4": 10.0, "front/a.mp4": 1e6,
+                                                "back/a.mp4": 5e8}.items())}
+        assert recording_starts(files, log=lambda _: None) == {
+            "root.mp4": 10.0, "front/a.mp4": 1e6, "back/a.mp4": 5e8}
+
+    def test_frames_before_a_late_fix_get_zero(self):
+        from gps_index import gps_excitement_series
+        track = _gps_track([50.0] * 100, t0=300.0)
+        exc = gps_excitement_series(track, [0.0, 299.0, 350.0], start=0.0)
+        assert exc[:2] == [0.0, 0.0] and exc[2] > 0
+
+    @pytest.mark.parametrize("index", [{}, {"b": {"start": 0.0, "track": _gps_track([50.0], t0=0.0)}}])
+    def test_skipped_file_leaves_no_old_values(self, tmp_path, index):
+        import csv
+        from gps_index import GPS_COLS, annotate_scores_csv
+        scores = tmp_path / "s.csv"
+        scores.write_text("scene,score,offset_sec," + ",".join(GPS_COLS)
+                          + "\na-clip-001,0.1,0,1,2,3,4,5\nb-clip-001,0.1,0,1,2,3,4,5\n")
+        annotate_scores_csv(scores, tmp_path, index)
+        rows = list(csv.DictReader(scores.open()))
+        assert [rows[0][c] for c in GPS_COLS] == [""] * 5
+        assert rows[1]["gps_speed_max"] == ("50.0" if index else "")
+
+
+# ── Bans, includes and the timeline across a rescan ──────────────────────────
+
+class TestMoveMarks:
+    def move(self, marks, old, new):
+        from scene_marks import move_marks
+        moved, self.lines = move_marks(marks, old, new)
+        return moved
+
+    def test_unchanged_and_shifted(self):
+        old = {"v-clip-001": (10.0, 6.0), "v-clip-002": (50.0, 6.0), "w-clip-002": (52.0, 6.0)}
+        new = {"v-clip-001": (10.0, 6.0), "v-clip-002": (30.0, 6.0), "v-clip-003": (52.0, 6.0),
+               "w-clip-002": (52.0, 6.0)}
+        assert self.move({"v-clip-001": "ban", "v-clip-002": "include", "w-clip-002": "ban-new"},
+                         old, new) == {
+            "v-clip-001": "ban", "v-clip-003": "include", "w-clip-002": "ban-new"}
+        assert "v-clip-002 -> v-clip-003 (v at 0:50.0)" in self.lines[0]
+        assert self.lines[-1] == "  Bans and includes: 2 unchanged, 1 moved, 0 removed"
+
+    def test_no_match_other_file_or_unknown_position(self):
+        old = {"v-clip-001": (70.0, 6.0), "v-clip-002": (None, 6.0)}
+        new = {"v-clip-001": (73.5, 6.0), "v-clip-002": (200.0, 6.0), "w-clip-001": (70.0, 6.0)}
+        marks = {"v-clip-001": "ban", "v-clip-002": "ban", "v-clip-009": "include"}
+        assert self.move(marks, old, new) == {}
+        assert "ban removed: v-clip-001 (v at 1:10.0)" in self.lines[0]
+        assert "unknown position" in self.lines[1] and "unknown position" in self.lines[2]
+        assert self.lines[-1].endswith("0 unchanged, 0 moved, 3 removed")
+
+    def test_half_of_the_shorter_scene_is_enough(self):
+        old = {"v-clip-001": (10.0, 6.0)}
+        assert self.move({"v-clip-001": "ban"}, old, {"v-scene-004": (13.0, 40.0)}) == {
+            "v-scene-004": "ban"}
+        assert self.move({"v-clip-001": "ban"}, old, {"v-scene-004": (13.1, 40.0)}) == {}
+
+    def test_largest_overlap_wins(self):
+        assert self.move({"v-scene-001": "ban"}, {"v-scene-001": (0.0, 30.0)},
+                         {"v-clip-001": (26.0, 6.0), "v-clip-002": (12.0, 6.0)}) == {
+            "v-clip-002": "ban"}
+
+    @pytest.mark.parametrize("order", [1, -1])
+    @pytest.mark.parametrize("ban", ["ban", "ban-new", "exclude"])
+    def test_ban_wins_over_include(self, order, ban):
+        old = {"v-clip-001": (10.0, 6.0), "v-clip-002": (15.0, 6.0)}
+        marks = dict([("v-clip-001", ban), ("v-clip-002", "include")][::order])
+        assert self.move(marks, old, {"v-clip-001": (12.0, 6.0)}) == {"v-clip-001": ban}
+        assert any("include dropped: v-clip-002" in l for l in self.lines)
+        assert self.lines[-1].endswith("1 unchanged, 0 moved, 1 removed")
+
+    def test_new_clip_length_keeps_every_mark(self):
+        peaks = [2.0, 32.0, 62.0, 92.0, 117.0]
+        def cut(length):
+            return {f"v-clip-{i:03d}": (max(0.0, min(p - length / 2, 120.0 - length)), length)
+                    for i, p in enumerate(peaks, 1)}
+        marks = {s: "ban" for s in cut(6)}
+        for a, b in ((6, 60), (60, 6), (6, 15), (90, 3), (6, 7)):
+            assert self.move(marks, cut(a), cut(b)) == marks, (a, b)
+
+    def test_photos_stay_by_name(self):
+        assert self.move({"IMG_1-photo-001": "ban"}, {}, {"v-clip-001": (0.0, 6.0)}) == {
+            "IMG_1-photo-001": "ban"}
+
+
+class TestMarksAcrossRuns:
+    @pytest.fixture
+    def job(self, tmp_path, monkeypatch):
+        import asyncio
+        from webapp import state
+        monkeypatch.setattr(state, "JOBS_DIR", tmp_path / "jobs")
+        (tmp_path / "jobs").mkdir()
+        monkeypatch.setattr(state, "job_semaphore", asyncio.Semaphore(1))
+        self.auto = tmp_path / "proj" / "_autoframe"
+        (self.auto / "csv").mkdir(parents=True)
+        self.job = state.Job("t", {"work_dir": str(tmp_path / "proj"),
+                                   "manual_overrides": {"v-clip-002": "ban"}})
+        self.pool({"v-clip-001": 10.0, "v-clip-002": 50.0})
+        self.state, self.monkeypatch = state, monkeypatch
+        return self.job
+
+    def pool(self, starts, length=6.0):
+        import json
+        (self.auto / "scene_scores.csv").write_text("scene,score,offset_sec\n" + "".join(
+            f"{s},0.1,{t}\n" for s, t in starts.items()))
+        (self.auto / "duration_cache.json").write_text(
+            json.dumps({f"{s}.mp4": length for s in starts}))
+
+    def run(self, rebuild, analyze_only=True):
+        import asyncio
+        async def pipeline_run(*_, **__):
+            rebuild()
+            yield "scanning"
+        self.monkeypatch.setattr(self.state.pipeline, "run", pipeline_run)
+        try:
+            asyncio.run(self.state._run_job(self.job, analyze_only=analyze_only))
+        except asyncio.CancelledError:
+            pass
+
+    SHIFTED = {"v-clip-001": 10.0, "v-clip-002": 30.0, "v-clip-003": 50.0}
+
+    def slots(self, *scenes):
+        import json
+        self.job.params["manual_timeline"] = [{"scene": s} for s in scenes] + [
+            {"type": "photo", "scene": "photo_3"}]
+        (self.auto / "preview_sequence.json").write_text(
+            json.dumps({"sequence": self.job.params["manual_timeline"]}))
+
+    def test_marks_move_and_ban_made_meanwhile_is_kept(self, job):
+        import json
+        def rebuild():
+            self.pool(self.SHIFTED)
+            job.params["manual_overrides"] = {"v-clip-002": "ban", "v-clip-001": "ban-new"}
+        self.run(rebuild)
+        assert job.status == "done" and job.marks_at
+        assert job.params["manual_overrides"] == {"v-clip-003": "ban", "v-clip-001": "ban-new"}
+        assert json.loads((self.auto / "manual_overrides.json").read_text()) == \
+            job.params["manual_overrides"]
+        saved = json.loads((self.state.JOBS_DIR / "t.json").read_text())
+        assert saved["params"] == job.params and saved["marks_at"] == job.marks_at
+        assert not (self.auto / "scene_positions.json").exists()
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    def test_failed_run_keeps_positions_for_the_next_one(self, job, cancel):
+        import asyncio
+        def crash():
+            (self.auto / "scene_scores.csv").unlink()
+            (self.auto / "duration_cache.json").unlink()
+            raise asyncio.CancelledError() if cancel else RuntimeError("scan failed")
+        self.run(crash)
+        assert job.status == ("killed" if cancel else "failed") and job.marks_at is None
+        assert job.params["manual_overrides"] == {"v-clip-002": "ban"}
+        self.run(lambda: self.pool(self.SHIFTED))
+        assert job.params["manual_overrides"] == {"v-clip-003": "ban"}
+
+    def test_timeline_cleared_when_one_of_its_scenes_moved(self, job):
+        self.slots("v-clip-001", "v-clip-002")
+        self.run(lambda: self.pool(self.SHIFTED))
+        assert job.params["manual_timeline"] is None
+        assert not (self.auto / "preview_sequence.json").exists()
+        assert any("Build Timeline" in l for l in job.log)
+
+    def test_timeline_kept_when_its_scenes_stayed(self, job):
+        self.slots("v-clip-001")
+        before = job.params["manual_timeline"]
+        self.run(lambda: self.pool(self.SHIFTED))
+        assert job.params["manual_timeline"] == before
+        assert (self.auto / "preview_sequence.json").exists()
+
+    def test_new_clip_length_keeps_marks_but_clears_timeline(self, job):
+        self.slots("v-clip-002")
+        self.run(lambda: self.pool({"v-clip-001": 8.0, "v-clip-002": 48.0}, length=10.0))
+        assert job.params["manual_overrides"] == {"v-clip-002": "ban"}
+        assert job.params["manual_timeline"] is None
+
+    def test_render_without_changes_does_not_reload_studio(self, job):
+        self.run(lambda: None, analyze_only=False)
+        assert job.status == "done" and job.marks_at is None
+
+    def test_switch_to_clip_first_from_a_project_without_offsets(self, job):
+        (self.auto / "scene_scores.csv").write_text("scene,score\nv-scene-002,0.1\n")
+        (self.auto / "csv" / "v-Scenes.csv").write_text(
+            TestSceneOffsets.HEAD + "1,0.0,45.0,45.0\n2,45.0,60.0,15.0\n")
+        job.params["manual_overrides"] = {"v-scene-002": "include"}
+        self.run(lambda: self.pool(self.SHIFTED))
+        assert job.params["manual_overrides"] == {"v-clip-003": "include"}
+
+    @pytest.mark.parametrize("path", ["rerun", "idle"])
+    @pytest.mark.parametrize("marks", [
+        {"manual_overrides": {"a": "ban"}, "manual_timeline": [{"scene": "a"}]},
+        {"manual_overrides": {}, "manual_timeline": None},
+        {},
+    ])
+    def test_analyze_endpoints_keep_marks(self, job, path, marks):
+        import asyncio
+        from webapp.routers import jobs as rj
+        work_dir = self.auto.parent
+        job.params, job.status = {"work_dir": str(work_dir), **marks}, "idle"
+        self.monkeypatch.setattr(rj, "jobs", {"t": job})
+        self.monkeypatch.setattr(rj, "JOBS_DIR", self.state.JOBS_DIR)
+        self.monkeypatch.setattr(rj, "in_browse_root", lambda _: True)
+        async def no_run(*_, **__):
+            pass
+        self.monkeypatch.setattr(rj, "_run_job", no_run)
+        params = rj.JobParams(work_dir=str(work_dir))
+        async def call():
+            if path == "rerun":
+                await rj.rerun_job("t", params)
+            else:
+                await rj.create_job(params, analyze_only=True, draft=False)
+            await job._task
+        asyncio.run(call())
+        assert {k: v for k, v in job.params.items() if k.startswith("manual_")} == marks
+
+    @pytest.mark.parametrize("exit_code", [0, 1])
+    def test_360_scan_moves_marks_only_on_success(self, job, exit_code):
+        import asyncio
+        from webapp.routers import jobs as rj
+        (self.auto.parent / "360").mkdir()
+        sent, done, test = [], asyncio.Event(), self
+        async def broadcast(msg):
+            sent.append(msg)
+            if msg["type"] == "i360_status":
+                done.set()
+        class Proc:
+            returncode = None
+            @property
+            async def stdout(self):
+                test.pool(test.SHIFTED)
+                yield b"scanning\n"
+            async def wait(self):
+                self.returncode = exit_code
+        async def spawn(*_, **__):
+            return Proc()
+        job.broadcast, job.status = broadcast, "done"
+        self.monkeypatch.setattr(rj, "jobs", {"t": job})
+        self.monkeypatch.setattr(self.state, "insta360_sdk_path", lambda: Path("/sdk"))
+        self.monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        async def call():
+            await rj.insta360_scan("t")
+            assert (await rj.get_job("t"))["i360_running"]
+            await done.wait()
+        asyncio.run(call())
+        assert sent[-1] == {"type": "i360_status", "running": False} and not job._i360_running
+        moved = {"v-clip-003": "ban"} if exit_code == 0 else {"v-clip-002": "ban"}
+        assert job.params["manual_overrides"] == moved
+        assert bool(job.marks_at) == (exit_code == 0) == (
+            not (self.auto / "scene_positions.json").exists())

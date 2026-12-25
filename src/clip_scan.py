@@ -269,11 +269,12 @@ def _gps_excitement(stem: str, timestamps: list[float]) -> list[float] | None:
     try:
         from gps_index import build_gps_index, gps_excitement_series
         if _gps_idx is None:
-            _gps_idx = build_gps_index(WORK_DIR, rebuild=False)
-        track = _gps_idx.get(stem)
-        if not track:
+            _gps_idx = build_gps_index(WORK_DIR, ffprobe=FFPROBE)
+        gps = _gps_idx.get(stem)
+        if not gps:
             return None
-        exc = gps_excitement_series(track, timestamps, GPS_ALT_THRESH_M)
+        exc = gps_excitement_series(gps["track"], timestamps, GPS_ALT_THRESH_M,
+                                    start=gps["start"])
     except Exception as e:
         print(f"    GPS boost skipped: {e}")
         return None
