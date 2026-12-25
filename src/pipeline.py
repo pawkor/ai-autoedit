@@ -12,6 +12,7 @@ import asyncio
 import configparser
 import fcntl
 import json
+import math
 import os
 import pandas as pd
 import random
@@ -19,6 +20,7 @@ import re
 import signal
 import sys
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
@@ -143,6 +145,126 @@ def _check_ffmpeg_stage(ret: int, out: str, name: str, produced: Path) -> None:
         raise RuntimeError(
             f"postprocess stage '{name}' failed (code {ret}) — "
             f"original highlight kept untouched: {out.strip()[-300:]}")
+
+
+async def _probe_json(ffprobe: str, *args: str) -> dict:
+    _, out = await _run([ffprobe, "-v", "quiet", *args, "-of", "json"])
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {}
+
+
+def _frame_plan(pts: list[Fraction], keys: list[bool]) -> tuple[list[int], list[int]]:
+    """How ffmpeg's re-encode would lay the frames of a stream-copied film out.
+    pts are in frames. Clips joined without re-encoding overlap by a frame here
+    and there; ffmpeg drops as many, never fills gaps. Returns (indices to drop,
+    positions of the kept frames). Only the last frames of a clip are dropped,
+    because nothing refers to them."""
+    positions, drop, nxt = [], set(), 0
+    for i, x in enumerate(pts):
+        if x - nxt + 1 <= -0.6:
+            last = max(k for k in range(i + 1) if keys[k]) - 1
+            while last in drop:
+                last -= 1
+            if last < 0 or keys[last]:
+                raise ValueError("cannot drop overlapping frames")
+            drop.add(last)
+            continue
+        if x > nxt:
+            nxt = round(x)
+        positions.append(nxt)
+        nxt += 1
+    return sorted(drop), positions
+
+
+async def _fade_only_edges(src: Path, out: Path, dur: float, fade_dur: float,
+                           ffmpeg: str, ffprobe: str, enc: list, audio: list, hwaccel: list) -> str:
+    """Re-encode only the opening and the ending of the picture and copy the rest.
+    The audio is taken from src in one piece. Returns a log line; raises when it cannot be done exactly."""
+    from media_probe import expr_sum
+    info = await _probe_json(
+        ffprobe, "-select_streams", "v:0", "-show_entries",
+        "stream=index,codec_name,time_base,r_frame_rate:packet=pts,dts,flags", str(src))
+    st = info["streams"][0]
+    fps, tb = Fraction(st["r_frame_rate"]), Fraction(st["time_base"])
+    packets = info["packets"]
+    if (st["index"] != 0 or st["codec_name"] != "h264"
+            or any(p["pts"] != p["dts"] for p in packets)):
+        raise ValueError("unexpected stream layout")
+    times = [p["pts"] * tb for p in packets]
+    keys = ["K" in p["flags"] for p in packets]
+    first_tail = max((i for i, t in enumerate(times) if keys[i] and t <= dur - fade_dur), default=0)
+    end_head = next((i for i, t in enumerate(times) if keys[i] and t >= fade_dur), len(times))
+    if not 0 < end_head < first_tail:
+        raise ValueError("no suitable keyframes")
+    drop, positions = _frame_plan([t * fps for t in times], keys)
+    head_end, tail_start = times[end_head], times[first_tail]
+    # Dropped before encoding in the edges, as packets in the copied part.
+    drop_head = [i for i in drop if i < end_head]
+    drop_mid  = [i - len(drop_head) for i in drop if end_head <= i < first_tail]
+    drop_tail = [i - first_tail for i in drop if i >= first_tail]
+    # Seek and inpoint must not land before the keyframe, outpoint not after it.
+    up   = lambda t: f"{math.ceil(t * 1_000_000) / 1_000_000:.6f}"
+    down = lambda t: f"{math.floor(t * 1_000_000) / 1_000_000:.6f}"
+
+    head, tail = out.with_name("fade_head.mp4"), out.with_name("fade_tail.mp4")
+    parts = out.with_name("fade_parts.txt")
+    try:
+        for part, seek, frames, dropped, fade in (
+            (head, [], end_head, drop_head, f"fade=t=in:st=0:d={fade_dur}"),
+            (tail, ["-ss", up(tail_start)], len(times) - first_tail, drop_tail,
+             f"fade=t=out:st={dur - fade_dur - float(tail_start):.3f}:d={fade_dur}"),
+        ):
+            ret, log = await _run([
+                ffmpeg, *hwaccel, *seek, "-i", str(src), "-map", "0:v:0", "-vf",
+                f"select='not({expr_sum([f'eq(n,{i})' for i in dropped])})',{fade}",
+                "-fps_mode", "passthrough", "-frames:v", str(frames - len(dropped)), *enc, "-bf", "0",
+                "-map_metadata", "-1", str(part), "-y", "-loglevel", "error"])
+            _check_ffmpeg_stage(ret, log, part.stem, part)
+        parts.write_text(
+            f"file '{head}'\n"
+            f"file '{src}'\ninpoint {up(head_end)}\noutpoint {down(tail_start)}\n"
+            f"file '{tail}'\n")
+        # Times follow from the frame number, so nothing depends on the joins.
+        gaps = [f"gte(N,{n})*{b - a - 1}" for n, (a, b)
+                in enumerate(zip(positions, positions[1:]), 1) if b - a > 1]
+        frame = f"{fps.denominator}/{fps.numerator}/TB"
+        ts = f"round(({expr_sum(gaps)}+N+{positions[0]})*{frame})"
+        noise = f"noise=drop='{expr_sum([f'eq(n,{i})' for i in drop_mid])}'," if drop_mid else ""
+        ret, log = await _run([
+            ffmpeg, "-f", "concat", "-safe", "0", "-i", str(parts), "-i", str(src),
+            "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", *audio,
+            "-bsf:v", f"{noise}setts=ts='{ts}':duration='{frame}'",
+            str(out), "-y", "-loglevel", "error"])
+        _check_ffmpeg_stage(ret, log, "fade-join", out)
+        got = int((await _probe_json(ffprobe, "-select_streams", "v:0", "-show_entries",
+                                     "stream=nb_frames", str(out)))["streams"][0]["nb_frames"])
+        if got != len(positions):
+            raise ValueError(f"{got} frames instead of {len(positions)}")
+    finally:
+        for f in (head, tail, parts):
+            f.unlink(missing_ok=True)
+    return (f"fade: re-encoded {float(head_end):.1f}s + {dur - float(tail_start):.1f}s, "
+            f"copied {float(tail_start - head_end):.1f}s")
+
+
+async def _fade_highlight(src: Path, out: Path, dur: float, fade_dur: float,
+                          ffmpeg: str, ffprobe: str, enc: list, hwaccel: list,
+                          mux: tuple = ()) -> str:
+    """Fade in and out over the whole highlight. Returns a log line."""
+    # Same audio encode on both routes: its priming sets the audio/video offset.
+    audio = ["-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-map_metadata", "-1", *mux]
+    try:
+        return await _fade_only_edges(src, out, dur, fade_dur, ffmpeg, ffprobe, enc, audio, hwaccel)
+    except (ValueError, LookupError, TypeError, RuntimeError) as e:
+        reason = str(e)
+    ret, log = await _run([
+        ffmpeg, *hwaccel, "-i", str(src),
+        "-vf", f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}",
+        *enc, *audio, str(out), "-y", "-loglevel", "quiet"])
+    _check_ffmpeg_stage(ret, log, "fade-highlight", out)
+    return f"fade: re-encoded the whole film ({reason})"
 
 
 # ── Output naming ─────────────────────────────────────────────────────────────
@@ -339,16 +461,10 @@ async def apply_postprocess(
             _check_ffmpeg_stage(_ret, _out, "intro", intro_mp4)
 
             yield "  intro/outro [2/3] fading highlight..."
-            fade_out_hl = hl_dur - fade_dur
-            _ret, _out = await _run([
-                ffmpeg, *hwaccel, "-i", str(highlight),
-                "-vf", f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={fade_out_hl:.3f}:d={fade_dur}",
-                "-avoid_negative_ts", "make_zero",
-                "-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-map_metadata", "-1",
-                str(hl_faded), "-y", "-loglevel", "quiet",
-            ])
-            _check_ffmpeg_stage(_ret, _out, "fade-highlight", hl_faded)
+            yield "  " + await _fade_highlight(
+                highlight, hl_faded, hl_dur, fade_dur, ffmpeg, ffprobe,
+                ["-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p"], hwaccel,
+                ("-avoid_negative_ts", "make_zero"))
 
             yield "  intro/outro [3/3] outro + merge..."
             vf_outro = (
@@ -2443,16 +2559,9 @@ async def run(params: dict, work_dir: Path,
         _check_ffmpeg_stage(_ret, _out, "intro", intro_mp4)
 
         yield "  intro/outro [2/3] fading highlight..."
-        # Faded highlight
-        fade_out_hl = hl_dur - fade_dur
-        _ret, _out = await _run([
-            ffmpeg, *hwaccel, "-i", str(highlight),
-            "-vf", f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={fade_out_hl:.3f}:d={fade_dur}",
-            "-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
-            str(hl_faded), "-y", "-loglevel", "quiet",
-        ])
-        _check_ffmpeg_stage(_ret, _out, "fade-highlight", hl_faded)
+        yield "  " + await _fade_highlight(
+            highlight, hl_faded, hl_dur, fade_dur, ffmpeg, ffprobe,
+            ["-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p"], hwaccel)
 
         yield "  intro/outro [3/3] outro + merge..."
         # Outro card
