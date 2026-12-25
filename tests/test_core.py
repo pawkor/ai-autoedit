@@ -1928,7 +1928,7 @@ class TestKeyframeSampling:
             assert abs(t - (i + 0.5) * 3) <= 0.267 + 1e-9
 
     @pytest.mark.parametrize("keys,interval,dur", [
-        ([i * 1.001 for i in range(60)], 2.0, 60.0),               # just over half
+        ([i * 1.06 for i in range(57)], 2.0, 60.0),                # over half + 5%
         ([0.0, 1.0, 4.0, 5.0], 3.0, 6.0),                          # one long gap
         ([2.0, 3.0, 4.0], 3.0, 5.0),                               # starts late
         ([0.0, 1.0], 3.0, 4.0),                                    # nothing at the end
@@ -1937,6 +1937,13 @@ class TestKeyframeSampling:
     def test_sparse_keyframes_are_refused(self, keys, interval, dur):
         from media_probe import nearest_keyframes
         assert nearest_keyframes(keys, interval, dur) is None
+
+    @pytest.mark.parametrize("dur", [60.0, 60.9, 931.2, 3.0, 2.0])
+    def test_keyframe_every_1001_ms_is_enough_for_2_s(self, dur):
+        from media_probe import nearest_keyframes
+        got = nearest_keyframes([i * 1.001 for i in range(int(dur / 1.001) + 1)], 2.0, dur)
+        assert len(got) == max(1, int(dur / 2 + 0.5)) == len(set(got))
+        assert all(i * 2 <= t < (i + 1) * 2 for i, t in enumerate(got))
 
     def test_keyframe_list_skips_other_packets(self, monkeypatch):
         import media_probe
@@ -2002,3 +2009,135 @@ class TestFadeFramePlan:
             tmp_path / "a.mp4", tmp_path / "b.mp4", 30.0, 1.0, "ffmpeg", "ffprobe", [], []))
         assert "whole film (no suitable keyframes)" in line
         assert "fade=t=in:st=0:d=1.0,fade=t=out:st=29.000:d=1.0" in calls[0]
+
+
+# ── The film ends with the music that is heard ───────────────────────────────
+
+class TestMusicEnd:
+    """Tracks are built from (seconds, start dB, end dB) pieces."""
+    CARD = 3.0
+    CASES = {
+        "plays to the end": [(90, 0, 0)],
+        "silence":          [(80, 0, 0), (10, -120, -120)],
+        "fade":             [(80, 0, 0), (6, 0, -36), (4, -120, -120)],
+        "long fade":        [(50, 0, 0), (40, 0, -40)],
+        "quiet ending":     [(75, 0, 0), (12, -18, -18), (3, -120, -120)],
+    }
+
+    @staticmethod
+    def track(monkeypatch, pieces):
+        """Make ffmpeg "decode" the pieces as noise. None = decoding fails."""
+        import subprocess
+        import numpy as np
+        real = subprocess.run
+        if pieces is not None:
+            db = np.concatenate([np.linspace(a, b, int(sec * 8000)) for sec, a, b in pieces])
+            y = np.random.default_rng(1).normal(0, 0.2, len(db)) * 10 ** (db / 20)
+            raw = y.astype(np.float32).tobytes()
+
+        def run(cmd, *a, **k):
+            if "f32le" not in cmd:
+                return real(cmd, *a, **k)
+            ok = pieces is not None
+            return subprocess.CompletedProcess(cmd, 0 if ok else 1, raw if ok else b"", b"")
+        monkeypatch.setattr(subprocess, "run", run)
+
+    def end(self, monkeypatch, case, card=CARD, beats=()):
+        import music_driven
+        self.track(monkeypatch, self.CASES[case])
+        return (music_driven.measure_music_end(Path("x.mp3")),
+                music_driven.last_shot_end(Path("x.mp3"), 90.0, card, list(beats)))
+
+    def test_track_without_silence_is_unchanged(self, monkeypatch):
+        got, end = self.end(monkeypatch, "plays to the end", beats=[86.5, 87.2])
+        assert got == (90.0, 90.0, 90.0) and end == (87.0, False)
+
+    def test_silence_after_a_sudden_stop(self, monkeypatch):
+        (fade, audible, _), (end, moved) = self.end(monkeypatch, "silence")
+        assert audible == pytest.approx(80, abs=0.2) and audible - fade < 1
+        assert end == pytest.approx(77, abs=0.2) and moved       # the card fits before it
+
+    def test_fade_carries_the_end_card(self, monkeypatch):
+        (fade, audible, _), (end, _) = self.end(monkeypatch, "fade")
+        assert fade == pytest.approx(80.3, abs=0.6)
+        assert audible == pytest.approx(85, abs=0.3)
+        assert end == fade
+
+    def test_long_fade_shortens_the_film_by_8_s_at_most(self, monkeypatch):
+        (fade, audible, _), (end, _) = self.end(monkeypatch, "long fade")
+        assert audible == pytest.approx(80, abs=1.0)
+        assert audible - fade == pytest.approx(8, abs=0.11) and end == fade
+
+    def test_quiet_ending_is_not_a_fade(self, monkeypatch):
+        (fade, audible, _), (end, _) = self.end(monkeypatch, "quiet ending")
+        assert audible == pytest.approx(87, abs=0.2) and audible - fade < 1
+        assert end == pytest.approx(84, abs=0.2)
+
+    def test_without_cards_the_film_ends_with_the_sound(self, monkeypatch):
+        for case in ("fade", "silence", "quiet ending"):
+            (_, audible, _), (end, _) = self.end(monkeypatch, case, card=0.0, beats=range(90))
+            assert end == audible
+
+    def test_beat_within_a_second_is_used(self, monkeypatch):
+        (fade, audible, _), _ = self.end(monkeypatch, "fade")
+        assert self.end(monkeypatch, "fade", beats=[fade - 5, fade - 0.8])[1][0] == fade - 0.8
+        assert self.end(monkeypatch, "fade", beats=[fade - 1.2])[1][0] == fade
+        # Never so late that the card would outlast the music.
+        latest = self.end(monkeypatch, "silence")[1][0]
+        assert self.end(monkeypatch, "silence", beats=[latest + 0.2, latest - 0.9])[1][0] == latest - 0.9
+
+    def test_unmeasurable_track_uses_the_file_length(self, monkeypatch, capsys):
+        import music_driven
+        self.track(monkeypatch, None)
+        assert music_driven.last_shot_end(Path("x"), 90.0, 3.0, []) == (87.0, False)
+        self.track(monkeypatch, [(90, -120, -120)])
+        assert music_driven.last_shot_end(Path("x"), 90.0, 3.0, []) == (87.0, False)
+        assert capsys.readouterr().out.count("could not be measured") == 2
+
+    def project(self, tmp_path, monkeypatch, case, extra=""):
+        self.track(monkeypatch, self.CASES[case])
+        music = _music(n=160)                       # beats every 0.5 s, up to 79.5 s
+        music["duration"] = 90.0
+        return _Project(tmp_path, monkeypatch, music=music, config=(
+            "[music_driven]\ndedup_similarity = 0\n"
+            f"[intro_outro]\nduration = {self.CARD}\n{extra}"))
+
+    @pytest.mark.parametrize("extra,card,end", [
+        ("", 3.0, 79.5), ("[job]\nno_intro = true\n", 0.0, 85.0)])
+    def test_dry_run_stops_there(self, tmp_path, monkeypatch, extra, card, end):
+        import json
+        p = self.project(tmp_path, monkeypatch, "fade", extra)
+        seq = p.run()
+        saved = json.loads((p.auto / "preview_sequence.json").read_text())
+        assert saved["last_shot"]["end"] == pytest.approx(end, abs=0.3)
+        shots = sum(s["duration"] for s in seq)
+        assert saved["music_ss"] + card + shots == pytest.approx(saved["last_shot"]["end"], abs=0.1)
+
+    @pytest.mark.parametrize("built", [True, False])
+    def test_saved_sequence_stops_there_too(self, tmp_path, monkeypatch, built):
+        import json
+        import music_driven
+        # Two thirds of this file are silent: far more than a 10% cut.
+        self.track(monkeypatch, [(30, 0, 0), (60, -120, -120)])
+        monkeypatch.setattr(music_driven, "_probe_clip_duration", lambda *a: 90.0)
+        auto = tmp_path / "_autoframe"
+        auto.mkdir()
+        (tmp_path / "config.ini").write_text(f"[intro_outro]\nduration = {self.CARD}\n")
+        data = {"sequence": [{"scene": f"s{i}", "duration": 3.0} for i in range(28)], "music_ss": 0.5}
+        if built:
+            data["last_shot"] = {"music": "song.mp3", "end": 26.5}
+        (auto / "preview_sequence.json").write_text(json.dumps(data))
+        got = []
+        monkeypatch.setattr(music_driven, "render", lambda edit, *a, **k: got.extend(edit))
+        music_driven.assemble(tmp_path, Path("song.mp3"), use_saved_sequence=True)
+        shots = sum(s["duration"] for s in got)
+        assert 0.5 + self.CARD + shots == pytest.approx(26.5 if built else 27.0, abs=0.25)
+
+    def test_webapp_keeps_the_boundary_when_the_timeline_is_saved(self, tmp_path):
+        import json
+        from webapp.routers.jobs import _saved_music_sync
+        f = tmp_path / "preview_sequence.json"
+        assert _saved_music_sync(f) == {"music_ss": 0.0}
+        sync = {"music_ss": 0.52, "last_shot": {"music": "a", "end": 310.9}}
+        f.write_text(json.dumps({"sequence": [], **sync}))
+        assert _saved_music_sync(f) == sync
