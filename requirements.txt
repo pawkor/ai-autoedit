@@ -9,6 +9,7 @@ websockets==14.2
 # torch+cu128: installed via --extra-index-url in Dockerfile
 torch==2.11.0+cu128
 torchvision==0.26.0+cu128
+torchaudio==2.11.0+cu128
 open_clip_torch==3.3.0
 transformers>=4.40.0
 opencv-python-headless==4.13.0.92

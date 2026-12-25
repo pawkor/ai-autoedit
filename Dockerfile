@@ -42,7 +42,8 @@ WORKDIR /app
 # when requirements.txt changes. Versions must match requirements.txt.
 RUN pip install --no-cache-dir --break-system-packages \
         --extra-index-url https://download.pytorch.org/whl/cu128 \
-        torch==2.11.0+cu128 torchvision==0.26.0+cu128 open_clip_torch==3.3.0
+        torch==2.11.0+cu128 torchvision==0.26.0+cu128 torchaudio==2.11.0+cu128 \
+        open_clip_torch==3.3.0
 
 # Install remaining dependencies (torch already satisfied, skipped by pip)
 # Note: decord (gpu_detect.py) is NOT included — requires building from source
