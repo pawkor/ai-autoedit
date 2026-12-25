@@ -1216,6 +1216,17 @@ async def preview_sequence(job_id: str, request: Request):
         job._timeline_building = False
 
 
+def _saved_music_sync(seq_path: Path) -> dict:
+    """What the last dry-run worked out from the beats: reordering slots in the
+    UI must not reset it."""
+    try:
+        old = json.loads(seq_path.read_text())
+        return {"music_ss": float(old.get("music_ss") or 0.0),
+                **({"last_shot": old["last_shot"]} if old.get("last_shot") else {})}
+    except Exception:
+        return {"music_ss": 0.0}
+
+
 async def _preview_sequence_inner(job_id: str):
     job = jobs.get(job_id)
     if not job:
@@ -1260,15 +1271,8 @@ async def _preview_sequence_inner(job_id: str):
     # Manual timeline takes priority — skip dry-run
     manual_tl = job.params.get("manual_timeline")
     if manual_tl and isinstance(manual_tl, list) and len(manual_tl) > 0:
-        # Preserve beat-aligned music offset from the last dry-run.
-        _music_ss_saved = 0.0
-        try:
-            _old_seq = json.loads(seq_path.read_text())
-            _music_ss_saved = float(_old_seq.get("music_ss") or 0.0)
-        except Exception:
-            pass
         seq_data = {"sequence": manual_tl, "music": music_path_str,
-                    "music_ss": _music_ss_saved}
+                    **_saved_music_sync(seq_path)}
         seq_path.write_text(json.dumps(seq_data))
         for slot in manual_tl:
             fp = slot.get("frame_path")
@@ -2164,18 +2168,10 @@ async def render_music_driven(job_id: str, data: dict = Body(default={})):
                 if _use_saved:
                     _seq_path = job.auto_dir() / "preview_sequence.json"
                     _seq_path.parent.mkdir(parents=True, exist_ok=True)
-                    # Preserve beat-aligned music offset from the last dry-run —
-                    # slot reordering in the UI must not reset it to 0.
-                    _music_ss_saved = 0.0
-                    try:
-                        _old_seq = json.loads(_seq_path.read_text())
-                        _music_ss_saved = float(_old_seq.get("music_ss") or 0.0)
-                    except Exception:
-                        pass
                     _seq_path.write_text(json.dumps({
                         "sequence": _manual_tl,
                         "music":    music_path_str,
-                        "music_ss": _music_ss_saved,
+                        **_saved_music_sync(_seq_path),
                     }))
 
                 cmd = [sys.executable, str(SCRIPT_DIR / "music_driven.py"),

@@ -430,6 +430,90 @@ def analyze_music(music_path: Path) -> dict:
 
 # ── Cut schedule ──────────────────────────────────────────────────────────────
 
+_AUDIBLE_DB   = 30.0    # below the typical loudness of the track = not heard
+_FADE_MAX_SEC = 8.0     # the fade starts at most this long before the audible end
+
+
+def measure_music_end(music_path: Path, ffmpeg: str = "ffmpeg") -> tuple[float, float, float] | None:
+    """(fade start, audible end, decoded length) in seconds, None when it cannot
+    be measured. All three are equal when the track plays up to the end of the file."""
+    sr, hop = 8000, 800                                   # 0.1 s steps
+    try:
+        r = subprocess.run([ffmpeg, "-v", "error", "-i", str(music_path), "-map", "0:a:0",
+                            "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], capture_output=True)
+    except OSError:
+        return None
+    y = np.frombuffer(r.stdout[:len(r.stdout) // 4 * 4], np.float32).astype(float)
+    n = len(y) // hop
+    if r.returncode != 0 or n < 100:
+        return None
+    power = (y[:n * hop].reshape(-1, hop) ** 2).mean(axis=1)
+    total = np.concatenate([[0.0], np.cumsum(power)])
+    lo, hi = np.maximum(np.arange(n) - 5, 0), np.minimum(np.arange(n) + 5, n)
+    short = 10 * np.log10(np.maximum(power, 1e-12))
+    level = 10 * np.log10(np.maximum((total[hi] - total[lo]) / (hi - lo), 1e-12))   # 1 s
+    if not (level > -60).any():
+        return None
+    end = int(np.nonzero(short > np.median(level[level > -60]) - _AUDIBLE_DB)[0][-1]) + 1
+    # Back from the end for as long as the last 2 s kept getting quieter; a
+    # quiet passage that holds its level stops it.
+    fade = min(end, n - 1)
+    while fade > max(20, end - _FADE_MAX_SEC * 10) and level[fade - 20] - level[fade] >= 1.5:
+        fade -= 1
+    length = len(y) / sr
+    if length - end / 10 < 0.3 and level[fade] - level[-1] < 6:
+        return length, length, length
+    return fade / 10, end / 10, length
+
+
+def last_shot_end(music_path: Path, duration: float, card: float,
+                  beat_times: list[float], ffmpeg: str = "ffmpeg") -> tuple[float, bool]:
+    """Where in the track the last shot ends: at the start of the fade, on a beat
+    when one is near, with the end card over before the music is. card: length of
+    the end card, 0 without cards. Second value: False when that is simply the
+    end of the file."""
+    measured = measure_music_end(music_path, ffmpeg)
+    if measured is None:
+        print(f"  Music end: could not be measured, using the file length {duration:.1f}s", flush=True)
+        return duration - card, False
+    fade, audible, length = measured
+    if audible >= length:
+        fade = audible = duration
+        end, moved = duration - card, False
+    else:
+        audible, moved = min(audible, duration), True
+        end = latest = audible - card
+        if card > 0:
+            end = min(fade, latest)
+            near = [b for b in beat_times if abs(b - end) <= 1.0 and b <= latest]
+            end = min(near, key=lambda b: abs(b - end), default=end)
+    print(f"  Music end: file {duration:.1f}s  fade from {fade:.1f}s  "
+          f"audible to {audible:.1f}s  last shot to {end:.1f}s", flush=True)
+    return end, moved
+
+
+def _fit_schedule(schedule: list[dict], end: float, exact: bool) -> list[dict]:
+    """Cut the schedule at end, or fill the rest with calm slots. exact: the last
+    slot reaches end even when the rest is too short for a slot of its own."""
+    schedule = [s for s in schedule if s["start"] < end]
+    if schedule and schedule[-1]["end"] > end:
+        schedule[-1] = {**schedule[-1], "end": end, "duration": end - schedule[-1]["start"]}
+        if exact and len(schedule) > 1 and schedule[-1]["duration"] < 0.4:
+            schedule.pop()
+    gap = end - schedule[-1]["end"]
+    if gap > 1.5:
+        t = schedule[-1]["end"]
+        while t < end - 1.0:
+            dur = min(4.0, end - t)
+            schedule.append({"start": t, "end": t + dur, "duration": dur,
+                             "energy": 0.2, "n_beats": 4})
+            t += dur
+        print(f"  Tail fill: +{gap:.1f}s  schedule now {len(schedule)} slots")
+    if exact:
+        schedule[-1] = {**schedule[-1], "end": end, "duration": end - schedule[-1]["start"]}
+    return schedule
+
+
 _PER_BEAT_KEYS = ("beat_times", "beat_energy", "section_energy",
                   "onset_energy", "harm_energy")
 
@@ -1821,26 +1905,19 @@ def assemble(
         _set_music_starts(edit)
         music_ss = float(seq_data.get("music_ss") or 0.0)
 
-        # Cap sequence so that clips + intro + outro <= music length.
-        # pipeline.py adds intro_dur + outro_dur (default 3s each) after render,
-        # so we must leave that headroom here, same as the normal render path.
-        try:
-            _r = subprocess.run(
-                [ffprobe, "-v", "quiet", "-show_entries", "format=duration",
-                 "-of", "csv=p=0", str(music_path)],
-                capture_output=True, text=True, timeout=5,
-            )
-            _music_dur = float(_r.stdout.strip()) if _r.stdout.strip() else 0.0
-        except Exception:
-            _music_dur = 0.0
+        # Cap the sequence at the same point of the track as the dry-run does.
+        _music_dur = _probe_clip_duration(music_path, ffprobe)
         if _music_dur > 0:
             _no_intro_cfg = _cp.getboolean("job", "no_intro", fallback=False)
             _card_dur_cfg = _cp.getfloat("intro_outro", "duration", fallback=3.0) if not _no_intro_cfg else 0.0
-            # Music is consumed from music_ss, so only the remainder is
-            # available for clips + intro/outro cards.
-            _avail = max(0.0, _music_dur - music_ss)
-            _cap_dur = _avail - _card_dur_cfg * 2  # reserve intro + outro
-            _cap_dur = max(_cap_dur, _avail * 0.9)  # never shave more than 10%
+            # Beats are known only to the dry-run, so it leaves the one it chose.
+            _built = seq_data.get("last_shot") or {}
+            _beat = [float(_built["end"])] if _built.get("music") == str(music_path) else []
+            _end, _ = last_shot_end(music_path, _music_dur, _card_dur_cfg, _beat, ffmpeg)
+            _cap_dur = _end - music_ss - _card_dur_cfg
+            _total = sum(float(s.get("duration", 0)) for s in edit)
+            if _total - _cap_dur < 0.1:      # slots are saved rounded to 0.01 s
+                _cap_dur = max(_cap_dur, _total)
             _accum = 0.0
             _capped = []
             for slot in edit:
@@ -2183,29 +2260,11 @@ def assemble(
             min_sub_dur=_min_ultra
         )
 
-    # Reserve intro + outro card time; trim slots that exceed available window.
-    _reserve    = _card_dur * 2
-    avail_dur   = music_info["duration"] - music_ss - _reserve
-    # Slot times are absolute; after intro sync the first one is not at 0.
-    avail_end   = schedule[0]["start"] + avail_dur
-    schedule = [s for s in schedule if s["start"] < avail_end]
-    if schedule and schedule[-1]["end"] > avail_end:
-        schedule[-1] = {**schedule[-1], "end": avail_end,
-                        "duration": avail_end - schedule[-1]["start"]}
-
-    tail_gap    = avail_end - schedule[-1]["end"]
-    if tail_gap > 1.5:
-        t = schedule[-1]["end"]
-        while t < avail_end - 1.0:
-            slot_dur = min(4.0, avail_end - t)
-            if slot_dur < 1.0:
-                break
-            schedule.append({
-                "start": t, "end": t + slot_dur,
-                "duration": slot_dur, "energy": 0.2, "n_beats": 4,
-            })
-            t += slot_dur
-        print(f"  Tail fill: +{tail_gap:.1f}s  schedule now {len(schedule)} slots")
+    _last_shot, _exact_end = last_shot_end(music_path, music_info["duration"], _card_dur,
+                                           beat_times, ffmpeg)
+    # The first slot plays at music_ss + card, whatever its own start says.
+    schedule = _fit_schedule(
+        schedule, schedule[0]["start"] + _last_shot - music_ss - _card_dur, _exact_end)
 
     # Photos take their slots now; match_clips() fills the remaining ones.
     _photo_paths: list[str] = []
@@ -2731,6 +2790,7 @@ def assemble(
         out_json.write_text(_json.dumps(
             {"sequence": seq, "music": str(music_path),
              "music_ss": round(music_ss, 3),
+             "last_shot": {"music": str(music_path), "end": round(_last_shot, 3)},
              **({"low_pool": _low_pool} if _low_pool else {})}, indent=2))
         print(f"Dry-run complete → {len(seq)} slots → {out_json}")
         return out_json
