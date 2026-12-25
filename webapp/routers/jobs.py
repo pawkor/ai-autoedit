@@ -3212,11 +3212,12 @@ async def get_photos(job_id: str):
 
 
 def _clip_params(footage_sec: float, music_sec: float) -> dict:
-    """Scan parameters that give about 3 clips per ~2 s slot of the track."""
+    """Scan parameters that give about 6 clips per ~2 s slot of the track,
+    because the filters leave far fewer."""
     slots = (music_sec or 240.0) / 2
     def whole(x: float, lo: int, hi: int) -> int:
         return min(hi, max(lo, int(x + 0.5)))
-    min_gap = whole(footage_sec / (3 * slots), 10, 60)
+    min_gap = whole(footage_sec / (6 * slots), 10, 60)
     return {"min_gap": min_gap, "interval": whole(min_gap / 6, 2, 4),
             "clip_dur": whole(min_gap * 0.3, 6, 12)}
 

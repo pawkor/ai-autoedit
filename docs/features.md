@@ -9,7 +9,7 @@ Status legend: ✅ Done · 🔄 In progress · 💡 Planned · ❌ Not planned
 | PySceneDetect scene splitting | ✅ | configurable threshold + min_scene_len |
 | CLIP-first mode | ✅ | skips scenedetect; frame scanning + CLIP peak extraction; `-clip-NNN` clips |
 | CLIP-first 3-phase incremental cache | ✅ | model/interval→full rescan; min_gap→reselect peaks (GPU); clip_dur→reextract ffmpeg only (no GPU); no change→skip; per-file coverage check on recovery |
-| Auto-suggest clip params | ✅ | longest camera + track length → about 3 clips per slot; auto-fills on new project dir select; ↻ Auto button |
+| Auto-suggest clip params | ✅ | longest camera + track length → about 6 clips per slot before filtering; auto-fills on new project dir select; ↻ Auto button |
 | CLIP scoring (GPU) | ✅ | CLIP-first: `[clip_scan]` model (default SigLIP2 SO400M/webli); Traditional: `[clip_scoring]` model (ViT-L-14/openai); positive/negative prompts, neg_weight; multi-frame (_f0/_f1/_f2) |
 | Score all cameras (allcam CSV) | ✅ | `scene_scores_allcam.csv`; auto-enabled with CLIP-first |
 | LAION Aesthetic Predictor | ✅ | MLP on ViT-L-14/openai embeddings; direct path only for that exact backbone, otherwise dedicated ViT-L-14 pass on peak frames; `aesthetic_score` column in CSV |
