@@ -255,13 +255,34 @@ def update_config_ini(cfg_path: Path, updates: dict[str, dict[str, str]]):
 
     result = list(lines)
     appended: dict[str, list[str]] = {}
+    # Clearing a field (value == "") deletes the line instead of writing
+    # "key = " — an empty-but-present value only satisfies configparser's
+    # `fallback=` when the key is fully ABSENT, not merely empty; every
+    # direct `cp.getfloat(...)`/`cp.getint(...)` call in src/*.py (no
+    # try/except around it) crashes with ValueError otherwise. Confirmed
+    # crashing select_scenes.py on a real project after clearing
+    # gps_weight via Settings (2026-10-11) — same root cause had already
+    # surfaced once before as a silently-skipped GPS-annotation warning
+    # elsewhere. One fix here covers every downstream reader instead of
+    # patching each read site.
+    to_delete: set[int] = set()
 
     for section, kvs in updates.items():
         for key, value in kvs.items():
-            if (section, key) in key_line:
+            if value == "" and (section, key) in key_line:
+                to_delete.add(key_line[(section, key)])
+            elif (section, key) in key_line:
                 result[key_line[(section, key)]] = f"{key} = {value}"
-            else:
+            elif value != "":
                 appended.setdefault(section, []).append(f"{key} = {value}")
+
+    if to_delete:
+        # Deleting lines shifts every later line's index down by one —
+        # section_end (computed on the original, un-shortened `lines`)
+        # must be adjusted before it's used as an insertion point below.
+        _shift = lambda idx: idx - sum(1 for d in to_delete if d <= idx)
+        section_end = {s: _shift(i) for s, i in section_end.items()}
+        result = [ln for i, ln in enumerate(result) if i not in to_delete]
 
     for section, new_lines in appended.items():
         if section in section_end:

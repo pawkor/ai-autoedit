@@ -712,8 +712,47 @@ def reintegrate(auto_dir: Path) -> int:
     return len(rows)
 
 
+def _write_motion_cache(auto_dir: Path, scenes: list[str], durations: dict,
+                        ffmpeg: str = "ffmpeg", workers: int = 2) -> None:
+    """Pre-populate motion_cache.json for newly-merged 360 clips (2026-10-07)
+    — same motivation as clip_scan.py's copy: music_driven.py --dry-run
+    (Build Timeline) reads this cache instead of fabricating motion=0. The
+    "stopped rider, camper passing" clip that triggered this fix was a 360
+    clip, so this script needs the same hook, not just clip_scan.py.
+    See CLAUDE.md "Wada music-driven"."""
+    from media_probe import (motion_profile, motion_cache_fingerprint,
+                             load_motion_cache, motion_cache_lookup, save_motion_cache)
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    autocut = auto_dir / "autocut"
+    mc_path = auto_dir / "motion_cache.json"
+    mcache = load_motion_cache(mc_path)
+
+    def _measure(scene):
+        clip_path = autocut / f"{scene}.mp4"
+        if motion_cache_lookup(mcache, scene, clip_path):
+            return None
+        fp = motion_cache_fingerprint(clip_path)
+        if fp is None:
+            return None
+        dur = durations.get(scene, 6.0)
+        peak_t, lvl = motion_profile(clip_path, duration=dur, ffmpeg_bin=ffmpeg)
+        return scene, {"mtime": fp[0], "size": fp[1], "dur": dur, "peak": peak_t, "lvl": lvl}
+
+    new = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for fut in as_completed([pool.submit(_measure, s) for s in scenes]):
+            res = fut.result()
+            if res:
+                mcache[res[0]] = res[1]
+                new += 1
+    save_motion_cache(mc_path, mcache)  # no valid_scenes prune — other producers own other entries
+    if scenes:
+        print(f"  Motion cache (360): {new} new, {len(scenes) - new} reused ({len(scenes)} clips)")
+
+
 def merge_outputs(auto_dir: Path, new_rows: list[dict],
-                  cam_sources: list[str], durations: dict) -> None:
+                  cam_sources: list[str], durations: dict,
+                  ffmpeg: str = "ffmpeg") -> None:
     csv_path = auto_dir / "scene_scores_allcam.csv"
     existing: list[dict] = []
     cols = list(CSV_COLS)
@@ -759,6 +798,9 @@ def merge_outputs(auto_dir: Path, new_rows: list[dict],
             dc = {}
     dc.update(durations)
     dc_path.write_text(json.dumps(dc, indent=1))
+
+    if new_rows:
+        _write_motion_cache(auto_dir, [r["scene"] for r in new_rows], durations, ffmpeg)
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
@@ -934,7 +976,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
             cam_sources.append(stem_r)
 
     if new_rows:
-        merge_outputs(auto_dir, new_rows, cam_sources, durations)
+        merge_outputs(auto_dir, new_rows, cam_sources, durations, ffmpeg=ffmpeg)
         save_manifest(auto_dir, new_rows, cam_sources, durations)
         log(f"Done: {n_clips} new clip(s), {len(new_rows)} pool entries "
             f"({len(cam_sources)} source file(s), camera=360)")

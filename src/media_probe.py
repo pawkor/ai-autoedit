@@ -75,6 +75,92 @@ def probe_nvenc(ffmpeg: str = "ffmpeg", timeout: float = 15.0) -> tuple[bool, st
     return True, ""
 
 
+def motion_profile(clip_path: Path, duration: float, ffmpeg_bin: str = "ffmpeg",
+                   n_samples: int = 24) -> tuple[float, float]:
+    """(motion_peak_time, mean_motion_level) for a clip via ffmpeg frame diff.
+
+    THE single copy (2026-10-07): was duplicated inline in music_driven.py's
+    render path; clip_scan.py/insta360_scan.py now call this too at extraction
+    time so Build Timeline (dry-run) can read real motion from motion_cache.json
+    instead of fabricating zero. No cv2 / libGL dependency.
+    """
+    if duration < 0.5:
+        return 0.0, 0.0
+    W, H = 160, 90
+    target_fps = n_samples / duration
+    try:
+        r = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+             "-i", str(clip_path),
+             "-vf", f"fps={target_fps:.6f},scale={W}:{H},format=gray",
+             "-f", "rawvideo", "pipe:1"],
+            capture_output=True, timeout=30,
+        )
+    except Exception:
+        return duration * 0.3, 0.0
+
+    raw = r.stdout
+    frame_size = W * H
+    n_frames = len(raw) // frame_size
+    if n_frames < 2:
+        return duration * 0.3, 0.0
+
+    import numpy as np
+    frames = [
+        np.frombuffer(raw[i * frame_size:(i + 1) * frame_size], dtype=np.uint8).astype(np.float32)
+        for i in range(n_frames)
+    ]
+    diffs = [
+        ((i / n_frames) * duration, float(np.mean(np.abs(frames[i] - frames[i - 1]))))
+        for i in range(1, n_frames)
+    ]
+    diff_vals = [d for _, d in diffs]
+    peak_t = diffs[int(np.argmax(diff_vals))][0]
+    return peak_t, float(np.mean(diff_vals))
+
+
+def motion_cache_fingerprint(path: Path) -> tuple[float, int] | None:
+    """(rounded mtime, size) fingerprint used to validate a motion_cache.json
+    entry against the clip file currently on disk. None if the file is gone."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return round(st.st_mtime, 3), st.st_size
+
+
+def load_motion_cache(cache_path: Path) -> dict:
+    try:
+        if cache_path.exists():
+            return json.loads(cache_path.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def motion_cache_lookup(cache: dict, scene: str, clip_path: Path) -> dict | None:
+    """Return the cached {"dur","peak","lvl",...} entry for `scene` iff it
+    matches clip_path's current mtime+size, else None (stale or missing)."""
+    fp = motion_cache_fingerprint(clip_path)
+    if fp is None:
+        return None
+    entry = cache.get(scene)
+    if not entry or entry.get("mtime") != fp[0] or entry.get("size") != fp[1]:
+        return None
+    return entry
+
+
+def save_motion_cache(cache_path: Path, cache: dict, valid_scenes: set | None = None) -> None:
+    """Write the merged cache. valid_scenes, when given, prunes entries whose
+    clip no longer exists (same pattern as the pre-2026-10-07 inline version)."""
+    try:
+        if valid_scenes is not None:
+            cache = {k: v for k, v in cache.items() if k in valid_scenes}
+        cache_path.write_text(json.dumps(cache))
+    except Exception:
+        pass
+
+
 def creation_epoch(path: Path, ffprobe: str = "ffprobe",
                    timeout: float = 10.0):
     """format_tags.creation_time of a media file → epoch float, or None.

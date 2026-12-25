@@ -764,45 +764,12 @@ def _apply_high_energy_beat_lock(schedule: list[dict], beat_times: list[float],
 
 
 # ── Motion analysis ───────────────────────────────────────────────────────────
-
-def motion_profile(clip_path: Path, duration: float, ffmpeg_bin: str = "ffmpeg",
-                   n_samples: int = 24) -> tuple[float, float]:
-    """
-    (motion_peak_time, mean_motion_level) for a clip via ffmpeg frame diff.
-    No cv2 / libGL dependency.
-    """
-    if duration < 0.5:
-        return 0.0, 0.0
-    W, H = 160, 90
-    target_fps = n_samples / duration
-    try:
-        r = subprocess.run(
-            [ffmpeg_bin, "-hide_banner", "-loglevel", "error",
-             "-i", str(clip_path),
-             "-vf", f"fps={target_fps:.6f},scale={W}:{H},format=gray",
-             "-f", "rawvideo", "pipe:1"],
-            capture_output=True, timeout=30,
-        )
-    except Exception:
-        return duration * 0.3, 0.0
-
-    raw = r.stdout
-    frame_size = W * H
-    n_frames = len(raw) // frame_size
-    if n_frames < 2:
-        return duration * 0.3, 0.0
-
-    frames = [
-        np.frombuffer(raw[i * frame_size:(i + 1) * frame_size], dtype=np.uint8).astype(np.float32)
-        for i in range(n_frames)
-    ]
-    diffs = [
-        ((i / n_frames) * duration, float(np.mean(np.abs(frames[i] - frames[i - 1]))))
-        for i in range(1, n_frames)
-    ]
-    diff_vals = [d for _, d in diffs]
-    peak_t = diffs[int(np.argmax(diff_vals))][0]
-    return peak_t, float(np.mean(diff_vals))
+# motion_profile() + motion_cache_*() moved to media_probe.py (2026-10-07):
+# clip_scan.py/insta360_scan.py now call them too, at extraction time, so
+# Build Timeline (dry-run below) can read real motion from motion_cache.json
+# instead of fabricating zero — see CLAUDE.md "Wada music-driven" section.
+from media_probe import (motion_profile, motion_cache_fingerprint,
+                         load_motion_cache, motion_cache_lookup, save_motion_cache)
 
 
 def analyse_clips(autocut_dir: Path, scene_scores: dict,
@@ -846,14 +813,10 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
 
     # Motion of a clip never changes between Builds — cache (peak, level,
     # duration) keyed by the clip file's mtime+size so a repeat Build skips
-    # every ffprobe/ffmpeg invocation for unchanged clips.
+    # every ffprobe/ffmpeg invocation for unchanged clips. Same cache file
+    # clip_scan.py/insta360_scan.py pre-populate at extraction time.
     _mcache_path = autocut_dir.parent / "motion_cache.json"
-    _mcache: dict = {}
-    try:
-        if _mcache_path.exists():
-            _mcache = _json.loads(_mcache_path.read_text())
-    except Exception:
-        _mcache = {}
+    _mcache = load_motion_cache(_mcache_path)
     _mcache_new: dict = {}   # entries computed this run (merged + saved below)
 
     def _analyse_one(item):
@@ -861,13 +824,8 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
         clip_path = autocut_dir / f"{scene}.mp4"
         if not clip_path.exists():
             return None
-        try:
-            _fst = clip_path.stat()
-        except OSError:
-            return None
-        _c = _mcache.get(scene)
-        if (_c and _c.get("mtime") == round(_fst.st_mtime, 3)
-                and _c.get("size") == _fst.st_size):
+        _c = motion_cache_lookup(_mcache, scene, clip_path)
+        if _c:
             clip_dur, peak_t, motion_lvl = _c["dur"], _c["peak"], _c["lvl"]
             if clip_dur < 0.5:
                 return None
@@ -882,6 +840,9 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
                 "camera":         stem_to_camera.get(src, "unknown") if stem_to_camera else "unknown",
                 "clip_time_norm": stem_to_time.get(src) if stem_to_time else None,
             }
+        _fp = motion_cache_fingerprint(clip_path)
+        if _fp is None:
+            return None
         try:
             r = subprocess.run(
                 [ffprobe, "-v", "quiet", "-show_entries", "format=duration",
@@ -892,12 +853,12 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
         except Exception:
             clip_dur = 0.0
         if clip_dur < 0.5:
-            _mcache_new[scene] = {"mtime": round(_fst.st_mtime, 3), "size": _fst.st_size,
+            _mcache_new[scene] = {"mtime": _fp[0], "size": _fp[1],
                                   "dur": clip_dur, "peak": 0.0, "lvl": 0.0}
             return None
         ffmpeg_bin = str(Path(ffprobe).parent / "ffmpeg")
         peak_t, motion_lvl = motion_profile(clip_path, duration=clip_dur, ffmpeg_bin=ffmpeg_bin)
-        _mcache_new[scene] = {"mtime": round(_fst.st_mtime, 3), "size": _fst.st_size,
+        _mcache_new[scene] = {"mtime": _fp[0], "size": _fp[1],
                               "dur": clip_dur, "peak": peak_t, "lvl": motion_lvl}
         src = _clip_source(scene)
         return {
@@ -925,12 +886,8 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
     # Persist the motion cache (merge, drop entries for vanished clips).
     if _mcache_new:
         _mcache.update(_mcache_new)
-    try:
-        _mcache = {k: v for k, v in _mcache.items()
-                   if (autocut_dir / f"{k}.mp4").exists()}
-        _mcache_path.write_text(_json.dumps(_mcache))
-    except Exception:
-        pass
+    _valid_scenes = {k for k in _mcache if (autocut_dir / f"{k}.mp4").exists()}
+    save_motion_cache(_mcache_path, _mcache, _valid_scenes)
     _hits = len(candidates) - len(_mcache_new)
     if _hits > 0:
         print(f"  Motion cache: {_hits}/{len(candidates)} clips reused")
@@ -991,7 +948,10 @@ def match_clips(schedule: list[dict], clips: list[dict],
                 mood_weight: float = 0.0,
                 temporal_exclusion_sec: float = 15.0,
                 repeat_penalty: float = 0.08,
-                adjacent_gap_sec: float = 180.0) -> list[dict]:
+                adjacent_gap_sec: float = 180.0,
+                max_static_slot_sec: float = 0.0,
+                static_motion_field: str = "motion_level",
+                static_motion_threshold: float = 0.0) -> list[dict]:
     """
     Assign best clip to each slot.
     Scoring per candidate (when chron_weight=0):
@@ -1005,6 +965,17 @@ def match_clips(schedule: list[dict], clips: list[dict],
     avoid selecting clips from the same capture window twice.  For synchronized
     multicam sources, absolute creation timestamps also suppress the same event
     from two cameras.
+
+    max_static_slot_sec (0 = off, 2026-10-07): a clip with CONFIRMED (not
+    motion_unknown/motion_synthetic) static_motion_field below
+    static_motion_threshold is excluded from slots longer than this — a
+    beautiful-but-static shot (e.g. stopped at the roadside) can no longer
+    win a long slot just because the music was calm there. The whole-pool
+    min_motion_score filter upstream only fires when the pool has enough
+    surplus; this is the second line of defense for when it doesn't. Relaxed
+    only in the last couple of fallback tiers (CLAUDE.md "Wada music-driven"
+    — Codex's option 2: never silently restore a banned long clip while any
+    other relaxation still has headroom).
     """
     import collections
     used: set[str] = set()
@@ -1096,11 +1067,20 @@ def match_clips(schedule: list[dict], clips: list[dict],
                     if _use_diversity_cap and _consecutive_cam >= max_consecutive_cam
                     else None)
 
+        def _is_confirmed_static(c: dict) -> bool:
+            if max_static_slot_sec <= 0 or dur <= max_static_slot_sec:
+                return False
+            if c.get("motion_unknown") or c.get("motion_synthetic"):
+                return False  # never penalize absence of data or a placeholder
+            v = c.get(static_motion_field)
+            return v is not None and v == v and v < static_motion_threshold
+
         def _pool(relax_dur: bool = False,
                   camera_filter: bool = True,
                   source_filter: bool = True,
                   temporal_filter: bool = True,
-                  adjacent_filter: bool = True) -> list[dict]:
+                  adjacent_filter: bool = True,
+                  static_filter: bool = True) -> list[dict]:
             min_dur = dur if relax_dur else dur + 0.2
 
             def _adjacent_ok(c: dict) -> bool:
@@ -1152,6 +1132,7 @@ def match_clips(schedule: list[dict], clips: list[dict],
                      or c.get("camera", "unknown") == _desired_cam)
                 and (not camera_filter or _cap_cam is None
                      or c.get("camera", "unknown") != _cap_cam)
+                and (not static_filter or not _is_confirmed_static(c))
             ]
 
         pool = _pool()
@@ -1170,6 +1151,11 @@ def match_clips(schedule: list[dict], clips: list[dict],
         if not pool: pool = _pool(relax_dur=True, source_filter=False, temporal_filter=False, adjacent_filter=False)
         if not pool: pool = _pool(camera_filter=False, temporal_filter=False, adjacent_filter=False)
         if not pool: pool = _pool(relax_dur=True, camera_filter=False, temporal_filter=False, adjacent_filter=False)
+        # Static-slot cap relaxed only here — every camera/source/temporal/
+        # adjacent relaxation is exhausted first; a confirmed-static clip
+        # should lose to ANY other candidate before winning a long slot.
+        if not pool: pool = _pool(camera_filter=False, temporal_filter=False, adjacent_filter=False, static_filter=False)
+        if not pool: pool = _pool(relax_dur=True, camera_filter=False, temporal_filter=False, adjacent_filter=False, static_filter=False)
         if not pool:
             pool = [c for c in clips if c["duration"] >= dur and c["scene"] not in used]
         # HARD no-reuse (restored per CLAUDE.md / audit #14): before touching
@@ -2222,7 +2208,13 @@ def assemble(
         if _pat_added:
             print(f"  Pattern balance: +{_pat_added} fallback clips to cover camera pattern")
 
-    # Motion analysis — skip entirely for dry-run, use duration_cache.json instead
+    # Motion analysis — dry-run now reads the SAME motion_cache.json the
+    # render path uses (clip_scan.py/insta360_scan.py pre-populate it at
+    # extraction time) instead of fabricating motion_level=0 for every clip.
+    # A clip whose cache entry is missing/stale is "unknown", not "static" —
+    # it gets the pool's median motion and is exempt from the static filter
+    # below, so an unanalysed clip can never be falsely rejected OR falsely
+    # treated as proven-static. See CLAUDE.md "Wada music-driven" (2026-10-07).
     if dry_run:
         _dur_cache: dict[str, float] = {}
         _dur_cache_path = auto_dir / "duration_cache.json"
@@ -2232,25 +2224,53 @@ def assemble(
                 _dur_cache = {k.removesuffix(".mp4"): float(v) for k, v in _raw.items()}
             except Exception:
                 pass
+        _mcache_dr = load_motion_cache(autocut_dir.parent / "motion_cache.json")
         clips = []
+        _unknown_scenes: list[str] = []
         for _scene, _score in sorted(scene_scores.items(), key=lambda x: x[1], reverse=True):
             _dur = _dur_cache.get(_scene, 0.0)
             if _dur < 0.5:
                 continue
             _clip_path = autocut_dir / f"{_scene}.mp4"
             _src = _clip_source(_scene)
-            clips.append({
+            _clip = {
                 "scene":          _scene,
                 "score":          _score,
                 "path":           _clip_path,
                 "duration":       _dur,
-                "motion_peak":    _dur * 0.3,
-                "motion_level":   0.0,
-                "motion_norm":    0.0,
                 "camera":         (stem_to_camera or {}).get(_src, "unknown"),
                 "clip_time_norm": (stem_to_time or {}).get(_src),
-            })
-        print(f"  Dry-run: {len(clips)} clips from duration cache (motion skipped)")
+            }
+            _mc = motion_cache_lookup(_mcache_dr, _scene, _clip_path)
+            if _mc:
+                _clip["motion_peak"]  = _mc["peak"]
+                _clip["motion_level"] = _mc["lvl"]
+            else:
+                _clip["motion_peak"]    = _dur * 0.3
+                _clip["motion_unknown"] = True
+                _unknown_scenes.append(_scene)
+            clips.append(_clip)
+        # Normalise motion_level to [0,1] across clips with real data only;
+        # unknown clips get the pool median afterwards (neutral placeholder).
+        _known = [c for c in clips if not c.get("motion_unknown")]
+        if _known:
+            _ml = [c["motion_level"] for c in _known]
+            _lo, _hi = min(_ml), max(_ml)
+            for c in _known:
+                c["motion_norm"] = (c["motion_level"] - _lo) / (_hi - _lo + 1e-6)
+            _median_level = sorted(_ml)[len(_ml) // 2]
+            _median_norm  = sorted(c["motion_norm"] for c in _known)[len(_known) // 2]
+        else:
+            _median_level, _median_norm = 0.0, 0.5
+        for c in clips:
+            if c.get("motion_unknown"):
+                c["motion_level"] = _median_level
+                c["motion_norm"]  = _median_norm
+        if _unknown_scenes:
+            print(f"  Dry-run motion: {len(_known)}/{len(clips)} clips from motion_cache.json, "
+                  f"{len(_unknown_scenes)} unanalysed (pre-dates motion cache or modified) → neutral")
+        else:
+            print(f"  Dry-run motion: {len(clips)} clips from motion_cache.json")
     else:
         clips = analyse_clips(autocut_dir, scene_scores, top_percent, ffprobe,
                               stem_to_camera=stem_to_camera or None,
@@ -2266,12 +2286,20 @@ def assemble(
     # Filter out static clips: configurable via [music_driven] min_motion_score (0.0 = off)
     # Smart-detect: ≤1.0 = relative (motion_norm); >1.0 = absolute pixel diff (motion_level).
     # Absolute is more robust — relative gives 1.0 to least-static clip even if absolutely static.
-    # Skipped in dry-run: motion_level is always 0 there (motion analysis not run).
+    # Now runs in dry-run too (2026-10-07) — motion_cache.json gives dry-run real
+    # motion data; a clip still "unknown" (not yet scanned) is exempt, never
+    # treated as proof of staticness.
     _min_motion = float(_cp.get("music_driven", "min_motion_score", fallback="5.0"))
-    if _min_motion > 0 and len(clips) > len(schedule) and not dry_run:
+    # Hard cap (2026-10-07, CLAUDE.md "Wada music-driven" krok 3): a clip
+    # below min_motion_score can still win a slot ≤ this many seconds even
+    # when the whole-pool filter above couldn't remove it (pool too tight).
+    # 0 = off. Second line of defense — see match_clips()'s static cap.
+    _max_static_slot = float(_cp.get("music_driven", "max_static_slot_sec", fallback="2.5"))
+    if _min_motion > 0 and len(clips) > len(schedule):
         _field = "motion_norm" if _min_motion <= 1.0 else "motion_level"
         _before = len(clips)
-        _filtered = [c for c in clips if c.get(_field, 0) >= _min_motion]
+        _filtered = [c for c in clips
+                     if c.get("motion_unknown") or c.get(_field, 0) >= _min_motion]
         # Only apply filter if enough clips remain to fill schedule
         if len(_filtered) >= len(schedule):
             clips = _filtered
@@ -2293,8 +2321,12 @@ def assemble(
                   f"({len(clips)} remain)")
 
     # Post-motion pattern balance: re-check per-camera count after motion filter.
-    # Adds lower-scored clips for deficient cameras, bypassing motion filter.
-    if _resolved_pat_early and stem_to_camera and not dry_run:
+    # Adds lower-scored clips for deficient cameras, bypassing motion filter —
+    # intentionally: a deficient camera needs ANY clip rather than none, even
+    # a static one. motion_synthetic=True so step 2/3 duration-cap logic never
+    # mistakes this placeholder 0.5 for a confirmed-moving measurement. Runs
+    # in dry-run too now (parity with render — see motion filter above).
+    if _resolved_pat_early and stem_to_camera:
         _clips_scenes = {c["scene"] for c in clips}
         _cam_have_post: dict[str, int] = {}
         for _c in clips:
@@ -2330,11 +2362,12 @@ def assemble(
                     "score":          _ev,
                     "path":           _cp_path,
                     "duration":       _dur,
-                    "motion_peak":    _dur * 0.3,
-                    "motion_level":   0.5,
-                    "motion_norm":    0.5,
-                    "camera":         _pc,
-                    "clip_time_norm": (stem_to_time or {}).get(_src),
+                    "motion_peak":      _dur * 0.3,
+                    "motion_level":     0.5,
+                    "motion_norm":      0.5,
+                    "motion_synthetic": True,
+                    "camera":           _pc,
+                    "clip_time_norm":   (stem_to_time or {}).get(_src),
                 })
                 _clips_scenes.add(_ek)
                 _cam_have_post[_pc] = _cam_have_post.get(_pc, 0) + 1
@@ -2435,7 +2468,10 @@ def assemble(
                        mood_weight=1.0 if _mood_raw else 0.0,
                        temporal_exclusion_sec=_temporal_exclusion,
                        repeat_penalty=_repeat_penalty,
-                       adjacent_gap_sec=_adjacent_gap)
+                       adjacent_gap_sec=_adjacent_gap,
+                       max_static_slot_sec=_max_static_slot,
+                       static_motion_field=("motion_norm" if _min_motion <= 1.0 else "motion_level"),
+                       static_motion_threshold=_min_motion)
     if not edit:
         raise RuntimeError("Clip matching produced no edit")
 

@@ -790,6 +790,16 @@ async def run(params: dict, work_dir: Path,
     _cam_no_trim_raw = params.get("cam_no_trim") or {}
     no_trim_cams = {c for c, v in _cam_no_trim_raw.items() if v}
     cameras_scan = [c for c in cameras if c not in no_trim_cams]
+    # Single source of truth (2026-10-10, was duplicated 3x as _is_dual_cs/
+    # _is_dual/_score_all with identical logic, independently): 2+ cameras
+    # configured always scores all of them, score_all_cams is the opt-in for
+    # a single declared camera. Frame extraction below did NOT check this at
+    # all — it unconditionally dropped back-cam scenes in traditional mode,
+    # silently making the dual-cam SCORE_ALL_CAMS env var downstream a no-op
+    # (back-cam frames never existed for clip_score.py to score — confirmed
+    # on a real project: camera_sources.csv + autocut/ had both cameras,
+    # scene_scores.csv/scene_scores_allcam.csv had zero back-cam rows).
+    _score_all_cams = bool(cameras and len(cameras) > 1) or bool(params.get("score_all_cams"))
     music_genre  = str(params.get("music_genre")  or "")
     music_artist = str(params.get("music_artist") or "")
     music_files_filter = params.get("music_files") or []
@@ -911,7 +921,6 @@ async def run(params: dict, work_dir: Path,
         import hashlib as _hashlib
         _safe_env_cs = {k: v for k, v in os.environ.items()
                         if k not in ("ANTHROPIC_API_KEY", "LAST_FM_API_KEY")}
-        _is_dual_cs  = bool(cameras and len(cameras) > 1)
         _cam_src_csv = auto_dir / "camera_sources.csv"
 
         # Determine which phase of clip_scan is needed based on 3-tier hash
@@ -1430,6 +1439,31 @@ async def run(params: dict, work_dir: Path,
     if not scene_files and not no_trim_cams:
         raise RuntimeError("No scenes produced. Check source files and scenedetect output.")
 
+    # Traditional mode never wrote duration_cache.json — that's a CLIP-first
+    # (clip_scan.py) / insta360_scan.py artifact only. music_driven.py's
+    # Build Timeline dry-run hard-requires it (a missing entry defaults
+    # duration to 0.0, filtering the clip out entirely), so ANY
+    # traditional-mode project crashed Build Timeline with "No clips
+    # available for motion analysis" (confirmed on two separate projects,
+    # 2026-10-10). scenedetect's own per-source Scenes.csv already has each
+    # scene's "Length (seconds)" — no ffprobe needed, just collect it here.
+    if not clip_first and scene_files:
+        _dur_cache_tr: dict = {}
+        for _csvf in (auto_dir / "csv").glob("*-Scenes.csv"):
+            _stem = _csvf.stem[:-len("-Scenes")]
+            try:
+                _sdf = pd.read_csv(_csvf)
+                if "Scene Number" not in _sdf.columns:
+                    _sdf = pd.read_csv(_csvf, skiprows=1)
+                for _, _srow in _sdf.iterrows():
+                    _snum = int(_srow["Scene Number"])
+                    _dur_cache_tr[f"{_stem}-scene-{_snum:03d}.mp4"] = round(
+                        float(_srow["Length (seconds)"]), 2)
+            except Exception:
+                continue
+        if _dur_cache_tr:
+            (auto_dir / "duration_cache.json").write_text(json.dumps(_dur_cache_tr))
+
     # ── [3b] Validate autocut clips, re-encode corrupt ones ──────────────────
     yield ""
     yield "[3b] Validating scene clips..."
@@ -1544,12 +1578,15 @@ async def run(params: dict, work_dir: Path,
     if clip_first:
         yield "  Skipped (CLIP-first mode — peak frames extracted by clip_scan)"
 
-    # Filter to main-cam scenes only (traditional mode: back cam is not scored).
-    # In CLIP-first mode frames are produced and pruned by clip_scan, and with
-    # score_all_cams the back cam IS scored — filtering here deleted its
-    # -clip- frames on every analyze.
+    # Filter to main-cam scenes only — traditional mode, single-camera case.
+    # In CLIP-first mode frames are produced and pruned by clip_scan. When
+    # _score_all_cams is set (2+ cameras, or the explicit opt-in) the back
+    # cam IS scored, so it must not be filtered out here either — it used to
+    # be unconditionally, making the dual-cam SCORE_ALL_CAMS env var further
+    # down a no-op (its frames never existed to score).
     _cam_src_csv  = auto_dir / "camera_sources.csv"
-    _back_srcs_fe = _back_cam_sources(_cam_src_csv, cam_a) if not clip_first else set()
+    _back_srcs_fe = (_back_cam_sources(_cam_src_csv, cam_a)
+                     if (not clip_first and not _score_all_cams) else set())
     if _back_srcs_fe:
         scene_files_main = [sf for sf in scene_files
                             if __import__('scene_id').source_of(sf.stem) not in _back_srcs_fe]
@@ -1648,7 +1685,7 @@ async def run(params: dict, work_dir: Path,
             ).hexdigest()
             if _saved_hash_cf != _cur_hash_cf or not scores_csv.exists():
                 yield "  Prompts changed — re-scoring existing clips..."
-                _score_all_cf = _is_dual_cs or bool(params.get("score_all_cams"))
+                _score_all_cf = _score_all_cams
                 rescore_env = {
                     **_safe_env_cs,
                     "FRAMES_DIR":      str(auto_dir / "frames") + "/",
@@ -1709,12 +1746,31 @@ async def run(params: dict, work_dir: Path,
                 _frame_count = len({re.sub(r'_f\d+$', '', f.stem) for f in _all_frames})
             _csv_count   = len(_check_df)
             _saved_hash  = prompts_hash_file.read_text().strip() if prompts_hash_file.exists() else None
+            # scene_scores.csv (above) is ALWAYS main-cam-only by
+            # clip_score.py's own design, even with SCORE_ALL_CAMS — so it
+            # can look perfectly "fresh" while scene_scores_allcam.csv falls
+            # behind (2026-10-10: happened right after fixing frame
+            # extraction to stop dropping back-cam scenes — this check kept
+            # declaring the main CSV fresh and skipping clip_score.py
+            # entirely, so the allcam CSV never picked up the newly
+            # extracted back-cam frames). Independently check it when
+            # dual-cam scoring is active.
+            _allcam_stale = False
+            if _score_all_cams:
+                _all_frame_count = len({re.sub(r'_f\d+$', '', f.stem) for f in _all_frames})
+                _allcam_csv_chk  = auto_dir / "scene_scores_allcam.csv"
+                _allcam_count = len(pd.read_csv(_allcam_csv_chk)) if _allcam_csv_chk.exists() else -1
+                _allcam_stale = _all_frame_count != _allcam_count
             if _nan_count:
                 scores_csv.unlink()
                 yield f"  {_nan_count} scene(s) with missing scores — rescoring..."
-            elif _frame_count != _csv_count:
+            elif _frame_count != _csv_count or _allcam_stale:
                 scores_csv.unlink()
-                yield f"  Frame count mismatch ({_frame_count} frames vs {_csv_count} scored) — rescoring..."
+                if _allcam_stale and _frame_count == _csv_count:
+                    yield (f"  scene_scores_allcam.csv stale ({_all_frame_count} frames vs "
+                           f"{_allcam_count} scored) — rescoring...")
+                else:
+                    yield f"  Frame count mismatch ({_frame_count} frames vs {_csv_count} scored) — rescoring..."
             elif _saved_hash != _cur_hash:
                 scores_csv.unlink()
                 yield "  Prompts changed — rescoring..."
@@ -1726,8 +1782,6 @@ async def run(params: dict, work_dir: Path,
             scores_csv.unlink()
             yield "  Corrupt scores CSV — rescoring..."
     if not clip_first and not scores_csv.exists() and scene_files:
-        _is_dual = bool(cameras and len(cameras) > 1)
-        _score_all = _is_dual or bool(params.get("score_all_cams"))
         clip_env = {
             **_safe_env,
             "FRAMES_DIR":       str(auto_dir / "frames") + "/",
@@ -1736,7 +1790,7 @@ async def run(params: dict, work_dir: Path,
             "CAM_SOURCES":      str(auto_dir / "camera_sources.csv"),
             "AUDIO_CAM":        cam_a,
             **({"SCORE_ALL_CAMS":    "1",
-                "OUTPUT_CSV_ALLCAM": str(auto_dir / "scene_scores_allcam.csv")} if _score_all else {}),
+                "OUTPUT_CSV_ALLCAM": str(auto_dir / "scene_scores_allcam.csv")} if _score_all_cams else {}),
             **({"CLIP_BATCH_SIZE":   str(params["batch_size"])}   if params.get("batch_size")   else {}),
             **({"CLIP_NUM_WORKERS":  str(params["clip_workers"])}  if params.get("clip_workers")  else {}),
         }

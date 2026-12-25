@@ -350,6 +350,42 @@ def _extract_clip(src: Path, start: float, duration: float, out: Path) -> bool:
     return ok
 
 
+def _write_motion_cache(auto_dir: Path, autocut_dir: Path, clips: list[dict],
+                        ffmpeg_bin: str, workers: int = 4) -> None:
+    """Pre-populate motion_cache.json at extraction time (2026-10-07) so
+    Build Timeline (music_driven.py --dry-run) can read real per-clip motion
+    instead of fabricating zero — see CLAUDE.md "Wada music-driven". Cheap:
+    same ffmpeg frame-diff analyse_clips() already runs for a real render,
+    just moved earlier so it's warmed before the 180s dry-run timeout."""
+    from media_probe import (motion_profile, motion_cache_fingerprint,
+                             load_motion_cache, motion_cache_lookup, save_motion_cache)
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    _mc_path = auto_dir / "motion_cache.json"
+    _mcache = load_motion_cache(_mc_path)
+
+    def _measure(c):
+        scene = c["scene"]
+        clip_path = autocut_dir / f"{scene}.mp4"
+        if motion_cache_lookup(_mcache, scene, clip_path):
+            return None  # already cached and fresh
+        fp = motion_cache_fingerprint(clip_path)
+        if fp is None:
+            return None
+        peak_t, lvl = motion_profile(clip_path, duration=CLIP_DUR_SEC, ffmpeg_bin=ffmpeg_bin)
+        return scene, {"mtime": fp[0], "size": fp[1], "dur": CLIP_DUR_SEC, "peak": peak_t, "lvl": lvl}
+
+    _new = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for fut in as_completed([pool.submit(_measure, c) for c in clips]):
+            res = fut.result()
+            if res:
+                _mcache[res[0]] = res[1]
+                _new += 1
+    _valid = {c["scene"] for c in clips}
+    save_motion_cache(_mc_path, _mcache, _valid)
+    print(f"  Motion cache: {_new} new, {len(clips) - _new} reused ({len(clips)} clips)")
+
+
 # ── Source files ──────────────────────────────────────────────────────────────
 def _find_videos(directory):
     seen = set()
@@ -430,6 +466,8 @@ if CLIP_SCAN_PHASE == "reextract":
 
     _dur_cache = {f"{c['scene']}.mp4": CLIP_DUR_SEC for c in all_clips}
     (AUTO_DIR / "duration_cache.json").write_text(_json.dumps(_dur_cache))
+    if all_clips:
+        _write_motion_cache(AUTO_DIR, autocut_dir, all_clips, FFMPEG)
     # clip_start moved with the new duration — refresh offset_sec in both
     # score CSVs or downstream sync (sync-bans, gallery timestamps) keeps
     # using the OLD starts (audit #7).
@@ -965,6 +1003,8 @@ if all_clips:
     # Write duration_cache.json
     _dur_cache = {f"{c['scene']}.mp4": CLIP_DUR_SEC for c in all_clips}
     (AUTO_DIR / "duration_cache.json").write_text(_json.dumps(_dur_cache))
+    if all_clips:
+        _write_motion_cache(AUTO_DIR, autocut_dir, all_clips, FFMPEG)
 
     print(f"\nScored: {len(main_clips_sorted)} main-cam clips"
           + (f" + {len(all_clips)-len(main_clips)} back-cam" if len(all_clips) > len(main_clips) else ""))

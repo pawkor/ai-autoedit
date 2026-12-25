@@ -6,6 +6,7 @@ bare checkout.
 """
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -499,3 +500,214 @@ class TestMusicDriven:
             "VID_20250423_082930_00_001"
         assert _clip_source("GX01-scene-042") == "GX01"
         assert _clip_source("name-without-suffix") == "name-without-suffix"
+
+    # ── max_static_slot_sec hard cap (2026-10-07, "Wada music-driven" krok 3) ──
+    # The production bug: a stopped-at-roadside 360 clip (confirmed low
+    # motion_level, high CLIP score because the FRAME looks nice) won a long
+    # slot purely because the music was calm there. The cap must reject it
+    # from long slots while leaving it free to win SHORT ones, and must never
+    # punish a clip whose motion is merely unmeasured (motion_unknown) or a
+    # placeholder (motion_synthetic) rather than confirmed-static.
+
+    def _static_vs_dynamic(self):
+        return [
+            {"scene": "static-clip-001", "path": "/x/static.mp4", "duration": 8.0,
+             "score": 0.95, "motion_peak": 2.0, "motion_level": 1.0},
+            {"scene": "dynamic-clip-001", "path": "/x/dynamic.mp4", "duration": 8.0,
+             "score": 0.50, "motion_peak": 2.0, "motion_level": 20.0},
+        ]
+
+    def test_static_cap_excludes_clip_from_long_slot(self):
+        from music_driven import match_clips
+        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
+        edit = match_clips(sched, self._static_vs_dynamic(),
+                           temporal_exclusion_sec=0, adjacent_gap_sec=0,
+                           max_static_slot_sec=2.5, static_motion_field="motion_level",
+                           static_motion_threshold=5.0)
+        assert edit[0]["scene"] == "dynamic-clip-001"
+
+    def test_static_cap_off_by_default_lets_score_win(self):
+        # Without the cap, the higher-scored (but static) clip wins — this
+        # pins the pre-existing/default behaviour so the cap is opt-in.
+        from music_driven import match_clips
+        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
+        edit = match_clips(sched, self._static_vs_dynamic(),
+                           temporal_exclusion_sec=0, adjacent_gap_sec=0)
+        assert edit[0]["scene"] == "static-clip-001"
+
+    def test_static_cap_does_not_apply_to_short_slots(self):
+        from music_driven import match_clips
+        sched = [{"start": 0.0, "end": 2.0, "duration": 2.0, "energy": 0.3, "n_beats": 1}]
+        edit = match_clips(sched, self._static_vs_dynamic(),
+                           temporal_exclusion_sec=0, adjacent_gap_sec=0,
+                           max_static_slot_sec=2.5, static_motion_field="motion_level",
+                           static_motion_threshold=5.0)
+        assert edit[0]["scene"] == "static-clip-001"
+
+    def test_static_cap_exempts_motion_unknown_clips(self):
+        from music_driven import match_clips
+        clips = [
+            {"scene": "unknown-clip-001", "path": "/x/u.mp4", "duration": 8.0,
+             "score": 0.95, "motion_peak": 2.0, "motion_level": 1.0,
+             "motion_unknown": True},
+            {"scene": "dynamic-clip-001", "path": "/x/dynamic.mp4", "duration": 8.0,
+             "score": 0.50, "motion_peak": 2.0, "motion_level": 20.0},
+        ]
+        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
+        edit = match_clips(sched, clips, temporal_exclusion_sec=0, adjacent_gap_sec=0,
+                           max_static_slot_sec=2.5, static_motion_field="motion_level",
+                           static_motion_threshold=5.0)
+        assert edit[0]["scene"] == "unknown-clip-001"
+
+    def test_static_cap_relaxes_when_no_alternative_exists(self):
+        # Codex's requirement: never leave a slot empty — the cap is the
+        # LAST relaxation, not a hard failure, when nothing else is available.
+        from music_driven import match_clips
+        clips = [
+            {"scene": "static-clip-001", "path": "/x/static.mp4", "duration": 8.0,
+             "score": 0.95, "motion_peak": 2.0, "motion_level": 1.0},
+        ]
+        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
+        edit = match_clips(sched, clips, temporal_exclusion_sec=0, adjacent_gap_sec=0,
+                           max_static_slot_sec=2.5, static_motion_field="motion_level",
+                           static_motion_threshold=5.0)
+        assert len(edit) == 1 and edit[0]["scene"] == "static-clip-001"
+
+
+# ── media_probe: motion_cache_* (dry-run/render motion parity, 2026-10-07) ───
+# The "static roadside clip in a long slot" bug traced back to Build Timeline
+# (--dry-run) fabricating motion_level=0 for every clip, so the static filter
+# never had real data to act on. The fix is a shared motion_cache.json that
+# clip_scan.py/insta360_scan.py populate at extraction time and that BOTH
+# dry-run and the real render read — these pin the cache contract itself.
+
+class TestMotionCache:
+    def test_fingerprint_matches_current_file_and_changes_on_write(self, tmp_path):
+        from media_probe import motion_cache_fingerprint
+        p = tmp_path / "clip.mp4"
+        p.write_bytes(b"abc")
+        fp1 = motion_cache_fingerprint(p)
+        assert fp1 is not None
+        p.write_bytes(b"abcdef")  # size change → fingerprint must change
+        fp2 = motion_cache_fingerprint(p)
+        assert fp2 != fp1
+
+    def test_fingerprint_none_for_missing_file(self, tmp_path):
+        from media_probe import motion_cache_fingerprint
+        assert motion_cache_fingerprint(tmp_path / "missing.mp4") is None
+
+    def test_lookup_hit_on_matching_fingerprint(self, tmp_path):
+        from media_probe import motion_cache_fingerprint, motion_cache_lookup
+        p = tmp_path / "a-clip-001.mp4"
+        p.write_bytes(b"fake clip bytes")
+        fp = motion_cache_fingerprint(p)
+        cache = {"a-clip-001": {"mtime": fp[0], "size": fp[1],
+                                "dur": 6.0, "peak": 1.2, "lvl": 3.4}}
+        entry = motion_cache_lookup(cache, "a-clip-001", p)
+        assert entry is not None and entry["lvl"] == 3.4
+
+    def test_lookup_miss_when_file_changed_since_cache_write(self, tmp_path):
+        # The exact scenario motion_cache exists to avoid trusting blindly:
+        # a re-extracted clip (new bytes) must NOT reuse a stale motion value.
+        from media_probe import motion_cache_fingerprint, motion_cache_lookup
+        p = tmp_path / "a-clip-001.mp4"
+        p.write_bytes(b"original bytes")
+        fp_old = motion_cache_fingerprint(p)
+        cache = {"a-clip-001": {"mtime": fp_old[0], "size": fp_old[1],
+                                "dur": 6.0, "peak": 1.2, "lvl": 3.4}}
+        p.write_bytes(b"re-extracted, different content, different size!!")
+        assert motion_cache_lookup(cache, "a-clip-001", p) is None
+
+    def test_lookup_miss_when_scene_absent(self, tmp_path):
+        from media_probe import motion_cache_lookup
+        p = tmp_path / "a-clip-001.mp4"
+        p.write_bytes(b"x")
+        assert motion_cache_lookup({}, "a-clip-001", p) is None
+
+    def test_save_and_load_roundtrip(self, tmp_path):
+        from media_probe import save_motion_cache, load_motion_cache
+        cache_path = tmp_path / "motion_cache.json"
+        data = {"scene-001": {"mtime": 1.0, "size": 2, "dur": 6.0,
+                              "peak": 0.5, "lvl": 7.0}}
+        save_motion_cache(cache_path, data)
+        assert load_motion_cache(cache_path) == data
+
+    def test_save_prunes_entries_outside_valid_scenes(self, tmp_path):
+        # analyse_clips()/clip_scan.py pass valid_scenes so a cache entry for
+        # a since-deleted clip doesn't linger forever.
+        from media_probe import save_motion_cache, load_motion_cache
+        cache_path = tmp_path / "motion_cache.json"
+        data = {"keep": {"mtime": 1.0, "size": 2, "dur": 6.0, "peak": 0.5, "lvl": 7.0},
+                "vanished": {"mtime": 1.0, "size": 2, "dur": 6.0, "peak": 0.5, "lvl": 7.0}}
+        save_motion_cache(cache_path, data, valid_scenes={"keep"})
+        assert set(load_motion_cache(cache_path)) == {"keep"}
+
+    def test_load_missing_cache_returns_empty_dict(self, tmp_path):
+        from media_probe import load_motion_cache
+        assert load_motion_cache(tmp_path / "nope.json") == {}
+
+    def test_motion_profile_short_clip_skips_ffmpeg(self):
+        # Pure guard clause (duration < 0.5s) — must short-circuit before any
+        # subprocess call, so this stays runnable without ffmpeg installed.
+        from media_probe import motion_profile
+        peak, lvl = motion_profile(Path("/nonexistent.mp4"), duration=0.1)
+        assert (peak, lvl) == (0.0, 0.0)
+
+
+# ── webapp.routers.jobs: update_config_ini (2026-10-11) ──────────────────────
+# Clearing a numeric field used to write "key = " (empty, present) instead of
+# removing the line. configparser's fallback= only applies when a key is
+# fully ABSENT — an empty-but-present value raises ValueError in every
+# direct cp.getfloat()/cp.getint() call with no try/except (confirmed:
+# select_scenes.py crashed on a real project after clearing gps_weight via
+# Settings). Deleting the line instead makes fallback= work everywhere.
+
+class TestUpdateConfigIni:
+    def test_clearing_existing_key_deletes_the_line(self, tmp_path):
+        from webapp.routers.jobs import update_config_ini
+        cfg = tmp_path / "config.ini"
+        cfg.write_text("[scene_selection]\nthreshold = 0.148\ngps_weight = 0.35\n")
+        update_config_ini(cfg, {"scene_selection": {"gps_weight": ""}})
+        text = cfg.read_text()
+        assert "gps_weight" not in text
+        assert "threshold = 0.148" in text
+
+    def test_clearing_absent_key_is_a_noop(self, tmp_path):
+        from webapp.routers.jobs import update_config_ini
+        cfg = tmp_path / "config.ini"
+        cfg.write_text("[scene_selection]\nthreshold = 0.148\n")
+        update_config_ini(cfg, {"scene_selection": {"gps_weight": ""}})
+        assert cfg.read_text() == "[scene_selection]\nthreshold = 0.148\n"
+
+    def test_delete_and_append_in_same_call_keeps_insertion_point_correct(self, tmp_path):
+        # Regression for an index-alignment bug caught while writing this
+        # fix: deleting a line shifts every later line's index down by one,
+        # which must be accounted for before computing where to insert a
+        # brand-new key in the same call — otherwise the new key lands in
+        # the wrong section (or past the end of a short file).
+        from webapp.routers.jobs import update_config_ini
+        cfg = tmp_path / "config.ini"
+        cfg.write_text(
+            "[scene_selection]\n"
+            "threshold = 0.148\n"
+            "gps_weight = 0.35\n"
+            "\n"
+            "[video]\n"
+            "x264_crf = 15\n"
+        )
+        update_config_ini(cfg, {
+            "scene_selection": {"gps_weight": ""},   # delete
+            "video":           {"x264_preset": "fast"},  # append, new key
+        })
+        lines = cfg.read_text().splitlines()
+        video_idx = lines.index("[video]")
+        assert "x264_crf = 15" in lines[video_idx:]
+        assert "x264_preset = fast" in lines[video_idx:]
+        assert "gps_weight" not in cfg.read_text()
+
+    def test_setting_existing_key_still_overwrites_in_place(self, tmp_path):
+        from webapp.routers.jobs import update_config_ini
+        cfg = tmp_path / "config.ini"
+        cfg.write_text("[scene_selection]\ngps_weight = 0.35\n")
+        update_config_ini(cfg, {"scene_selection": {"gps_weight": "0.5"}})
+        assert "gps_weight = 0.5" in cfg.read_text()
