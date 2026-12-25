@@ -430,6 +430,15 @@ def analyze_music(music_path: Path) -> dict:
 
 # ── Cut schedule ──────────────────────────────────────────────────────────────
 
+_PER_BEAT_KEYS = ("beat_times", "beat_energy", "section_energy",
+                  "onset_energy", "harm_energy")
+
+
+def _drop_beats(beats: dict, idx: int) -> dict:
+    """Drop the first idx beats from every per-beat array together."""
+    return {k: v[idx:] if v else v for k, v in beats.items()}
+
+
 def _build_schedule_peaks(
     onset_env_perc: list[float],
     beat_times: list[float],
@@ -772,11 +781,25 @@ from media_probe import (motion_profile, motion_cache_fingerprint,
                          load_motion_cache, motion_cache_lookup, save_motion_cache)
 
 
+def _probe_clip_duration(clip_path: Path, ffprobe: str) -> float:
+    """Clip duration in seconds, 0.0 when it cannot be read."""
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "quiet", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(clip_path)],
+            capture_output=True, text=True, timeout=5
+        )
+        return float(r.stdout.strip())
+    except Exception:
+        return 0.0
+
+
 def analyse_clips(autocut_dir: Path, scene_scores: dict,
                   top_percent: float, ffprobe: str,
                   stem_to_camera: dict | None = None,
                   stem_to_time: dict | None = None,
-                  min_keep: int = 0) -> list[dict]:
+                  min_keep: int = 0,
+                  included: set[str] = frozenset()) -> list[dict]:
     """
     Compute motion profiles for the top_percent% of CLIP-scored clips.
     Returns list sorted by CLIP score descending.
@@ -784,10 +807,12 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
     min_keep: lower bound on the candidate pool regardless of top_percent —
     the caller passes the schedule slot count so the percentage cut can never
     leave fewer clips than the timeline needs (that would truncate the video).
+    included: manual "include" scenes, never cut by top_percent.
     """
     sorted_scenes = sorted(scene_scores.items(), key=lambda x: x[1], reverse=True)
     cutoff     = max(1, min_keep, int(len(sorted_scenes) * top_percent))
-    candidates = list(sorted_scenes[:cutoff])
+    candidates = sorted_scenes[:cutoff] + [
+        (s, v) for s, v in sorted_scenes[cutoff:] if s in included]
     print(f"  Motion pass: top {top_percent*100:.0f}% → {len(candidates)}/{len(sorted_scenes)} clips")
 
     # Guarantee each camera source has at least MIN_PER_SOURCE candidates
@@ -843,15 +868,7 @@ def analyse_clips(autocut_dir: Path, scene_scores: dict,
         _fp = motion_cache_fingerprint(clip_path)
         if _fp is None:
             return None
-        try:
-            r = subprocess.run(
-                [ffprobe, "-v", "quiet", "-show_entries", "format=duration",
-                 "-of", "csv=p=0", str(clip_path)],
-                capture_output=True, text=True, timeout=5
-            )
-            clip_dur = float(r.stdout.strip())
-        except Exception:
-            clip_dur = 0.0
+        clip_dur = _probe_clip_duration(clip_path, ffprobe)
         if clip_dur < 0.5:
             _mcache_new[scene] = {"mtime": _fp[0], "size": _fp[1],
                                   "dur": clip_dur, "peak": 0.0, "lvl": 0.0}
@@ -951,7 +968,8 @@ def match_clips(schedule: list[dict], clips: list[dict],
                 adjacent_gap_sec: float = 180.0,
                 max_static_slot_sec: float = 0.0,
                 static_motion_field: str = "motion_level",
-                static_motion_threshold: float = 0.0) -> list[dict]:
+                static_motion_threshold: float = 0.0,
+                included: set[str] = frozenset()) -> list[dict]:
     """
     Assign best clip to each slot.
     Scoring per candidate (when chron_weight=0):
@@ -976,6 +994,9 @@ def match_clips(schedule: list[dict], clips: list[dict],
     only in the last couple of fallback tiers (CLAUDE.md "Wada music-driven"
     — Codex's option 2: never silently restore a banned long clip while any
     other relaxation still has headroom).
+
+    included: manual "include" scenes. They get slots before everything else and
+    bypass the filters below; the remaining clips are matched around them.
     """
     import collections
     used: set[str] = set()
@@ -1007,6 +1028,13 @@ def match_clips(schedule: list[dict], clips: list[dict],
     selected_windows: list[dict] = []
     source_uses: collections.Counter = collections.Counter()
     _last_pick_t: float | None = None   # capture time of the previous slot's clip
+
+    def _far_apart(c: dict, t: float | None) -> bool:
+        """Capture-time jump between neighbours; unknown times always pass."""
+        c_t = c.get("source_start")
+        if adjacent_gap_sec <= 0 or t is None or c_t is None:
+            return True
+        return abs(float(c_t) - float(t)) >= adjacent_gap_sec
 
     # Normalise CLIP and mood scores across the pool. Raw cosine similarities
     # are heavily compressed (e.g. 0.07-0.09), so without this the fixed-scale
@@ -1056,16 +1084,95 @@ def match_clips(schedule: list[dict], clips: list[dict],
               f"repeat penalty={repeat_penalty:.2f}  "
               f"adjacent gap={adjacent_gap_sec:.0f}s")
 
-    for slot in schedule:
+    def rank(c: dict, slot: dict) -> float:
+        energy = slot["energy"]
+        motion_match = 1.0 - abs(energy - c.get("motion_norm", 0.5))
+        # GPS bonus: high speed/turn clips score higher; max contribution = gps_weight * 0.3
+        _gps = c.get("gps_norm", 0.0) * gps_weight * 0.3
+        # Mood score: interpolate action↔scenic by slot energy
+        # energy=1.0 (chorus/ultra) → action clip; energy=0.0 (verse/slow) → scenic clip
+        _sc  = c.get("_score_n", c.get("score", 0.0))
+        _act = c.get("_act_n", float("nan"))
+        _sce = c.get("_sce_n", float("nan"))
+        _has_mood = mood_weight > 0 and _act == _act and _sce == _sce  # nan-safe
+        if _chron_w > 0 and c.get("clip_time_norm") is not None:
+            music_pos   = slot["start"] / total_music_dur
+            chron_match = 1.0 - abs(music_pos - c["clip_time_norm"])
+            _rp = repeat_penalty * min(2, source_uses[_clip_source(c["scene"])])
+            if _has_mood:
+                _mood = energy * _act + (1.0 - energy) * _sce
+                return (_mood * 0.35 + motion_match * 0.25
+                        + chron_match * _chron_w + _sc * 0.20 + _gps - _rp)
+            return (_sc * 0.50 + motion_match * 0.30 + chron_match * _chron_w + _gps - _rp)
+        if _has_mood:
+            _mood = energy * _act + (1.0 - energy) * _sce
+            base = _mood * 0.45 + motion_match * 0.30 + _sc * 0.25 + _gps
+            return base - repeat_penalty * min(2, source_uses[_clip_source(c["scene"])])
+        # Fallback (no mood scores): original formula
+        if energy > 0.65:
+            base = _sc * 0.45 + motion_match * 0.55 + _gps
+        else:
+            base = _sc * 0.60 + motion_match * 0.40 + _gps
+        return base - repeat_penalty * min(2, source_uses[_clip_source(c["scene"])])
+
+    def _slot_cam(i: int) -> str | None:
+        return _resolved_pattern[i % len(_resolved_pattern)] if _resolved_pattern else None
+
+    # Manual includes take their slots first; the loop below fills the rest.
+    reserved: dict[int, dict] = {}
+    _forced = sorted((c for c in clips if c["scene"] in included),
+                     key=lambda c: c["score"], reverse=True)
+    for c in _forced[len(schedule):]:
+        print(f"  ! Include skipped: {c['scene']} — more includes than slots "
+              f"({len(_forced)} > {len(schedule)}), lower score")
+    for c in _forced[:len(schedule)]:
+        def _fit(i: int) -> tuple:
+            """Best slot = no trimming, right camera, no clash with included
+            neighbours, highest rank, then farthest from slots already taken."""
+            slot = schedule[i]
+            clash = any(
+                _clip_source(n["scene"]) == _clip_source(c["scene"])
+                or not _far_apart(c, n.get("source_start"))
+                for n in (reserved.get(i - 1), reserved.get(i + 1)) if n)
+            return (-round(max(0.0, slot["duration"] - c["duration"]), 3),
+                    _slot_cam(i) in (None, c.get("camera", "unknown")),
+                    not clash,
+                    round(rank(c, slot), 2),
+                    min(abs(i - j) for j in (-1, len(schedule), *reserved)))
+        reserved[max((i for i in range(len(schedule)) if i not in reserved), key=_fit)] = c
+    for c in reserved.values():
+        used.add(c["scene"])
+        selected_windows.append({
+            "source": _clip_source(c["scene"]),
+            "source_start": c.get("source_start"),
+        })
+    if reserved:
+        print(f"  Manual includes: {len(reserved)} placed in slots {sorted(reserved)}")
+
+    for _i, slot in enumerate(schedule):
         dur    = slot["duration"]
         energy = slot["energy"]
+        _next  = reserved.get(_i + 1)
 
-        _desired_cam = (_resolved_pattern[_slot_idx % len(_resolved_pattern)]
-                        if _resolved_pattern else None)
+        _desired_cam = _slot_cam(_slot_idx)
         # Diversity-cap: when consecutive limit hit, exclude that camera until a switch occurs.
         _cap_cam = (_last_cam
                     if _use_diversity_cap and _consecutive_cam >= max_consecutive_cam
                     else None)
+
+        def _cap_ok(c: dict) -> bool:
+            cam = c.get("camera", "unknown")
+            if cam == _cap_cam:
+                return False
+            ahead = 0   # run of included clips from this camera right after the slot
+            while (n := reserved.get(_i + 1 + ahead)) and n.get("camera", "unknown") == cam:
+                ahead += 1
+            behind = _consecutive_cam if cam == _last_cam else 0
+            return not (_use_diversity_cap and ahead) or behind + 1 + ahead <= max_consecutive_cam
+
+        def _source_ok(c: dict) -> bool:
+            src = _clip_source(c["scene"])
+            return src not in recent_sources and not (_next and _clip_source(_next["scene"]) == src)
 
         def _is_confirmed_static(c: dict) -> bool:
             if max_static_slot_sec <= 0 or dur <= max_static_slot_sec:
@@ -1089,12 +1196,9 @@ def match_clips(schedule: list[dict], clips: list[dict],
                 # edit into a boring file-by-file sequence (chaptered files
                 # from one recording are minutes apart, so the ±15s temporal
                 # exclusion never catches them).
-                if not adjacent_filter or adjacent_gap_sec <= 0 or _last_pick_t is None:
-                    return True
-                c_t = c.get("source_start")
-                if c_t is None:
-                    return True
-                return abs(float(c_t) - float(_last_pick_t)) >= adjacent_gap_sec
+                return not adjacent_filter or (
+                    _far_apart(c, _last_pick_t)
+                    and _far_apart(c, _next.get("source_start") if _next else None))
 
             def _temporal_ok(c: dict) -> bool:
                 if not temporal_filter or temporal_exclusion_sec <= 0:
@@ -1125,17 +1229,17 @@ def match_clips(schedule: list[dict], clips: list[dict],
                 c for c in clips
                 if c["duration"] >= min_dur
                 and c["scene"] not in used
-                and (not source_filter or _clip_source(c["scene"]) not in recent_sources)
+                and (not source_filter or _source_ok(c))
                 and _temporal_ok(c)
                 and _adjacent_ok(c)
                 and (not camera_filter or _desired_cam is None
                      or c.get("camera", "unknown") == _desired_cam)
-                and (not camera_filter or _cap_cam is None
-                     or c.get("camera", "unknown") != _cap_cam)
+                and (not camera_filter or _cap_ok(c))
                 and (not static_filter or not _is_confirmed_static(c))
             ]
 
-        pool = _pool()
+        _forced_clip = reserved.get(_i)
+        pool = [_forced_clip] if _forced_clip else _pool()
         if not pool: pool = _pool(relax_dur=True)
         # Adjacency (min. capture-time jump between neighbours) is the softest
         # aesthetic constraint — relax it before source/camera/temporal.
@@ -1183,47 +1287,18 @@ def match_clips(schedule: list[dict], clips: list[dict],
         if not pool:
             continue
 
-        def rank(c: dict) -> float:
-            motion_match = 1.0 - abs(energy - c.get("motion_norm", 0.5))
-            # GPS bonus: high speed/turn clips score higher; max contribution = gps_weight * 0.3
-            _gps = c.get("gps_norm", 0.0) * gps_weight * 0.3
-            # Mood score: interpolate action↔scenic by slot energy
-            # energy=1.0 (chorus/ultra) → action clip; energy=0.0 (verse/slow) → scenic clip
-            _sc  = c.get("_score_n", c.get("score", 0.0))
-            _act = c.get("_act_n", float("nan"))
-            _sce = c.get("_sce_n", float("nan"))
-            _has_mood = mood_weight > 0 and _act == _act and _sce == _sce  # nan-safe
-            if _chron_w > 0 and c.get("clip_time_norm") is not None:
-                music_pos   = slot["start"] / total_music_dur
-                chron_match = 1.0 - abs(music_pos - c["clip_time_norm"])
-                _rp = repeat_penalty * min(2, source_uses[_clip_source(c["scene"])])
-                if _has_mood:
-                    _mood = energy * _act + (1.0 - energy) * _sce
-                    return (_mood * 0.35 + motion_match * 0.25
-                            + chron_match * _chron_w + _sc * 0.20 + _gps - _rp)
-                return (_sc * 0.50 + motion_match * 0.30 + chron_match * _chron_w + _gps - _rp)
-            if _has_mood:
-                _mood = energy * _act + (1.0 - energy) * _sce
-                base = _mood * 0.45 + motion_match * 0.30 + _sc * 0.25 + _gps
-                return base - repeat_penalty * min(2, source_uses[_clip_source(c["scene"])])
-            # Fallback (no mood scores): original formula
-            if energy > 0.65:
-                base = _sc * 0.45 + motion_match * 0.55 + _gps
-            else:
-                base = _sc * 0.60 + motion_match * 0.40 + _gps
-            return base - repeat_penalty * min(2, source_uses[_clip_source(c["scene"])])
-
-        best = max(pool, key=rank)
+        best = max(pool, key=lambda c: rank(c, slot))
         if not _reusing:
             used.add(best["scene"])
         else:
             reuse_used.add(best["scene"])
         recent_sources.append(_clip_source(best["scene"]))
         source_uses[_clip_source(best["scene"])] += 1
-        selected_windows.append({
-            "source": _clip_source(best["scene"]),
-            "source_start": best.get("source_start"),
-        })
+        if not _forced_clip:   # includes were registered up front
+            selected_windows.append({
+                "source": _clip_source(best["scene"]),
+                "source_start": best.get("source_start"),
+            })
         _last_pick_t = best.get("source_start")
         _best_cam = best.get("camera", "unknown")
         if _best_cam == _last_cam:
@@ -1804,7 +1879,7 @@ def assemble(
             with open(scores_csv) as _f4:
                 for _r4 in csv.DictReader(_f4):
                     _sc4 = _r4.get("scene", "")
-                    if _sc4 in _manual_banned: continue
+                    if _sc4 in _manual_banned or _sc4 in _manual_included: continue
                     _rng4 = _clip_range(_sc4)
                     if not _rng4: continue
                     for (ban_s, ban_e) in _ban_ranges:
@@ -1829,7 +1904,8 @@ def assemble(
                 scene = row["scene"]
                 if scene in _manual_banned:
                     continue
-                if row.get("avg_brightness", "") not in ("", "nan"):
+                _forced = scene in _manual_included
+                if not _forced and row.get("avg_brightness", "") not in ("", "nan"):
                     try:
                         if float(row["avg_brightness"]) < _BRIGHTNESS_BAN:
                             _dark_excluded += 1
@@ -1837,7 +1913,7 @@ def assemble(
                     except ValueError:
                         pass
                 final = float(row["score"])
-                if final < 0:
+                if final < 0 and not _forced:
                     _neg_excluded += 1
                     continue
                 _all_scores[scene] = final
@@ -1865,11 +1941,11 @@ def assemble(
         raise ValueError("scene_scores.csv is empty")
 
     # Music-driven ignores scene_selection threshold — take all clips by score.
-    # Threshold read for info logging only; manual includes are guaranteed first.
+    # Threshold read for info logging only.
     _threshold = float(_cp.get("scene_selection", "threshold", fallback="0"))
     _above_thr = sum(1 for v in _all_scores.values() if v >= _threshold)
     _all_sorted = sorted(_all_scores.items(), key=lambda x: x[1], reverse=True)
-    # Guarantee manual includes appear first in the sorted list
+    # Manual includes first: dedup keeps them and drops their near-duplicates
     _all_sorted = (
         [(k, v) for k, v in _all_sorted if k in _manual_included] +
         [(k, v) for k, v in _all_sorted if k not in _manual_included]
@@ -1884,17 +1960,17 @@ def assemble(
 
     # 1. Analyse music
     music_info = analyze_music(music_path)
-    beat_times = music_info["beat_times"]
-    beat_energy = music_info["beat_energy"]
+    beats = {k: music_info.get(k) for k in _PER_BEAT_KEYS}
     downbeat_times = music_info.get("downbeat_times", [])
 
     # Full highlight always starts from 0 — find_best_offset is for shorts only
     music_ss = 0.0
 
     # Shift beat_times to start from music_ss
-    start_idx = next((i for i, t in enumerate(beat_times) if t >= music_ss), 0)
-    beat_times  = [t - music_ss for t in beat_times[start_idx:]]
-    beat_energy = beat_energy[start_idx:]
+    start_idx = next((i for i, t in enumerate(beats["beat_times"]) if t >= music_ss), 0)
+    beats = _drop_beats(beats, start_idx)
+    beats["beat_times"] = [t - music_ss for t in beats["beat_times"]]
+    beat_times = beats["beat_times"]
 
     # Read intro card duration early — needed for beat-alignment below.
     _no_intro = _cp.getboolean("job", "no_intro", fallback=False)
@@ -1929,15 +2005,16 @@ def assemble(
           f"fast={_beats_fast}({_beats_fast*_beat_sec:.1f}s) "
           f"mid={_beats_mid}({_beats_mid*_beat_sec:.1f}s) "
           f"slow={_beats_slow}({_beats_slow*_beat_sec:.1f}s)")
-    _section_energy  = music_info.get("section_energy")
-    _onset_energy    = music_info.get("onset_energy")
-    _harm_energy     = music_info.get("harm_energy")
     _onset_env_perc  = music_info.get("onset_env_perc")
     _segments_data   = music_info.get("segments", [])
     _music_sr        = music_info.get("sr", 22050)
     _music_hop       = music_info.get("hop", 512)
 
-    def _make_schedule(bt, be, dbt=None):
+    def _make_schedule(beats, dbt=None):
+        bt, be = beats["beat_times"], beats["beat_energy"]
+        _section_energy = beats["section_energy"]
+        _onset_energy   = beats["onset_energy"]
+        _harm_energy    = beats["harm_energy"]
         if _beats_auto and _onset_env_perc:
             # Legacy onset-peak mode (dense music → fixed min_shot_sec gap)
             return build_schedule(bt, be,
@@ -1969,7 +2046,7 @@ def assemble(
                               onset_env_perc=_onset_env_perc,
                               sr=_music_sr, hop=_music_hop)
 
-    schedule = _make_schedule(beat_times, beat_energy, downbeat_times)
+    schedule = _make_schedule(beats, downbeat_times)
     if not schedule:
         raise RuntimeError("Could not build cut schedule from music")
 
@@ -1991,11 +2068,10 @@ def assemble(
         _sync_idx = min(range(len(beat_times)), key=lambda _i: abs(beat_times[_i] - _target))
         _sync_beat = beat_times[_sync_idx]
         music_ss = max(0.0, _sync_beat - _card_dur)
-        _bt_sync = beat_times[_sync_idx:]
-        _be_sync = list(beat_energy)[_sync_idx:]
+        _beats_sync = _drop_beats(beats, _sync_idx)
         _dbt_sync = [d for d in downbeat_times if d >= _sync_beat]
-        if len(_bt_sync) > 1:
-            schedule = _make_schedule(_bt_sync, _be_sync, _dbt_sync)
+        if len(_beats_sync["beat_times"]) > 1:
+            schedule = _make_schedule(_beats_sync, _dbt_sync)
             print(f"  Intro sync: music_ss={music_ss:.3f}s  "
                   f"first_cut_beat={_sync_beat:.3f}s  "
                   f"card={_card_dur:.1f}s  drift={abs(_sync_beat-_target)*1000:.0f}ms")
@@ -2164,7 +2240,8 @@ def assemble(
                     continue
                 _e = _e / (np.linalg.norm(_e) + 1e-9)
                 _srck = _clip_source(_k)
-                if any(float(np.dot(_e, _p)) > _dedup_thr for _p in _kept_by_src.get(_srck, [])):
+                if _k not in _manual_included and any(
+                        float(np.dot(_e, _p)) > _dedup_thr for _p in _kept_by_src.get(_srck, [])):
                     _dropped_items.append((_k, _v))
                     continue
                 _kept_by_src.setdefault(_srck, []).append(_e)
@@ -2182,6 +2259,7 @@ def assemble(
             print(f"  Dedup skipped: {_de}")
     _pool_size = max(needed * 2, 50)
     scene_scores = dict(_all_sorted[:_pool_size])
+    scene_scores.update((k, v) for k, v in _all_sorted if k in _manual_included)
     _fallback = [(k, v) for k, v in _all_sorted if k not in scene_scores]
     print(f"  Pool: {len(scene_scores)} clips (top by score, {_above_thr} above threshold)")
 
@@ -2229,9 +2307,14 @@ def assemble(
         _unknown_scenes: list[str] = []
         for _scene, _score in sorted(scene_scores.items(), key=lambda x: x[1], reverse=True):
             _dur = _dur_cache.get(_scene, 0.0)
+            _clip_path = autocut_dir / f"{_scene}.mp4"
+            if _scene in _manual_included:
+                # Same outcome as the render path, which probes the real file.
+                if not _clip_path.exists():
+                    continue
+                _dur = _dur or _probe_clip_duration(_clip_path, ffprobe)
             if _dur < 0.5:
                 continue
-            _clip_path = autocut_dir / f"{_scene}.mp4"
             _src = _clip_source(_scene)
             _clip = {
                 "scene":          _scene,
@@ -2275,7 +2358,16 @@ def assemble(
         clips = analyse_clips(autocut_dir, scene_scores, top_percent, ffprobe,
                               stem_to_camera=stem_to_camera or None,
                               stem_to_time=stem_to_time or None,
-                              min_keep=int(needed * 1.5) + 5)
+                              min_keep=int(needed * 1.5) + 5,
+                              included=_manual_included)
+    for _scene in sorted(_manual_included - {c["scene"] for c in clips}):
+        if _scene not in scene_scores:
+            _why = "no usable entry in the scores CSV"
+        elif not (autocut_dir / f"{_scene}.mp4").exists():
+            _why = "clip file missing"
+        else:
+            _why = "clip too short (< 0.5s) or unreadable"
+        print(f"  ! Include skipped: {_scene} — {_why}")
     if not clips:
         raise RuntimeError("No clips available for motion analysis")
 
@@ -2299,7 +2391,8 @@ def assemble(
         _field = "motion_norm" if _min_motion <= 1.0 else "motion_level"
         _before = len(clips)
         _filtered = [c for c in clips
-                     if c.get("motion_unknown") or c.get(_field, 0) >= _min_motion]
+                     if c.get("motion_unknown") or c.get(_field, 0) >= _min_motion
+                     or c["scene"] in _manual_included]
         # Only apply filter if enough clips remain to fill schedule
         if len(_filtered) >= len(schedule):
             clips = _filtered
@@ -2313,8 +2406,9 @@ def assemble(
     # No pool-size guard — match_clips reuses good clips rather than pulling bad ones.
     _min_clip = float(_cp.get("music_driven", "min_clip_score", fallback="0.0"))
     if _min_clip > 0:
-        _score_filtered = [c for c in clips if c.get("score", 0) >= _min_clip]
-        if _score_filtered:
+        _score_filtered = [c for c in clips if c.get("score", 0) >= _min_clip
+                           or c["scene"] in _manual_included]
+        if any(c.get("score", 0) >= _min_clip for c in _score_filtered):
             _removed = len(clips) - len(_score_filtered)
             clips = _score_filtered
             print(f"  Score filter: removed {_removed} clips below {_min_clip} "
@@ -2346,14 +2440,7 @@ def assemble(
                 _cp_path = autocut_dir / f"{_ek}.mp4"
                 if not _cp_path.exists():
                     continue
-                try:
-                    _dr = subprocess.run(
-                        [ffprobe, "-v", "quiet", "-show_entries", "format=duration",
-                         "-of", "csv=p=0", str(_cp_path)],
-                        capture_output=True, text=True, timeout=5)
-                    _dur = float(_dr.stdout.strip())
-                except Exception:
-                    continue
+                _dur = _probe_clip_duration(_cp_path, ffprobe)
                 if _dur < 1.0:
                     continue
                 _src = _clip_source(_ek)
@@ -2471,7 +2558,8 @@ def assemble(
                        adjacent_gap_sec=_adjacent_gap,
                        max_static_slot_sec=_max_static_slot,
                        static_motion_field=("motion_norm" if _min_motion <= 1.0 else "motion_level"),
-                       static_motion_threshold=_min_motion)
+                       static_motion_threshold=_min_motion,
+                       included=_manual_included)
     if not edit:
         raise RuntimeError("Clip matching produced no edit")
 

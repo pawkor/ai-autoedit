@@ -711,3 +711,381 @@ class TestUpdateConfigIni:
         cfg.write_text("[scene_selection]\ngps_weight = 0.35\n")
         update_config_ini(cfg, {"scene_selection": {"gps_weight": "0.5"}})
         assert "gps_weight = 0.5" in cfg.read_text()
+
+
+# ── GPS excitement ───────────────────────────────────────────────────────────
+
+def _gps_track(speeds, t0=1_000_000.0):
+    return [{"ts": t0 + i, "lat": 0.0, "lon": 0.0, "alt": 900.0,
+             "speed_kmh": v, "turn_deg_s": 20.0, "alt_change_ms": 1.0}
+            for i, v in enumerate(speeds)]
+
+
+class TestGpsExcitement:
+    def test_standstill_has_zero_excitement(self):
+        from gps_index import gps_excitement_series
+        track = _gps_track([60.0] * 20 + [2.0] * 10 + [60.0] * 20)
+        exc = gps_excitement_series(track, [float(i) for i in range(50)])
+        assert exc[20:30] == [0.0] * 10
+        assert min(exc[:20] + exc[30:]) > 0
+
+    def test_threshold_shared_with_metrics(self):
+        from gps_index import MOVING_MIN_KMH, _gps_metrics, gps_excitement_series
+        below = _gps_track([MOVING_MIN_KMH - 0.1] * 5)
+        at = _gps_track([MOVING_MIN_KMH] * 5)
+        assert gps_excitement_series(below, [2.0]) == [0.0]
+        assert gps_excitement_series(at, [2.0])[0] > 0
+        assert _gps_metrics(below, below[0]["ts"], 5)["gps_turn_max"] == 0.0
+        assert _gps_metrics(at, at[0]["ts"], 5)["gps_turn_max"] == 20.0
+
+    def test_offsets_count_from_first_gps_sample(self):
+        # The camera clock never enters: the same ride at any absolute time
+        # gives the same series.
+        from gps_index import gps_excitement_series
+        speeds = [0.0] * 30 + [70.0] * 30
+        offs = [1.5 + 3 * i for i in range(20)]
+        a = gps_excitement_series(_gps_track(speeds, t0=0.0), offs)
+        b = gps_excitement_series(_gps_track(speeds, t0=1.79e9), offs)
+        assert a == b
+        assert a[0] == 0.0 and a[-1] > 0
+
+
+# ── clip_scan helpers ────────────────────────────────────────────────────────
+# clip_scan.py is a script: with an unknown phase and no footage it defines
+# everything and exits, which is enough to reach its helpers.
+
+@pytest.fixture(scope="module")
+def clip_scan(tmp_path_factory):
+    pytest.importorskip("torch")
+    pytest.importorskip("open_clip")
+    import importlib.util
+    wd = tmp_path_factory.mktemp("clip_scan")
+    (wd / "config.ini").write_text(
+        "[clip_prompts]\npositive = road\nnegative = blur\n"
+        "[scene_selection]\ngps_weight = 0\n")
+    saved = dict(os.environ)
+    os.environ.update({"WORK_DIR": str(wd), "AUTO_DIR": str(wd / "_autoframe"),
+                       "CAMERAS": "", "CLIP_SCAN_PHASE": "none",
+                       "CLIP_SCAN_CLIP_DUR_SEC": "8", "HF_HOME": str(wd / "hf")})
+    try:
+        src = Path(__file__).resolve().parent.parent / "src" / "clip_scan.py"
+        spec = importlib.util.spec_from_file_location("clip_scan_under_test", src)
+        mod = importlib.util.module_from_spec(spec)
+        with pytest.raises(SystemExit):
+            spec.loader.exec_module(mod)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    return mod
+
+
+class TestClipScan:
+    RAW = [0.10, 0.12, 0.11, 0.09, 0.13, 0.12, 0.08, 0.10, 0.14, 0.11, 0.10, 0.12, 0.09]
+    TS = [1.5 + 3 * i for i in range(13)]
+
+    @staticmethod
+    def _peaks_before(scores, gap, floor):
+        """Peak picking as it was before GPS ranking was split from CLIP."""
+        peaks = []
+        for i in range(1, len(scores) - 1):
+            if scores[i] < floor or scores[i] < scores[i-1] or scores[i] < scores[i+1]:
+                continue
+            if peaks and i - peaks[-1] < gap:
+                if scores[i] > scores[peaks[-1]]:
+                    peaks[-1] = i
+            else:
+                peaks.append(i)
+        return peaks
+
+    def test_peaks_without_gps_unchanged(self, clip_scan, monkeypatch):
+        import random
+        rnd = random.Random(7)
+        moving = {"src": _gps_track([60.0] * 700)}
+        for weight, idx in ((0.0, moving), (0.5, {})):   # weight off / no track
+            monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", weight)
+            monkeypatch.setattr(clip_scan, "_gps_idx", idx)
+            for _ in range(50):
+                raw = [rnd.uniform(-0.05, 0.2) for _ in range(200)]
+                ts = [1.5 + 3 * i for i in range(200)]
+                smoothed, ranking, peaks = clip_scan._pick_peaks("src", raw, ts, 4)
+                assert smoothed == clip_scan._smooth(raw, clip_scan.SMOOTH_WIN) == ranking
+                assert peaks == self._peaks_before(smoothed, 4, clip_scan.SCORE_FLOOR)
+
+    def test_gps_moves_peak_but_scores_stay_raw(self, clip_scan, monkeypatch):
+        monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
+        monkeypatch.setattr(clip_scan, "_gps_idx",
+                            {"src": _gps_track([0.0] * 9 + [60.0] * 9 + [0.0] * 25)})
+        smoothed, _, peaks = clip_scan._pick_peaks("src", self.RAW, self.TS, 20)
+        assert 9 <= self.TS[peaks[0]] <= 18            # the ridden part wins
+        assert smoothed == clip_scan._smooth(self.RAW, clip_scan.SMOOTH_WIN)
+
+    def test_floor_applies_to_raw_clip_with_gps(self, clip_scan, monkeypatch):
+        monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
+        monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_track([60.0] * 45)})
+        monkeypatch.setattr(clip_scan, "SCORE_FLOOR", 0.5)
+        assert clip_scan._pick_peaks("src", self.RAW, self.TS, 1)[2] == []
+
+    def test_flat_clip_scores_leave_ranking_to_gps(self, clip_scan, monkeypatch):
+        monkeypatch.setattr(clip_scan, "GPS_PEAK_WEIGHT", 0.5)
+        monkeypatch.setattr(clip_scan, "_gps_idx", {"src": _gps_track([0.0] * 45)})
+        _, ranking, _ = clip_scan._pick_peaks("src", [0.1, 0.10005] * 6, self.TS[:12], 1)
+        assert ranking == pytest.approx([0.5] * 12)
+
+    def test_frame_timestamps_are_interval_midpoints(self):
+        from media_probe import sampled_frame_ts
+        assert [sampled_frame_ts(i, 3.0, 60.0) for i in range(3)] == [1.5, 4.5, 7.5]
+        assert sampled_frame_ts(8, 3.0, 25.0) == 25.0
+
+    def test_clip_window_stays_inside_file(self, clip_scan):
+        start = clip_scan._clip_window_start          # clip duration 8 s
+        assert start(30.0, 60.0) == 26.0
+        assert start(1.5, 60.0) == 0.0
+        assert start(58.5, 60.0) == 52.0
+        assert start(3.0, 5.0) == 0.0                 # file shorter than the clip
+        assert start(58.5, 0.0) == 54.5               # probe failed: no upper bound
+
+    def test_old_peaks_without_clip_start_keep_old_offset(self, clip_scan):
+        assert clip_scan._peak_clip_start({"ts": 58.5}) == 54.5
+        assert clip_scan._peak_clip_start({"ts": 1.0}) == 0.0
+        assert clip_scan._peak_clip_start({"ts": 58.5, "clip_start": 52.0}) == 52.0
+
+    def test_insta360_scan_uses_midpoints(self, tmp_path, monkeypatch):
+        import insta360_scan
+        def fake_run(cmd, **_):
+            for out in [a for a in cmd if a.endswith("%05d.jpg")]:
+                for n in (1, 2, 3):
+                    Path(out % n).write_bytes(b"x")
+            return type("R", (), {"returncode": 0, "stderr": b""})()
+        monkeypatch.setattr(insta360_scan.subprocess, "run", fake_run)
+        rows = insta360_scan.scan_lrv(
+            tmp_path / "a.insv", tmp_path / "raw" / "a.json", 2.0, [90], "h",
+            "ffmpeg", lambda items: [[ts, yaw, 0.1] for _, ts, yaw in items], 4.8)
+        assert [r[0] for r in rows] == [1.0, 3.0, 4.8]
+
+
+# ── music_driven.assemble(): per-beat energy and manual includes ─────────────
+
+def _music(n=120, beat=0.5, chorus=(60, 90)):
+    e = [1.0 if chorus[0] <= i < chorus[1] else 0.0 for i in range(n)]
+    return {"duration": n * beat, "tempo": 60 / beat,
+            "beat_times": [i * beat for i in range(n)], "downbeat_times": [],
+            "beat_energy": list(e), "onset_energy": list(e), "harm_energy": list(e),
+            "section_energy": list(e), "onset_env_perc": [], "segments": [],
+            "sr": 22050, "hop": 512}
+
+
+class _Project:
+    """Minimal analysed project; no ffmpeg, no footage."""
+    def __init__(self, root, monkeypatch, n=130, music=None, config=""):
+        import music_driven
+        self.md, self.root, self.mp = music_driven, root, monkeypatch
+        self.auto = root / "_autoframe"
+        (self.auto / "autocut").mkdir(parents=True)
+        (root / "config.ini").write_text(config or "[music_driven]\ndedup_similarity = 0\n")
+        self.rows = {f"S{i % 10}-clip-{i:03d}": {"score": 0.5 - i * 0.001,
+                                                "avg_brightness": 120, "offset_sec": i * 40}
+                     for i in range(n)}
+        self.durs = {s: 10.0 for s in self.rows}
+        self.motion = {s: 20.0 for s in self.rows}
+        self.no_file = set()
+        music = music or _music()
+        monkeypatch.setattr(music_driven, "analyze_music", lambda _p: music)
+        monkeypatch.setattr(music_driven, "_probe_clip_duration",
+                            lambda p, _f: self.durs[p.stem] if p.exists() else 0.0)
+
+    def run(self, overrides=None, dry_run=True, top_percent=0.4):
+        import json
+        from media_probe import motion_cache_fingerprint
+        cols = ["scene", "score", "avg_brightness", "offset_sec"]
+        lines = [",".join(cols)] + [
+            ",".join([s] + [str(r[c]) for c in cols[1:]]) for s, r in self.rows.items()]
+        (self.auto / "scene_scores.csv").write_text("\n".join(lines) + "\n")
+        (self.auto / "manual_overrides.json").write_text(json.dumps(overrides or {}))
+        cache = {}
+        for s in self.rows:
+            f = self.auto / "autocut" / f"{s}.mp4"
+            if s in self.no_file:
+                continue
+            f.write_bytes(b"x")
+            mt, sz = motion_cache_fingerprint(f)
+            cache[s] = {"mtime": mt, "size": sz, "dur": self.durs[s], "peak": 3.0,
+                        "lvl": self.motion[s]}
+        (self.auto / "motion_cache.json").write_text(json.dumps(cache))
+        (self.auto / "duration_cache.json").write_text(
+            json.dumps({f"{s}.mp4": d for s, d in self.durs.items()}))
+        if dry_run:
+            out = self.md.assemble(self.root, Path("song.mp3"), dry_run=True,
+                                   top_percent=top_percent)
+            return json.loads(out.read_text())["sequence"]
+        got = {}
+        self.mp.setattr(self.md, "render", lambda edit, *a, **k: got.update(edit=edit))
+        self.md.assemble(self.root, Path("song.mp3"), output=self.root / "o.mp4",
+                         top_percent=top_percent)
+        return got["edit"]
+
+
+class TestIntroSyncEnergy:
+    @pytest.mark.parametrize("method", ["segments", "section"])
+    def test_chorus_starts_where_the_music_has_it(self, tmp_path, monkeypatch, method):
+        music = _music()
+        if method == "segments":
+            music["segments"] = [{"start": 0.0, "end": 60.0, "energy": 0.5}]
+        p = _Project(tmp_path, monkeypatch, music=music, config=(
+            f"[music_driven]\ndedup_similarity = 0\nbeats_method = {method}\n"
+            "beat_lock = false\n[intro_outro]\nduration = 3\n"))
+        seq = p.run()
+        # Chorus at 30 s in the track; the first clip starts at 3 s (intro card).
+        first = next(s["music_start"] for s in seq if s["energy"] > 0.5)
+        assert first + 3.0 == pytest.approx(30.0, abs=2.0)   # ≤ one slow slot
+        assert first + 3.0 >= 30.0
+
+    def test_all_per_beat_arrays_cut_together(self):
+        from music_driven import _PER_BEAT_KEYS, _drop_beats
+        beats = {k: list(range(10)) for k in _PER_BEAT_KEYS}
+        beats["harm_energy"] = None
+        out = _drop_beats(beats, 4)
+        assert out.pop("harm_energy") is None
+        assert all(v == list(range(4, 10)) for v in out.values())
+
+
+class TestManualInclude:
+    X = "S9-clip-129"      # lowest score of 130: outside the pool of 50
+
+    @pytest.fixture(params=[True, False], ids=["dry-run", "render"])
+    def dry(self, request):
+        return request.param
+
+    def _check(self, p, dry, **kw):
+        assert self.X not in {s["scene"] for s in p.run({}, dry, **kw)}
+        assert self.X in {s["scene"] for s in p.run({self.X: "include"}, dry, **kw)}
+
+    def test_pool_limit_and_top_percent(self, tmp_path, monkeypatch, dry):
+        self._check(_Project(tmp_path, monkeypatch), dry, top_percent=0.01)
+
+    def test_brightness(self, tmp_path, monkeypatch, dry):
+        p = _Project(tmp_path, monkeypatch)
+        p.rows[self.X].update(score=0.9, avg_brightness=5)
+        self._check(p, dry)
+
+    def test_negative_score(self, tmp_path, monkeypatch, dry):
+        p = _Project(tmp_path, monkeypatch)
+        p.rows[self.X]["score"] = -0.2
+        self._check(p, dry)
+
+    def test_dedup(self, tmp_path, monkeypatch, dry):
+        np = pytest.importorskip("numpy")
+        p = _Project(tmp_path, monkeypatch,
+                     config="[music_driven]\ndedup_similarity = 0.9\n")
+        # Identical to the best clip of its source, which outranks it.
+        p.rows["S9-clip-009"]["score"] = 0.95
+        p.rows[self.X]["score"] = 0.9
+        names = list(p.rows)
+        emb = np.eye(len(names), dtype=np.float32)
+        emb[names.index(self.X)] = emb[names.index("S9-clip-009")]
+        p.auto.mkdir(exist_ok=True)
+        np.savez(str(p.auto / "scene_embeddings.npz"), names=np.array(names), embeddings=emb)
+        self._check(p, dry)
+
+    def test_motion_filter_and_static_cap(self, tmp_path, monkeypatch, dry):
+        p = _Project(tmp_path, monkeypatch)
+        p.rows[self.X]["score"] = 0.9
+        p.motion[self.X] = 0.1
+        self._check(p, dry)
+
+    def test_min_clip_score(self, tmp_path, monkeypatch, dry):
+        p = _Project(tmp_path, monkeypatch, config=(
+            "[music_driven]\ndedup_similarity = 0\nmin_clip_score = 0.45\n"))
+        self._check(p, dry)
+
+    def test_sync_ban_spares_include_but_direct_ban_wins(self, tmp_path, monkeypatch, dry):
+        import media_probe
+        p = _Project(tmp_path, monkeypatch)
+        for i in range(10):
+            (tmp_path / f"S{i}.mp4").write_bytes(b"x")
+        monkeypatch.setattr(media_probe, "creation_epoch", lambda f, _p: 1000.0)
+        other = "S0-clip-000"
+        p.rows[self.X].update(score=0.9, offset_sec=p.rows[other]["offset_sec"])
+        assert self.X not in {s["scene"] for s in p.run({other: "ban"}, dry)}
+        got = {s["scene"] for s in p.run({other: "ban", self.X: "include"}, dry)}
+        assert self.X in got and other not in got
+        assert self.X not in {s["scene"] for s in p.run({self.X: "ban"}, dry)}
+
+    def test_unusable_includes_are_logged(self, tmp_path, monkeypatch, dry, capsys):
+        p = _Project(tmp_path, monkeypatch)
+        p.no_file.add("S1-clip-001")
+        p.durs["S2-clip-002"] = 0.2
+        p.run({"S1-clip-001": "include", "S2-clip-002": "include",
+               "gone-clip-001": "include"}, dry)
+        out = capsys.readouterr().out
+        assert "S1-clip-001 — clip file missing" in out
+        assert "S2-clip-002 — clip too short" in out
+        assert "gone-clip-001 — no usable entry" in out
+
+
+class TestMatchIncluded:
+    def _clips(self):
+        return [{"scene": f"S{i % 5}-clip-{i:03d}", "path": "x",
+                 "duration": [3.0, 6.0, 9.0][i % 3], "score": ((i * 37) % 100) / 500,
+                 "motion_peak": 2.0, "motion_norm": ((i * 53) % 100) / 100,
+                 "motion_level": float((i * 29) % 20), "camera": "ab"[i % 2],
+                 "source_start": i * 97.0, "clip_time_norm": i / 23} for i in range(24)]
+
+    def _sched(self, n=12, energy=None):
+        return [{"start": i * 3.0, "end": i * 3.0 + 3, "duration": 3.0, "n_beats": 4,
+                 "energy": ((i * 41) % 100) / 100 if energy is None else energy}
+                for i in range(n)]
+
+    def _match(self, sched, clips, **kw):
+        from music_driven import match_clips
+        return match_clips(sched, clips, chron_weight=0.2, max_static_slot_sec=2.5,
+                           static_motion_threshold=5.0, **kw)
+
+    def test_no_include_matches_previous_output(self):
+        # Sequence produced by match_clips() before includes were reserved.
+        golden = [8, 5, 2, 4, 1, 10, 13, 11, 23, 22, 17, 14]
+        for kw in ({}, {"included": set()}):
+            edit = self._match(self._sched(), self._clips(), **kw)
+            assert [int(e["scene"][-3:]) for e in edit] == golden
+
+    def test_more_includes_than_slots(self, capsys):
+        clips = self._clips()
+        inc = {c["scene"] for c in clips[:8]}
+        edit = self._match(self._sched(5), clips, included=inc)
+        ranked = sorted((c for c in clips[:8]), key=lambda c: -c["score"])
+        assert {e["scene"] for e in edit} == {c["scene"] for c in ranked[:5]}
+        out = capsys.readouterr().out
+        assert all(c["scene"] in out for c in ranked[5:])
+
+    def test_includes_follow_energy(self):
+        clips = [{"scene": f"S{i}-clip-001", "path": "x", "duration": 9.0, "score": 0.1,
+                  "motion_peak": 2.0, "motion_norm": 0.5} for i in range(20)]
+        clips[0]["motion_norm"], clips[1]["motion_norm"] = 1.0, 0.0
+        sched = self._sched(10, energy=0.5)
+        sched[6]["energy"], sched[3]["energy"] = 0.95, 0.05
+        from music_driven import match_clips
+        edit = match_clips(sched, clips, included={"S0-clip-001", "S1-clip-001"})
+        assert edit[6]["scene"] == "S0-clip-001"
+        assert edit[3]["scene"] == "S1-clip-001"
+
+    def test_equal_includes_spread_over_timeline(self):
+        clips = [{"scene": f"S{i}-clip-001", "path": "x", "duration": 9.0, "score": 0.1,
+                  "motion_peak": 2.0, "motion_norm": 0.5} for i in range(40)]
+        inc = {f"S{i}-clip-001" for i in range(4)}
+        from music_driven import match_clips
+        edit = match_clips(self._sched(20, energy=0.5), clips, included=inc)
+        pos = [i for i, e in enumerate(edit) if e["scene"] in inc]
+        assert min(b - a for a, b in zip(pos, pos[1:])) >= 2
+        assert pos[0] < 8 and pos[-1] >= 12
+
+    def test_fill_respects_included_neighbour(self):
+        # Free slot before an include must not take a clip shot next to it.
+        base = {"path": "x", "duration": 9.0, "motion_peak": 2.0, "motion_norm": 0.5}
+        clips = [{**base, "scene": "A-clip-001", "score": 0.1, "source_start": 5000.0},
+                 {**base, "scene": "B-clip-001", "score": 0.9, "source_start": 5060.0},
+                 {**base, "scene": "C-clip-001", "score": 0.5, "source_start": 100.0}]
+        from music_driven import match_clips
+        sched = self._sched(2, energy=0.5)
+        sched[1]["duration"], sched[0]["duration"] = 3.0, 8.0
+        clips[0]["duration"] = 4.0        # the include only fits slot 1
+        edit = match_clips(sched, clips, included={"A-clip-001"})
+        assert [e["scene"] for e in edit] == ["C-clip-001", "A-clip-001"]
