@@ -915,6 +915,36 @@ async def run(params: dict, work_dir: Path,
                 fh.write(f"{sf.stem},{matched}\n")
         yield f"  {len(cameras)}-cam: {' / '.join(cameras)}"
 
+    # ── GPS index + auto-weight — before the scan, which reads gps_weight ─────
+    _gps_index: dict = {}
+    _gps_detected = False
+    try:
+        from gps_index import build_gps_index
+        _gps_exiftool = cp.get("paths", "exiftool", fallback="exiftool")
+        yield "  GPS: scanning source files…"
+        _gps_index = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: build_gps_index(work_dir, exiftool=_gps_exiftool)
+        )
+        if not _gps_index:
+            yield "  GPS: no GPS data found"
+        _gps_detected = any(_pt.get("speed_kmh", 0) > 0
+                            for _sf in source_files
+                            for _pt in _gps_index.get(_sf.stem, []))
+        if _gps_detected and cp.getfloat("scene_selection", "gps_weight", fallback=0.0) == 0.0:
+            _GPS_AUTO_WEIGHT = 0.35
+            _local_cp = configparser.ConfigParser()
+            _local_cfg = work_dir / "config.ini"
+            if _local_cfg.exists():
+                _local_cp.read(str(_local_cfg))
+            if not _local_cp.has_section("scene_selection"):
+                _local_cp.add_section("scene_selection")
+            _local_cp.set("scene_selection", "gps_weight", str(_GPS_AUTO_WEIGHT))
+            with open(_local_cfg, "w") as _cfg_fh:
+                _local_cp.write(_cfg_fh)
+            yield f"  GPS auto-enabled: gps_weight={_GPS_AUTO_WEIGHT} saved to config"
+    except Exception as _gps_err:
+        yield f"  GPS detection skipped: {_gps_err}"
+
     # ── [2/6]–[5/6] Scene extraction + CLIP scoring ──────────────────────────
     if clip_first:
         # ── CLIP-first mode: dense scan → peaks → clip extraction ─────────────
@@ -2024,17 +2054,9 @@ async def run(params: dict, work_dir: Path,
             _old_ph.unlink(missing_ok=True)
 
     # ── GPS annotation (optional, additive — skipped silently if no GPS data) ──
-    _gps_detected = False
-    try:
-        from gps_index import build_gps_index, annotate_scores_csv as _gps_annotate
-        _gps_exiftool = cp.get("paths", "exiftool", fallback="exiftool")
-        yield "  GPS: scanning source files…"
-        _gps_index = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: build_gps_index(work_dir, exiftool=_gps_exiftool)
-        )
-        if not _gps_index:
-            yield "  GPS: no GPS data found"
-        if _gps_index:
+    if _gps_index:
+        try:
+            from gps_index import annotate_scores_csv as _gps_annotate
             _allcam = auto_dir / "scene_scores_allcam.csv"
             _gps_csv = _allcam if _allcam.exists() else scores_csv
             _cam_offsets: dict[str, float] = {}
@@ -2049,27 +2071,9 @@ async def run(params: dict, work_dir: Path,
                 )
             )
             if _gps_ok:
-                try:
-                    _gdf = pd.read_csv(_gps_csv)
-                    if "gps_speed_max" in _gdf.columns:
-                        _gps_detected = bool((_gdf["gps_speed_max"].fillna(0) > 0).any())
-                except Exception:
-                    pass
                 yield "  GPS scores annotated"
-                if _gps_detected and cp.getfloat("scene_selection", "gps_weight", fallback=0.0) == 0.0:
-                    _GPS_AUTO_WEIGHT = 0.35
-                    _local_cp = configparser.ConfigParser()
-                    _local_cfg = work_dir / "config.ini"
-                    if _local_cfg.exists():
-                        _local_cp.read(str(_local_cfg))
-                    if not _local_cp.has_section("scene_selection"):
-                        _local_cp.add_section("scene_selection")
-                    _local_cp.set("scene_selection", "gps_weight", str(_GPS_AUTO_WEIGHT))
-                    with open(_local_cfg, "w") as _cfg_fh:
-                        _local_cp.write(_cfg_fh)
-                    yield f"  GPS auto-enabled: gps_weight={_GPS_AUTO_WEIGHT} saved to config"
-    except Exception as _gps_err:
-        yield f"  GPS annotation skipped: {_gps_err}"
+        except Exception as _gps_err:
+            yield f"  GPS annotation skipped: {_gps_err}"
 
     # ── Auto-threshold from top-10 (first analysis only, no user threshold set)
     if analyze_only and not params.get("threshold"):

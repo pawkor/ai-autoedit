@@ -24,6 +24,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Below this the receiver reports noise, not riding (it can appear to spin at
+# 180 deg/s while parked).
+MOVING_MIN_KMH = 5.0
+
+
 # ── Geometry helpers ──────────────────────────────────────────────────────────
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -184,21 +189,27 @@ def extract_gps_track(mp4_path: Path, exiftool: str = "exiftool") -> list[dict]:
 
 def gps_excitement_series(
     track: list[dict],
-    creation_time: float,
     frame_offsets: list[float],
     altitude_threshold_m: float = 400.0,
 ) -> list[float]:
     """
     Compute GPS excitement for each frame (given as offsets in seconds from video start).
-    Excitement = turn_rate + alt_change + altitude_bonus, normalized to 0-1.
+    Excitement = turn_rate + alt_change + altitude_bonus, normalized to 0-1;
+    0 for samples slower than MOVING_MIN_KMH.
+    The recording starts at track[0]["ts"]: satellite time, unlike the camera
+    clock, is always right.
     Returns [0.0]*len(frame_offsets) when no GPS data.
     """
     if not track or not frame_offsets:
         return [0.0] * len(frame_offsets)
 
     # Raw excitement per GPS point
+    moving = [pt.get("speed_kmh", 0.0) >= MOVING_MIN_KMH for pt in track]
     ts_excite: list[tuple[float, float]] = []
-    for pt in track:
+    for pt, is_moving in zip(track, moving):
+        if not is_moving:
+            ts_excite.append((pt["ts"], 0.0))
+            continue
         turn = pt.get("turn_deg_s",    0.0)
         ac   = pt.get("alt_change_ms", 0.0)
         alt  = pt.get("alt",           0.0)
@@ -207,12 +218,12 @@ def gps_excitement_series(
             base *= 1.0 + min((alt - altitude_threshold_m) / 700.0, 0.6)
         ts_excite.append((pt["ts"], base))
 
-    # Smooth ±3s window
+    # Smooth ±3s window (must not leak riding excitement into a stop)
     smoothed: list[tuple[float, float]] = []
     n = len(ts_excite)
     for i, (ts, _) in enumerate(ts_excite):
         window = [ts_excite[j][1] for j in range(max(0, i - 3), min(n, i + 4))]
-        smoothed.append((ts, sum(window) / len(window)))
+        smoothed.append((ts, sum(window) / len(window) if moving[i] else 0.0))
 
     # Normalize to 0-1 (99th percentile)
     vals = sorted(v for _, v in smoothed)
@@ -225,7 +236,7 @@ def gps_excitement_series(
     # Nearest GPS lookup per frame offset
     result: list[float] = []
     for offset in frame_offsets:
-        abs_ts = creation_time + offset
+        abs_ts = track[0]["ts"] + offset
         lo, hi, best = 0, len(ts_arr) - 1, 0
         while lo <= hi:
             mid = (lo + hi) // 2
@@ -350,9 +361,8 @@ def _gps_metrics(track: list[dict], clip_start: float, clip_dur: float) -> dict:
     speeds   = [p["speed_kmh"]     for p in pts]
     alts     = [p["alt"]           for p in pts]
     alt_chgs = [p.get("alt_change_ms", 0.0) for p in pts]
-    # Turn rate only from moving samples (≥5 km/h) — eliminates GPS calibration
-    # artifacts where the device appears to spin at 180°/s while stationary.
-    moving = [p for p in pts if p.get("speed_kmh", 0) >= 5.0]
+    # Turn rate only from moving samples
+    moving = [p for p in pts if p.get("speed_kmh", 0) >= MOVING_MIN_KMH]
     turns  = [p["turn_deg_s"] for p in moving] if moving else [0.0]
     return {
         "gps_speed_avg":      round(sum(speeds)   / len(speeds), 1),

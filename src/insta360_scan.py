@@ -161,8 +161,9 @@ def probe_fps_dur_ct(ffprobe: str, path: Path) -> tuple[float, float, float | No
 # ── phase A: scan ────────────────────────────────────────────────────────────
 
 def scan_lrv(lrv: Path, cache: Path, interval: float, yaws: list[int],
-             phash: str, ffmpeg: str, scorer) -> list[tuple]:
+             phash: str, ffmpeg: str, scorer, dur: float) -> list[tuple]:
     """[(ts, yaw, score)] — cached per LRV."""
+    from media_probe import sampled_frame_ts
     if cache.exists():
         try:
             d = json.loads(cache.read_text())
@@ -195,7 +196,7 @@ def scan_lrv(lrv: Path, cache: Path, interval: float, yaws: list[int],
         items = []
         for yaw in yaws:
             for p in sorted((td / f"y{yaw:03d}").glob("*.jpg")):
-                items.append((p, (int(p.stem) - 1) * interval, yaw))
+                items.append((p, sampled_frame_ts(int(p.stem) - 1, interval, dur), yaw))
         rows = scorer(items)
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({"interval": interval, "yaws": yaws,
@@ -917,7 +918,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
             log("  loading SigLIP2 …")
             scorer = make_scorer(pos, neg, neg_w)
         rows = scan_lrv(pair["lrv"], cache, a.interval, yaws, phash,
-                        ffmpeg, scorer or (lambda items: []))
+                        ffmpeg, scorer or (lambda items: []), dur)
         if not rows:
             continue
 

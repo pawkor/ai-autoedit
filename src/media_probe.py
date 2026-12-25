@@ -46,6 +46,12 @@ def parse_creation_time(ts: str):
     return None
 
 
+def sampled_frame_ts(i: int, interval: float, dur: float) -> float:
+    """Source time of the i-th (0-based) frame produced by ffmpeg `fps=1/N`:
+    the filter returns the frame from the MIDDLE of each interval."""
+    return min((i + 0.5) * interval, dur)
+
+
 def probe_nvenc(ffmpeg: str = "ffmpeg", timeout: float = 15.0) -> tuple[bool, str]:
     """Real NVENC runtime probe: encodes one frame to a null sink.
 

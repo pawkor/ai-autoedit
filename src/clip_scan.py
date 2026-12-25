@@ -60,6 +60,7 @@ import torch
 import open_clip
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
+from media_probe import sampled_frame_ts
 
 # ── Config ────────────────────────────────────────────────────────────────────
 _script_dir = Path(__file__).resolve().parent
@@ -229,18 +230,79 @@ def _smooth(arr: list[float], window: int) -> list[float]:
     return out
 
 
-def _find_peaks(scores: list[float], min_gap_frames: int, threshold: float) -> list[int]:
-    """Return indices of local maxima above threshold with min-gap enforcement."""
+def _find_peaks(scores: list[float], min_gap_frames: int, threshold: float,
+                floor_scores: list[float] | None = None) -> list[int]:
+    """Return indices of local maxima with min-gap enforcement. The threshold
+    applies to floor_scores (default: scores)."""
+    floor_scores = scores if floor_scores is None else floor_scores
     n = len(scores)
     peaks: list[int] = []
     for i in range(1, n - 1):
-        if scores[i] < threshold: continue
+        if floor_scores[i] < threshold: continue
         if scores[i] < scores[i-1] or scores[i] < scores[i+1]: continue
         if peaks and (i - peaks[-1]) < min_gap_frames:
             if scores[i] > scores[peaks[-1]]: peaks[-1] = i
         else:
             peaks.append(i)
     return peaks
+
+
+_gps_idx: dict | None = None
+
+def _gps_excitement(stem: str, timestamps: list[float]) -> list[float] | None:
+    """GPS excitement (0-1) per frame, or None when GPS is off or the file has
+    no track."""
+    global _gps_idx
+    if GPS_PEAK_WEIGHT <= 0:
+        return None
+    try:
+        from gps_index import build_gps_index, gps_excitement_series
+        if _gps_idx is None:
+            _gps_idx = build_gps_index(WORK_DIR, rebuild=False)
+        track = _gps_idx.get(stem)
+        if not track:
+            return None
+        exc = gps_excitement_series(track, timestamps, GPS_ALT_THRESH_M)
+    except Exception as e:
+        print(f"    GPS boost skipped: {e}")
+        return None
+    print(f"    GPS boost: {sum(1 for g in exc if g > 0.1)}/{len(exc)} frames above 0.1")
+    return exc
+
+
+def _pick_peaks(stem: str, raw_scores: list[float], timestamps: list[float],
+                min_gap_frames: int) -> tuple[list[float], list[float], list[int]]:
+    """Return (smoothed CLIP, ranking series, peak indices).
+
+    With GPS the ranking series is per-file 0-1 CLIP + weighted excitement; it
+    only decides WHERE the peaks are. SCORE_FLOOR and every stored score stay
+    on the raw CLIP scale. Without GPS both series are the same."""
+    smoothed = _smooth(raw_scores, SMOOTH_WIN)
+    ranking = smoothed
+    exc = _gps_excitement(stem, timestamps)
+    if exc is not None:
+        lo = min(raw_scores)
+        span = max(raw_scores) - lo
+        norm = [(s - lo) / span if span >= 1e-4 else 0.5 for s in raw_scores]
+        ranking = _smooth([c + GPS_PEAK_WEIGHT * g for c, g in zip(norm, exc)], SMOOTH_WIN)
+    return smoothed, ranking, _find_peaks(ranking, min_gap_frames, SCORE_FLOOR, smoothed)
+
+
+def _clip_window_start(ts: float, file_dur: float) -> float:
+    """Start of a CLIP_DUR_SEC window centred on ts and kept inside the file.
+    file_dur <= 0 means the probe failed: only the lower bound applies."""
+    start = max(0.0, ts - CLIP_DUR_SEC / 2)
+    if file_dur > 0:
+        start = min(start, max(0.0, file_dur - CLIP_DUR_SEC))
+    return round(start, 3)
+
+
+def _peak_clip_start(peak: dict) -> float:
+    """Start of an already extracted clip. Peaks saved before clip_start
+    existed were cut with the unclamped formula."""
+    if peak.get("clip_start") is not None:
+        return float(peak["clip_start"])
+    return max(0.0, peak["ts"] - CLIP_DUR_SEC / 2)
 
 
 def _probe_duration(path: Path) -> float:
@@ -251,12 +313,6 @@ def _probe_duration(path: Path) -> float:
     )
     try: return float(r.stdout.strip())
     except: return 0.0
-
-
-def _clip_start_ts_from_source(path: Path) -> float | None:
-    """Source creation_time as unix timestamp (shared media_probe helper)."""
-    from media_probe import creation_epoch
-    return creation_epoch(path, FFPROBE)
 
 
 _codec_cache: dict[Path, str] = {}
@@ -299,10 +355,12 @@ def _extract_frames_to_dir(src: Path, out_dir: Path, interval: float) -> list[Pa
     return frames
 
 
-def _extract_single_frame(src: Path, ts: float, out: Path) -> bool:
+def _extract_single_frame(src: Path, ts: float, out: Path, file_dur: float) -> bool:
     """Extract one frame at timestamp ts from src. Returns True only if
     ffmpeg exited 0 AND the output file actually exists with content —
     callers must check this before treating `out` as valid."""
+    if file_dur > 0:
+        ts = max(0.0, min(ts, file_dur - 0.1))   # seeking to EOF yields no frame
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         FFMPEG, "-y", *_hw(src),
@@ -439,17 +497,18 @@ if CLIP_SCAN_PHASE == "reextract":
         is_main = (cam == AUDIO_CAM or not CAMERAS)
         for old in autocut_dir.glob(f"{sf.stem}-clip-*.mp4"):
             old.unlink()
+        file_dur = _probe_duration(sf)
         frames_missing = 0
         clips_failed = 0
         for i, peak in enumerate(pd["peaks"], 1):
-            clip_start = max(0.0, peak["ts"] - CLIP_DUR_SEC / 2)
+            clip_start = peak["clip_start"] = _clip_window_start(peak["ts"], file_dur)
             scene_name = f"{sf.stem}-clip-{i:03d}"
             if not _extract_clip(sf, clip_start, CLIP_DUR_SEC, autocut_dir / f"{scene_name}.mp4"):
                 clips_failed += 1
                 continue
             frame_path = frames_dir / f"{scene_name}_f0.jpg"
             if not frame_path.exists():
-                _extract_single_frame(sf, peak["ts"], frame_path)
+                _extract_single_frame(sf, peak["ts"], frame_path, file_dur)
                 frames_missing += 1
             all_clips.append({"scene": scene_name, "score": peak["score"],
                                "pos_score": 0.0, "neg_score": 0.0,
@@ -523,8 +582,7 @@ if CLIP_SCAN_PHASE == "reselect":
             old.unlink()
         for old in frames_dir.glob(f"{sf.stem}-clip-*_f0.jpg"):
             old.unlink()
-        smoothed   = _smooth(raw_scores, SMOOTH_WIN)
-        peak_idxs  = _find_peaks(smoothed, min_gap_frames, SCORE_FLOOR)
+        smoothed, _, peak_idxs = _pick_peaks(sf.stem, raw_scores, timestamps, min_gap_frames)
         if not peak_idxs:
             print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: no peaks")
             # Keep the coverage complete: an explicit empty-peaks entry.
@@ -534,18 +592,20 @@ if CLIP_SCAN_PHASE == "reselect":
                              "interval": INTERVAL_SEC, "peaks": []}))
             continue
         _peaks_list = []
+        file_dur = _probe_duration(sf)
         for i, peak_i in enumerate(peak_idxs, 1):
             peak_ts    = timestamps[peak_i]
-            clip_start = max(0.0, peak_ts - CLIP_DUR_SEC / 2)
+            clip_start = _clip_window_start(peak_ts, file_dur)
             scene_name = f"{sf.stem}-clip-{i:03d}"
             # Keep the peak in _peaks_list regardless (so a future reextract
             # can retry it) but only publish a scene record on real success.
             if _extract_clip(sf, clip_start, CLIP_DUR_SEC, autocut_dir / f"{scene_name}.mp4"):
-                _extract_single_frame(sf, peak_ts, frames_dir / f"{scene_name}_f0.jpg")
+                _extract_single_frame(sf, peak_ts, frames_dir / f"{scene_name}_f0.jpg", file_dur)
                 all_clips.append({"scene": scene_name, "score": raw_scores[peak_i],
                                    "pos_score": 0.0, "neg_score": 0.0,
                                    "is_main": is_main, "offset_sec": clip_start})
-            _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i], "clip_name": scene_name})
+            _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i],
+                                "clip_name": scene_name, "clip_start": clip_start})
         _peaks_dir.mkdir(parents=True, exist_ok=True)
         (_peaks_dir / f"{sf.stem}.json").write_text(
             _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
@@ -590,7 +650,7 @@ if CLIP_SCAN_PHASE == "all":
                                 "pos_score":  0.0,
                                 "neg_score":  0.0,
                                 "is_main":    is_main,
-                                "offset_sec": max(0.0, _p["ts"] - CLIP_DUR_SEC / 2),
+                                "offset_sec": _peak_clip_start(_p),
                             })
                         continue
                     elif _pk:
@@ -599,13 +659,14 @@ if CLIP_SCAN_PHASE == "all":
                         for _old in autocut_dir.glob(f"{sf.stem}-clip-*.mp4"):
                             _old.unlink()
                         _n_failed = 0
+                        _file_dur = _probe_duration(sf)
                         for _p in _pk:
-                            _clip_start = max(0.0, _p["ts"] - CLIP_DUR_SEC / 2)
+                            _clip_start = _p["clip_start"] = _clip_window_start(_p["ts"], _file_dur)
                             _sname = _p["clip_name"]
                             if not _extract_clip(sf, _clip_start, CLIP_DUR_SEC, autocut_dir / f"{_sname}.mp4"):
                                 _n_failed += 1
                                 continue
-                            _extract_single_frame(sf, _p["ts"], frames_dir / f"{_sname}_f0.jpg")
+                            _extract_single_frame(sf, _p["ts"], frames_dir / f"{_sname}_f0.jpg", _file_dur)
                             all_clips.append({
                                 "scene":      _sname,
                                 "score":      _p["score"],
@@ -614,6 +675,7 @@ if CLIP_SCAN_PHASE == "all":
                                 "is_main":    is_main,
                                 "offset_sec": _clip_start,
                             })
+                        _cached_peaks_path.write_text(_json.dumps(_cp))
                         _ok_n = len(_pk) - _n_failed
                         print(f"    → {_ok_n} clips extracted" + (f" ({_n_failed} failed)" if _n_failed else ""))
                         continue
@@ -634,25 +696,7 @@ if CLIP_SCAN_PHASE == "all":
                     _rs = _rd["scores"]
                     _ts = _rd.get("timestamps", [i * INTERVAL_SEC for i in range(len(_rs))])
                     print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: scores cached — re-picking peaks")
-                    _score_for_peaks = _rs
-                    if GPS_PEAK_WEIGHT > 0:
-                        try:
-                            from gps_index import build_gps_index, gps_excitement_series
-                            _gps_idx = build_gps_index(WORK_DIR, rebuild=False)
-                            _gps_track = _gps_idx.get(sf.stem)
-                            if _gps_track:
-                                _ct = _clip_start_ts_from_source(sf)
-                                if _ct is None:
-                                    _ct = _gps_track[0]["ts"]
-                                if _ct is not None:
-                                    _gps_exc = gps_excitement_series(
-                                        _gps_track, _ct, _ts, GPS_ALT_THRESH_M)
-                                    _score_for_peaks = [c + GPS_PEAK_WEIGHT * g
-                                                        for c, g in zip(_rs, _gps_exc)]
-                        except Exception:
-                            pass
-                    _smoothed = _smooth(_score_for_peaks, SMOOTH_WIN)
-                    _peak_idxs = _find_peaks(_smoothed, min_gap_frames, SCORE_FLOOR)
+                    _smoothed, _, _peak_idxs = _pick_peaks(sf.stem, _rs, _ts, min_gap_frames)
                     if not _peak_idxs:
                         print(f"    No peaks found")
                         continue
@@ -660,17 +704,19 @@ if CLIP_SCAN_PHASE == "all":
                     _peaks_list = []
                     for _old in autocut_dir.glob(f"{sf.stem}-clip-*.mp4"):
                         _old.unlink()
+                    _file_dur = _probe_duration(sf)
                     for _pi in _peak_idxs:
-                        _peak_ts = _ts[_pi] if _pi < len(_ts) else _pi * INTERVAL_SEC
-                        _clip_start = max(0.0, _peak_ts - CLIP_DUR_SEC / 2)
+                        _peak_ts = _ts[_pi]
+                        _clip_start = _clip_window_start(_peak_ts, _file_dur)
                         cam_clip_n += 1
                         _sname = f"{sf.stem}-clip-{cam_clip_n:03d}"
                         if _extract_clip(sf, _clip_start, CLIP_DUR_SEC, autocut_dir / f"{_sname}.mp4"):
-                            _extract_single_frame(sf, _peak_ts, frames_dir / f"{_sname}_f0.jpg")
+                            _extract_single_frame(sf, _peak_ts, frames_dir / f"{_sname}_f0.jpg", _file_dur)
                             all_clips.append({"scene": _sname, "score": _rs[_pi],
                                               "pos_score": 0.0, "neg_score": 0.0,
                                               "is_main": is_main, "offset_sec": _clip_start})
-                        _peaks_list.append({"ts": _peak_ts, "score": _smoothed[_pi], "clip_name": _sname})
+                        _peaks_list.append({"ts": _peak_ts, "score": _smoothed[_pi],
+                                            "clip_name": _sname, "clip_start": _clip_start})
                     (_peaks_dir / f"{sf.stem}.json").write_text(
                         _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
                                      "interval": INTERVAL_SEC, "peaks": _peaks_list}))
@@ -710,44 +756,17 @@ if CLIP_SCAN_PHASE == "all":
             print(f"    Scored {len(raw_scores)} frames in {elapsed:.1f}s")
 
             # Save raw scores for future reselect
-            _timestamps = [i * INTERVAL_SEC for i in range(len(raw_scores))]
+            _timestamps = [sampled_frame_ts(i, INTERVAL_SEC, dur) for i in range(len(raw_scores))]
             (_raw_scores_dir / f"{sf.stem}.json").write_text(
                 _json.dumps({"interval": INTERVAL_SEC, "prompts": PROMPTS_HASH,
                              "timestamps": _timestamps, "scores": raw_scores})
             )
 
-            # GPS excitement boost (optional — only when gps_weight > 0 and GPS track found)
-            _score_for_peaks = raw_scores
-            if GPS_PEAK_WEIGHT > 0:
-                try:
-                    from gps_index import build_gps_index, gps_excitement_series
-                    _gps_idx = build_gps_index(WORK_DIR, rebuild=False)
-                    _gps_track = _gps_idx.get(sf.stem)
-                    if _gps_track:
-                        _ct = _clip_start_ts_from_source(sf)
-                        # Fallback: device clock may be wrong (e.g. Insta360 defaulting
-                        # to 2018). GPS track timestamps are absolute UTC — use first
-                        # GPS sample as recording origin.
-                        if _ct is None:
-                            _ct = _gps_track[0]["ts"]
-                        if _ct is not None:
-                            _offsets  = [i * INTERVAL_SEC for i in range(len(raw_scores))]
-                            _gps_exc  = gps_excitement_series(
-                                _gps_track, _ct, _offsets, GPS_ALT_THRESH_M)
-                            _score_for_peaks = [
-                                c + GPS_PEAK_WEIGHT * g
-                                for c, g in zip(raw_scores, _gps_exc)
-                            ]
-                            _gps_boosted = sum(1 for g in _gps_exc if g > 0.1)
-                            print(f"    GPS boost: {_gps_boosted}/{len(_gps_exc)} frames above 0.1")
-                except Exception as _ge:
-                    print(f"    GPS boost skipped: {_ge}")
-
-            smoothed   = _smooth(_score_for_peaks, SMOOTH_WIN)
-            peak_idxs  = _find_peaks(smoothed, min_gap_frames, SCORE_FLOOR)
+            smoothed, ranking, peak_idxs = _pick_peaks(
+                sf.stem, raw_scores, _timestamps, min_gap_frames)
             if not peak_idxs:
                 # Fallback: all-negative scores or very short file — use best frame
-                best_i = int(max(range(len(smoothed)), key=lambda i: smoothed[i]))
+                best_i = int(max(range(len(ranking)), key=lambda i: ranking[i]))
                 print(f"    No peaks above floor — fallback to best frame (score={smoothed[best_i]:.3f})")
                 peak_idxs = [best_i]
 
@@ -756,8 +775,8 @@ if CLIP_SCAN_PHASE == "all":
             cam_clip_n  = sum(1 for c in all_clips if c["scene"].startswith(sf.stem + "-clip-"))
             _peaks_list = []
             for peak_i in peak_idxs:
-                peak_ts    = peak_i * INTERVAL_SEC
-                clip_start = max(0.0, peak_ts - CLIP_DUR_SEC / 2)
+                peak_ts    = _timestamps[peak_i]
+                clip_start = _clip_window_start(peak_ts, dur)
                 cam_clip_n += 1
                 scene_name  = f"{sf.stem}-clip-{cam_clip_n:03d}"
 
@@ -766,7 +785,8 @@ if CLIP_SCAN_PHASE == "all":
                 if clip_newly_created and not _extract_clip(sf, clip_start, CLIP_DUR_SEC, clip_out):
                     # Keep the peak for a future reextract retry, but don't
                     # publish a scene record for a clip that doesn't exist.
-                    _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i], "clip_name": scene_name})
+                    _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i],
+                                        "clip_name": scene_name, "clip_start": clip_start})
                     continue
 
                 peak_frame_src = frame_paths[peak_i]
@@ -784,7 +804,8 @@ if CLIP_SCAN_PHASE == "all":
                     "is_main":    is_main,
                     "offset_sec": clip_start,
                 })
-                _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i], "clip_name": scene_name})
+                _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i],
+                                    "clip_name": scene_name, "clip_start": clip_start})
 
             # Save selected peaks for future reextract
             (_peaks_dir / f"{sf.stem}.json").write_text(
