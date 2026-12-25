@@ -143,10 +143,10 @@ def _ensure_model():
     try:
         if _model_pt.startswith("hf-hub:"):
             _model, _preprocess = open_clip.create_model_from_pretrained(_model_pt)
-            _tokenizer = open_clip.get_tokenizer(_model_pt)
+            _tokenizer = hf_policy.get_tokenizer(_model_pt)
         else:
             _model, _, _preprocess = open_clip.create_model_and_transforms(_model_name, pretrained=_model_pt)
-            _tokenizer = open_clip.get_tokenizer(_model_name)
+            _tokenizer = hf_policy.get_tokenizer(_model_name)
     except Exception as _e:
         # Offline cache miss must NOT silently switch backbones — retry the
         # SAME model online via re-exec (hf_policy). Only a genuine online
@@ -156,7 +156,7 @@ def _ensure_model():
         print(f"  WARNING: failed to load {_model_name}/{_model_pt} ({_e})")
         print(f"  Falling back to {_fallback_name}/{_fallback_pt}")
         _model, _, _preprocess = open_clip.create_model_and_transforms(_fallback_name, pretrained=_fallback_pt)
-        _tokenizer = open_clip.get_tokenizer(_fallback_name)
+        _tokenizer = hf_policy.get_tokenizer(_fallback_name)
         _active_scan_model, _active_scan_pretrained = _fallback_name, _fallback_pt
     # Record the ACTUALLY loaded backbone — pipeline keys its cache hash on
     # it, so a temporary fallback cannot masquerade as the requested model.

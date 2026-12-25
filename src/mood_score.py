@@ -103,10 +103,10 @@ import warnings; warnings.filterwarnings("ignore", message="QuickGELU mismatch",
 try:
     if CLIP_PRETRAINED.startswith("hf-hub:"):
         model, _ = open_clip.create_model_from_pretrained(CLIP_PRETRAINED)
-        tokenizer = open_clip.get_tokenizer(CLIP_PRETRAINED)
+        tokenizer = hf_policy.get_tokenizer(CLIP_PRETRAINED)
     else:
         model, _, _ = open_clip.create_model_and_transforms(CLIP_MODEL, pretrained=CLIP_PRETRAINED)
-        tokenizer = open_clip.get_tokenizer(CLIP_MODEL)
+        tokenizer = hf_policy.get_tokenizer(CLIP_MODEL)
 except Exception as _e:
     # Offline cache miss must retry online, same as every other loader —
     # this one was missing it and crashed the whole mood pass in production

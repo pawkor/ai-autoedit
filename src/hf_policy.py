@@ -35,6 +35,21 @@ def retry_online_or_return(reason: str) -> None:
     os.execve(sys.executable, [sys.executable] + sys.argv, env)
 
 
+def get_tokenizer(name: str):
+    """open_clip.get_tokenizer that also works offline for repos without a
+    config.json (timm SigLIP2). transformers 5 asks for that file first and,
+    offline, ignores the cached note that the repo does not have it."""
+    import open_clip
+    repo = "" if name.startswith("hf-hub:") else (
+        (open_clip.get_model_config(name) or {}).get("text_cfg", {}).get("hf_tokenizer_name", ""))
+    if repo:
+        from huggingface_hub import _CACHED_NO_EXIST, try_to_load_from_cache
+        if try_to_load_from_cache(repo, "config.json") is _CACHED_NO_EXIST:
+            from transformers import PreTrainedConfig
+            return open_clip.get_tokenizer(name, config=PreTrainedConfig())
+    return open_clip.get_tokenizer(name)
+
+
 def _marker_path() -> Path:
     home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
     return home / ".last_online_check"

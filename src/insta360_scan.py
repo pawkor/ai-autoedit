@@ -213,7 +213,7 @@ def make_scorer(pos: list[str], neg: list[str], neg_w: float):
     try:
         model, _, preprocess = open_clip.create_model_and_transforms(
             MODEL, pretrained=PRETRAINED)
-        tok = open_clip.get_tokenizer(MODEL)
+        tok = hf_policy.get_tokenizer(MODEL)
     except Exception as _e:
         # Re-audit #2: the tokenizer call was OUTSIDE this try — weights
         # cached but tokenizer files missing crashed the scanner with no

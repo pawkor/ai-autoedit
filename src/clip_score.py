@@ -72,10 +72,10 @@ print(f"Batch size: {BATCH_SIZE}")
 try:
     if CLIP_PRETRAINED.startswith("hf-hub:"):
         model, preprocess = open_clip.create_model_from_pretrained(CLIP_PRETRAINED)
-        tokenizer = open_clip.get_tokenizer(CLIP_PRETRAINED)
+        tokenizer = hf_policy.get_tokenizer(CLIP_PRETRAINED)
     else:
         model, _, preprocess = open_clip.create_model_and_transforms(CLIP_MODEL, pretrained=CLIP_PRETRAINED)
-        tokenizer = open_clip.get_tokenizer(CLIP_MODEL)
+        tokenizer = hf_policy.get_tokenizer(CLIP_MODEL)
 except Exception as _e:
     # Offline cache miss → retry the SAME model online instead of crashing
     # (2026-10-01 production: mood_score.py had no retry here and died).
