@@ -84,7 +84,8 @@ def keyframe_times(path, ffmpeg: str = "ffmpeg") -> list[float]:
 def nearest_keyframes(keys: list[float], interval: float, dur: float) -> list[float] | None:
     """One keyframe per sampling interval, the closest to its middle. None when
     keyframes are too sparse for that. Same number of frames as ffmpeg fps=1/N."""
-    if not keys or max(b - a for a, b in zip([0.0, *keys], [*keys, dur])) > interval / 2:
+    # 5% over half: cameras with a keyframe every 1.001 s pass at interval 2 s.
+    if not keys or max(b - a for a, b in zip([0.0, *keys], [*keys, dur])) > interval / 2 * 1.05:
         return None
     return [min(keys, key=lambda t: abs(t - (i + 0.5) * interval))
             for i in range(max(1, int(dur / interval + 0.5)))]
