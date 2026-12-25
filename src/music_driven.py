@@ -2099,16 +2099,18 @@ def assemble(
         except Exception:
             pass
     avail_dur   = music_info["duration"] - music_ss - _reserve - _photo_reserve
-    schedule = [s for s in schedule if s["start"] < avail_dur]
-    if schedule and schedule[-1]["end"] > avail_dur:
-        schedule[-1] = {**schedule[-1], "end": avail_dur,
-                        "duration": avail_dur - schedule[-1]["start"]}
+    # Slot times are absolute; after intro sync the first one is not at 0.
+    avail_end   = schedule[0]["start"] + avail_dur
+    schedule = [s for s in schedule if s["start"] < avail_end]
+    if schedule and schedule[-1]["end"] > avail_end:
+        schedule[-1] = {**schedule[-1], "end": avail_end,
+                        "duration": avail_end - schedule[-1]["start"]}
 
-    tail_gap    = avail_dur - schedule[-1]["end"]
+    tail_gap    = avail_end - schedule[-1]["end"]
     if tail_gap > 1.5:
         t = schedule[-1]["end"]
-        while t < avail_dur - 1.0:
-            slot_dur = min(4.0, avail_dur - t)
+        while t < avail_end - 1.0:
+            slot_dur = min(4.0, avail_end - t)
             if slot_dur < 1.0:
                 break
             schedule.append({
