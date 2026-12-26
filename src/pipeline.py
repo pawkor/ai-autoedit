@@ -179,9 +179,9 @@ def _frame_plan(pts: list[Fraction], keys: list[bool]) -> tuple[list[int], list[
 
 
 async def _fade_only_edges(src: Path, out: Path, dur: float, fade_dur: float,
-                           ffmpeg: str, ffprobe: str, enc: list, audio: list, hwaccel: list) -> str:
+                           ffmpeg: str, ffprobe: str, enc: list, hwaccel: list) -> str:
     """Re-encode only the opening and the ending of the picture and copy the rest.
-    The audio is taken from src in one piece. Returns a log line; raises when it cannot be done exactly."""
+    No sound. Returns a log line; raises when it cannot be done exactly."""
     from media_probe import expr_sum
     info = await _probe_json(
         ffprobe, "-select_streams", "v:0", "-show_entries",
@@ -230,11 +230,11 @@ async def _fade_only_edges(src: Path, out: Path, dur: float, fade_dur: float,
         gaps = [f"gte(N,{n})*{b - a - 1}" for n, (a, b)
                 in enumerate(zip(positions, positions[1:]), 1) if b - a > 1]
         frame = f"{fps.denominator}/{fps.numerator}/TB"
-        ts = f"round(({expr_sum(gaps)}+N+{positions[0]})*{frame})"
+        ts = f"round(({expr_sum(gaps)}+N)*{frame})"
         noise = f"noise=drop='{expr_sum([f'eq(n,{i})' for i in drop_mid])}'," if drop_mid else ""
         ret, log = await _run([
-            ffmpeg, "-f", "concat", "-safe", "0", "-i", str(parts), "-i", str(src),
-            "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", *audio,
+            ffmpeg, "-f", "concat", "-safe", "0", "-i", str(parts),
+            "-map", "0:v:0", "-c:v", "copy", "-map_metadata", "-1",
             "-bsf:v", f"{noise}setts=ts='{ts}':duration='{frame}'",
             str(out), "-y", "-loglevel", "error"])
         _check_ffmpeg_stage(ret, log, "fade-join", out)
@@ -250,21 +250,46 @@ async def _fade_only_edges(src: Path, out: Path, dur: float, fade_dur: float,
 
 
 async def _fade_highlight(src: Path, out: Path, dur: float, fade_dur: float,
-                          ffmpeg: str, ffprobe: str, enc: list, hwaccel: list,
-                          mux: tuple = ()) -> str:
-    """Fade in and out over the whole highlight. Returns a log line."""
-    # Same audio encode on both routes: its priming sets the audio/video offset.
-    audio = ["-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-map_metadata", "-1", *mux]
+                          ffmpeg: str, ffprobe: str, enc: list, hwaccel: list) -> str:
+    """Picture of the highlight with a fade in and out. Returns a log line."""
     try:
-        return await _fade_only_edges(src, out, dur, fade_dur, ffmpeg, ffprobe, enc, audio, hwaccel)
+        return await _fade_only_edges(src, out, dur, fade_dur, ffmpeg, ffprobe, enc, hwaccel)
     except (ValueError, LookupError, TypeError, RuntimeError) as e:
         reason = str(e)
     ret, log = await _run([
-        ffmpeg, *hwaccel, "-i", str(src),
-        "-vf", f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}",
-        *enc, *audio, str(out), "-y", "-loglevel", "quiet"])
+        ffmpeg, *hwaccel, "-i", str(src), "-map", "0:v:0", "-vf",
+        f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}",
+        *enc, "-bf", "0", "-map_metadata", "-1", str(out), "-y", "-loglevel", "quiet"])
     _check_ffmpeg_stage(ret, log, "fade-highlight", out)
     return f"fade: re-encoded the whole film ({reason})"
+
+
+async def _has_audio(path: Path, ffprobe: str) -> bool:
+    info = await _probe_json(ffprobe, "-select_streams", "a", "-show_entries", "stream=index", str(path))
+    return bool(info.get("streams"))
+
+
+async def _join_cards(intro: Path, film: Path, outro: Path, sound: Path, out: Path,
+                      card_sec: Fraction, ffmpeg: str, ffprobe: str) -> None:
+    """Title card + film + end card. The parts hold only pictures, so every one starts
+    where the last frame of the previous one ends. The sound of `sound` starts with the film."""
+    film_sec = await _probe_video_duration(film, ffprobe) or 0.0
+    parts = out.with_name("final_concat.txt")
+    parts.write_text(f"file '{intro}'\nduration {float(card_sec):.6f}\n"
+                     f"file '{film}'\nduration {film_sec:.6f}\n"
+                     f"file '{outro}'\n")
+    cmd = [ffmpeg, "-f", "concat", "-safe", "0", "-i", str(parts)]
+    if await _has_audio(sound, ffprobe):
+        cmd += ["-i", str(sound), "-filter_complex",
+                f"[1:a]aresample=48000:first_pts=0,adelay={round(card_sec * 48000)}S:all=1,"
+                f"apad,atrim=end={float(2 * card_sec) + film_sec:.6f}[a]",
+                "-map", "0:v", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    try:
+        ret, log = await _run([*cmd, "-c:v", "copy", "-movflags", "+faststart",
+                               str(out), "-y", "-loglevel", "error"])
+        _check_ffmpeg_stage(ret, log, "final-concat", out)
+    finally:
+        parts.unlink(missing_ok=True)
 
 
 def _music_mix_cmd(ffmpeg: str, src: Path, music: str, out: Path, dur: float,
@@ -273,9 +298,9 @@ def _music_mix_cmd(ffmpeg: str, src: Path, music: str, out: Path, dur: float,
     """Put music under the film. cam_vol 0: music only."""
     music_f = f"[1:a]volume={music_vol},afade=t=out:st={fade_start:.2f}:d={fade_dur:.1f}"
     if cam_vol > 0:
-        # The AAC of joined shots overlaps at every cut, so the camera track holds
-        # more samples than time. aresample cuts the surplus out; amix takes its
-        # clock from the first input, which has to be the music.
+        # Joined AAC tracks overlap, which leaves more samples than time; aresample
+        # cuts the surplus out. amix takes its clock from the first input, which has
+        # to be the music.
         mix = (f"[0:a]aresample=async=1:min_hard_comp=0.001:first_pts=0,volume={cam_vol}[cam];"
                f"{music_f}[mus];"
                f"[mus][cam]amix=inputs=2:duration=longest:normalize=0[aout]")
@@ -370,7 +395,7 @@ async def apply_postprocess(
 
     no_intro = bool(params.get("no_intro", False))
     title    = str(params.get("title") or _output_name(work_dir))
-    hl_dur   = await _probe_duration(highlight, ffprobe) or 0.0
+    hl_dur   = await _probe_video_duration(highlight, ffprobe) or 0.0
     final: Path | None = None
 
     if not no_intro:
@@ -443,6 +468,7 @@ async def apply_postprocess(
             line1 = title_parts[0] if title_parts else ""
             line2 = " ".join(title_parts[1:]) if len(title_parts) > 1 else ""
             fade_out_st = float(intro_dur) - fade_dur
+            card_frames = round(float(intro_dur) * Fraction(framerate))
 
             intro_mp4 = auto_dir / "intro.mp4"
             outro_mp4 = auto_dir / "outro.mp4"
@@ -470,13 +496,9 @@ async def apply_postprocess(
                 f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={fade_out_st:.3f}:d={fade_dur}"
             )
             _ret, _out = await _run([
-                ffmpeg, "-loop", "1", "-i", str(best_frame),
-                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                "-t", intro_dur, "-vf", vf_intro,
-                "-map", "0:v", "-map", "1:a",
-                "-avoid_negative_ts", "make_zero",
+                ffmpeg, "-loop", "1", "-i", str(best_frame), "-vf", vf_intro,
                 "-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p", "-r", framerate,
-                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-map_metadata", "-1",
+                "-bf", "0", "-frames:v", str(card_frames), "-map_metadata", "-1",
                 str(intro_mp4), "-y", "-loglevel", "quiet",
             ])
             _check_ffmpeg_stage(_ret, _out, "intro", intro_mp4)
@@ -484,8 +506,7 @@ async def apply_postprocess(
             yield "  intro/outro [2/3] fading highlight..."
             yield "  " + await _fade_highlight(
                 highlight, hl_faded, hl_dur, fade_dur, ffmpeg, ffprobe,
-                ["-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p"], hwaccel,
-                ("-avoid_negative_ts", "make_zero"))
+                ["-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p"], hwaccel)
 
             yield "  intro/outro [3/3] outro + merge..."
             vf_outro = (
@@ -497,33 +518,21 @@ async def apply_postprocess(
             _ret, _out = await _run([
                 ffmpeg, "-f", "lavfi",
                 "-i", f"color=c=black:s={w}x{h}:d={intro_dur}:r={framerate}",
-                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                "-vf", vf_outro, "-map", "0:v", "-map", "1:a",
-                "-avoid_negative_ts", "make_zero",
+                "-vf", vf_outro,
                 "-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p", "-r", framerate,
-                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-t", intro_dur,
-                "-map_metadata", "-1",
+                "-bf", "0", "-frames:v", str(card_frames), "-map_metadata", "-1",
                 str(outro_mp4), "-y", "-loglevel", "quiet",
             ])
             _check_ffmpeg_stage(_ret, _out, "outro", outro_mp4)
 
-            concat_list = auto_dir / "final_concat.txt"
-            concat_list.write_text(
-                f"file '{intro_mp4}'\nfile '{hl_faded}'\nfile '{outro_mp4}'\n"
-            )
-            _ret, _out = await _run([
-                ffmpeg, "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                "-c", "copy", "-movflags", "+faststart",
-                str(final), "-y", "-loglevel", "quiet",
-            ])
-            _check_ffmpeg_stage(_ret, _out, "final-concat", final)
+            await _join_cards(intro_mp4, hl_faded, outro_mp4, highlight, final,
+                              card_frames / Fraction(framerate), ffmpeg, ffprobe)
 
             # Only delete the original once `final` is confirmed good.
             highlight.unlink(missing_ok=True)
             hl_faded.unlink(missing_ok=True)
             intro_mp4.unlink(missing_ok=True)
             outro_mp4.unlink(missing_ok=True)
-            concat_list.unlink(missing_ok=True)
 
             final_dur = await _probe_duration(final, ffprobe) or 0
             yield f"  Final: {int(final_dur//60)}:{int(final_dur%60):02d} ({final_dur:.1f}s)"
@@ -556,19 +565,7 @@ async def apply_postprocess(
 
                     # Camera audio is included only when original_volume > 0 AND
                     # the video actually has an audio stream.
-                    _has_cam_audio = False
-                    try:
-                        _pa = await asyncio.create_subprocess_exec(
-                            ffprobe, "-v", "quiet", "-select_streams", "a",
-                            "-show_entries", "stream=index", "-of", "csv=p=0",
-                            str(src),
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        _pa_out, _ = await _pa.communicate()
-                        _has_cam_audio = bool(_pa_out.decode().strip())
-                    except Exception:
-                        pass
+                    _has_cam_audio = await _has_audio(src, ffprobe)
                     _mix_ret, _mix_err = await _run(_music_mix_cmd(
                         ffmpeg, src, _mpath, _mout, _vdur, _mss, _mvol,
                         _orig_vol if _has_cam_audio else 0.0, _fst, _fade_dur))
@@ -2479,7 +2476,7 @@ async def run(params: dict, work_dir: Path,
             yield f"  [ffmpeg] {ln}"
         raise RuntimeError(f"Encoding failed: {err[:200] if err else 'no output'}")
 
-    hl_dur = await _probe_duration(highlight, ffprobe) or 0.0
+    hl_dur = await _probe_video_duration(highlight, ffprobe) or 0.0
 
     # Warn if output is significantly shorter than expected (truncated encode)
     if concat_dur > 5 and hl_dur < concat_dur * 0.95:
@@ -2528,6 +2525,7 @@ async def run(params: dict, work_dir: Path,
         line1 = title_parts[0] if title_parts else ""
         line2 = " ".join(title_parts[1:]) if len(title_parts) > 1 else ""
         fade_out_st = float(intro_dur) - fade_dur
+        card_frames = round(float(intro_dur) * Fraction(framerate))
 
         intro_mp4 = auto_dir / "intro.mp4"
         outro_mp4 = auto_dir / "outro.mp4"
@@ -2548,12 +2546,9 @@ async def run(params: dict, work_dir: Path,
             f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={fade_out_st:.3f}:d={fade_dur}"
         )
         _ret, _out = await _run([
-            ffmpeg, "-loop", "1", "-i", str(best_frame),
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-            "-t", intro_dur, "-vf", vf_intro,
-            "-map", "0:v", "-map", "1:a",
+            ffmpeg, "-loop", "1", "-i", str(best_frame), "-vf", vf_intro,
             "-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p", "-r", framerate,
-            "-c:a", "aac", "-ar", "48000", "-ac", "2",
+            "-bf", "0", "-frames:v", str(card_frames), "-map_metadata", "-1",
             str(intro_mp4), "-y", "-loglevel", "quiet",
         ])
         _check_ffmpeg_stage(_ret, _out, "intro", intro_mp4)
@@ -2574,32 +2569,21 @@ async def run(params: dict, work_dir: Path,
         _ret, _out = await _run([
             ffmpeg, "-f", "lavfi",
             "-i", f"color=c=black:s={width}x{height}:d={intro_dur}:r={framerate}",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-            "-vf", vf_outro, "-map", "0:v", "-map", "1:a",
+            "-vf", vf_outro,
             "-c:v", vid_codec, *vid_quality, "-pix_fmt", "yuv420p", "-r", framerate,
-            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-t", intro_dur,
+            "-bf", "0", "-frames:v", str(card_frames), "-map_metadata", "-1",
             str(outro_mp4), "-y", "-loglevel", "quiet",
         ])
         _check_ffmpeg_stage(_ret, _out, "outro", outro_mp4)
 
-        # Final concat
-        concat_list = auto_dir / "final_concat.txt"
-        concat_list.write_text(
-            f"file '{intro_mp4}'\nfile '{hl_faded}'\nfile '{outro_mp4}'\n"
-        )
-        _ret, _out = await _run([
-            ffmpeg, "-f", "concat", "-safe", "0", "-i", str(concat_list),
-            "-c", "copy", "-movflags", "+faststart",
-            str(final), "-y", "-loglevel", "quiet",
-        ])
-        _check_ffmpeg_stage(_ret, _out, "final-concat", final)
+        await _join_cards(intro_mp4, hl_faded, outro_mp4, highlight, final,
+                          card_frames / Fraction(framerate), ffmpeg, ffprobe)
 
         # Only delete the original once `final` is confirmed good.
         highlight.unlink(missing_ok=True)
         hl_faded.unlink(missing_ok=True)
         intro_mp4.unlink(missing_ok=True)
         outro_mp4.unlink(missing_ok=True)
-        concat_list.unlink(missing_ok=True)
 
         final_dur = await _probe_duration(final, ffprobe) or 0
         yield f"  Final: {int(final_dur//60)}:{int(final_dur%60):02d} ({final_dur:.1f}s)"

@@ -861,7 +861,7 @@ def _apply_high_energy_beat_lock(schedule: list[dict], beat_times: list[float],
 # clip_scan.py/insta360_scan.py now call them too, at extraction time, so
 # Build Timeline (dry-run below) can read real motion from motion_cache.json
 # instead of fabricating zero — see CLAUDE.md "Wada music-driven" section.
-from media_probe import (motion_profile, motion_cache_fingerprint,
+from media_probe import (exact_frames, snap_frames, title_card_sec, motion_profile, motion_cache_fingerprint,
                          load_motion_cache, motion_cache_lookup, save_motion_cache)
 
 
@@ -1444,6 +1444,19 @@ def match_clips(schedule: list[dict], clips: list[dict],
 
 # ── Rendering ────────────────────────────────────────────────────────────────
 
+def _picture_start(clip_path: str) -> float:
+    """Seconds from the start of a file to its first frame; sound may start earlier."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-select_streams", "v:0", "-show_entries",
+         "stream=start_time:format=start_time", "-of", "json", clip_path],
+        capture_output=True, text=True)
+    try:
+        d = _json.loads(r.stdout)
+        return max(0.0, float(d["streams"][0]["start_time"]) - float(d["format"]["start_time"]))
+    except (ValueError, LookupError):
+        return 0.0
+
+
 def render(edit: list[dict], music_path: Path, music_ss: float,
            output: Path, ffmpeg: str, nvenc: bool = True,
            resolution: str = "", framerate: str = "60",
@@ -1465,8 +1478,8 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
     # Build -vf filter: normalise resolution + fps so all clips are compatible for concat
     _cam_crop_map = cam_crop or {}
 
-    def _build_vf(camera: str = "") -> tuple[str, list[str]]:
-        """Return (_vf string, vf_args list) for a given camera name."""
+    def _build_vf(camera: str, frames: int) -> str:
+        """Filter chain for a shot of a given camera."""
         if resolution:
             w, h = resolution.split(":")
             _use_crop = _cam_crop_map.get(camera)
@@ -1478,35 +1491,17 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
             else:
                 _scale = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
                           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
-            vf = f"{_scale},setsar=1,fps={framerate}"
-            if color_correct:
-                vf += "," + color_correct
-            return vf, ["-vf", vf]
-        elif color_correct:
-            return color_correct, ["-vf", color_correct]
-        return "", []
-
-    # Default (no camera info) — used for photo slots
-    _vf, _ = _build_vf("")
+            vf = f"{_scale},setsar=1,{exact_frames(framerate, frames)}"
+        else:
+            vf = exact_frames(framerate, frames)
+        return f"{vf},{color_correct}" if color_correct else vf
 
     with tempfile.TemporaryDirectory() as _tmp:
         tmp = Path(_tmp)
 
         _fps_int = int(framerate) if framerate else 60
 
-        # Pre-compute frame-snapped durations using cumulative correction.
-        # Independent per-clip rounding (round(dur*fps)/fps) accumulates ±0.5-frame
-        # errors across 50+ clips → up to 400ms drift. Cumulative approach keeps
-        # total frame count exact: each clip gets exactly the frames needed so the
-        # running total matches round(cumulative_target * fps).
-        _accum_frames = 0
-        _cumul_target = 0.0
-        for _e in edit:
-            _cumul_target += _e["duration"]
-            _ideal_total = round(_cumul_target * _fps_int)
-            _this_frames = max(1, _ideal_total - _accum_frames)
-            _e["_snapped_dur"] = _this_frames / _fps_int
-            _accum_frames = _ideal_total
+        _frames = snap_frames([_e["duration"] for _e in edit], _fps_int)
 
         # Parallel encode slots — NVENC session cap ~3-5; shorts may hold 1-3 slots concurrently
         trim_workers = 2 if nvenc else _WORKERS
@@ -1521,7 +1516,15 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
         def _trim_one(args):
             i, entry = args
             out = tmp / f"s{i:04d}.mp4"
-            dur = entry.get("_snapped_dur", round(entry["duration"] * _fps_int) / _fps_int)
+            n_frames = _frames[i]
+            dur = n_frames / _fps_int
+            # Uncompressed and cut to the sample: AAC per shot is longer than the
+            # picture, and joined shots would overlap.
+            wav = out.with_suffix(".wav")
+            samples = round(dur * 48000)
+            sound = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", str(wav)]
+            silence = [ffmpeg, "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                       "-af", f"atrim=end_sample={samples}", *sound]
 
             # Photo slot: still image → video with fade in/out
             if entry.get("type") == "photo":
@@ -1530,53 +1533,50 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
                     w, h = resolution.split(":")
                     _photo_vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
                                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-                                 f"fps={framerate},"
+                                 f"{exact_frames(framerate, n_frames)},"
                                  f"fade=t=in:st=0:d={fade_dur},"
                                  f"fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}")
                 else:
-                    _photo_vf = (f"fps={framerate},"
+                    _photo_vf = (f"{exact_frames(framerate, n_frames)},"
                                  f"fade=t=in:st=0:d={fade_dur},"
                                  f"fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}")
                 cmd = [
                     ffmpeg, "-y",
                     "-loop", "1", "-t", str(dur),
                     "-i", entry["path"],
-                    "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo",
-                    "-t", str(dur),
                     "-vf", _photo_vf,
                     *enc_v,
-                    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
-                    "-map", "0:v", "-map", "1:a",
+                    "-map", "0:v",
                     "-map_metadata", "-1",
                     str(out)
                 ]
+                subprocess.run(silence, capture_output=True)
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 if r.returncode != 0 or not out.exists():
                     print(f"  WARN: photo encode failed for {entry['path']}\n{r.stderr}", flush=True)
                     return (i, None, 0.0)
                 return (i, out, dur)
 
-            _, _entry_vf_args = _build_vf(entry.get("camera", ""))
-            vf_final = _entry_vf_args
+            ss = max(float(entry["clip_ss"]), _picture_start(entry["clip_path"]))
+            source = ["-ss", f"{ss:.4f}", "-t", str(dur + 0.1), "-i", entry["clip_path"]]
+            # Sound that starts and stops at full level clicks at the cut.
+            r = subprocess.run([
+                ffmpeg, "-y", *source, "-map", "0:a:0",
+                "-af", (f"aresample=48000:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},"
+                        f"afade=t=in:d=0.01,afade=t=out:st={max(0.0, dur - 0.01):.3f}:d=0.01"),
+                *sound], capture_output=True)
+            if r.returncode != 0:
+                subprocess.run(silence, capture_output=True)
 
             cmd = [
-                ffmpeg, "-y",
-                "-ss", str(entry["clip_ss"]),
-                "-t",  str(dur),
-                "-avoid_negative_ts", "make_zero",
-                "-i",  entry["clip_path"],
-                *enc_v, *vf_final,
-                # Sound cut at full level clicks. The mix trims up to 20 ms off the
-                # start of a shot, so the fade-in waits for that.
-                "-af", f"afade=t=in:st=0.02:d=0.01,afade=t=out:st={max(0.0, dur - 0.01):.3f}:d=0.01",
-                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+                ffmpeg, "-y", *source, "-map", "0:v:0",
+                *enc_v, "-vf", _build_vf(entry.get("camera", ""), n_frames),
                 "-map_metadata", "-1",
                 str(out)
             ]
             slot = _slot_pool.get()
             try:
                 print(f"WORKER_START {slot} {i + 1}/{total_clips}", flush=True)
-                total_frames = max(1, round(dur * float(framerate)))
                 cmd_p = cmd[:-1] + ["-progress", "pipe:1", "-loglevel", "error", cmd[-1]]
                 proc = subprocess.Popen(cmd_p, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
@@ -1600,7 +1600,7 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
                         if _pl.startswith("frame="):
                             try:
                                 frame = int(_pl.split("=")[1].strip())
-                                pct = min(99, round(frame / total_frames * 100))
+                                pct = min(99, round(frame / n_frames * 100))
                                 if pct != last_pct:
                                     last_pct = pct
                                     print(f"WORKER_PROGRESS {slot} {pct} {i + 1}/{total_clips}",
@@ -1618,8 +1618,6 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
                 with _done_lock:
                     _done_count[0] += 1
                     _dc = _done_count[0]
-                # Use _snapped_dur (= n_frames/fps) as duration — NOT probed format=duration
-                # which includes container overhead > last PTS → freeze frame in concat.
                 print(f"  [{_dc}/{total_clips}] Clip encoding", flush=True)
                 return (i, out, dur)
             finally:
@@ -1643,27 +1641,22 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
 
         print(f"{_ts()}  Trimmed {len(trimmed)}/{len(edit)} clips")
 
-        # Concat video-only
-        clist = tmp / "list.txt"
-        # duration directive uses _snapped_dur (n_frames/fps) — prevents timestamp drift
-        # across 50+ clips. Must NOT use probed format=duration (container overhead > PTS).
-        clist_lines = []
-        for p, _dur in trimmed:
-            clist_lines.append(f"file '{p}'")
-            clist_lines.append(f"duration {_dur:.6f}")
-        clist.write_text("\n".join(clist_lines))
+        join = [ffmpeg, "-y"]
+        for suffix in (".mp4", ".wav"):
+            clist = tmp / f"list{suffix}.txt"
+            clist.write_text("\n".join(
+                f"file '{p.with_suffix(suffix)}'\nduration {_dur:.6f}" for p, _dur in trimmed))
+            join += ["-f", "concat", "-safe", "0", "-i", str(clist)]
+        join += ["-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"]
         vid = tmp / "vid.mp4"
         _cr = subprocess.run(
-            [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(clist),
-             "-c", "copy", str(vid)],
+            [*join, "-c:v", "copy", str(vid)],
             capture_output=True, text=True
         )
         if _cr.returncode != 0:
             print(f"  WARN: concat copy failed (rc={_cr.returncode}), retrying with re-encode\n{_cr.stderr[-2000:]}", flush=True)
             _cr2 = subprocess.run(
-                [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(clist),
-                 "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-                 "-c:a", "aac", "-b:a", "192k", str(vid)],
+                [*join, "-c:v", "libx264", "-preset", "fast", "-crf", "18", str(vid)],
                 capture_output=True, text=True
             )
             if _cr2.returncode != 0:
@@ -1911,8 +1904,7 @@ def assemble(
         # Cap the sequence at the same point of the track as the dry-run does.
         _music_dur = _probe_clip_duration(music_path, ffprobe)
         if _music_dur > 0:
-            _no_intro_cfg = _cp.getboolean("job", "no_intro", fallback=False)
-            _card_dur_cfg = _cp.getfloat("intro_outro", "duration", fallback=3.0) if not _no_intro_cfg else 0.0
+            _card_dur_cfg = title_card_sec(_cp)
             # Beats are known only to the dry-run, so it leaves the one it chose.
             _built = seq_data.get("last_shot") or {}
             _beat = [float(_built["end"])] if _built.get("music") == str(music_path) else []
@@ -2151,8 +2143,7 @@ def assemble(
     beat_times = beats["beat_times"]
 
     # Read intro card duration early — needed for beat-alignment below.
-    _no_intro = _cp.getboolean("job", "no_intro", fallback=False)
-    _card_dur = _cp.getfloat("intro_outro", "duration", fallback=3.0) if not _no_intro else 0.0
+    _card_dur = title_card_sec(_cp)
 
     # 2. Build cut schedule (beats per shot configurable via [music_driven] in config.ini)
     def _cpint(s, k, fb): v = _cp.get(s, k, fallback=fb); return int(v) if v.strip() else int(fb)

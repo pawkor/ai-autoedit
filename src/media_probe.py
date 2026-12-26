@@ -98,6 +98,31 @@ def expr_sum(terms: list[str]) -> str:
     return terms[0] if terms else "0"
 
 
+def snap_frames(durations: list[float], fps: float) -> list[int]:
+    """Frames per shot. Rounded on the running total, so no boundary is ever
+    more than half a frame off, however many shots there are."""
+    counts, done, total = [], 0, 0.0
+    for d in durations:
+        total += d
+        counts.append(max(1, round(total * fps) - done))
+        done += counts[-1]
+    return counts
+
+
+def exact_frames(fps, frames: int) -> str:
+    """Filter: the picture from its first frame on, exactly `frames` long. The last
+    frame is held only when the source runs out."""
+    return (f"setpts=PTS-STARTPTS,fps={fps},"
+            f"tpad=stop=-1:stop_mode=clone,trim=end_frame={frames}")
+
+
+def title_card_sec(cp) -> float:
+    """Length of the title card before the first shot, from a project config."""
+    if cp.getboolean("job", "no_intro", fallback=False):
+        return 0.0
+    return cp.getfloat("intro_outro", "duration", fallback=3.0)
+
+
 def probe_nvenc(ffmpeg: str = "ffmpeg", timeout: float = 15.0) -> tuple[bool, str]:
     """Real NVENC runtime probe: encodes one frame to a null sink.
 
