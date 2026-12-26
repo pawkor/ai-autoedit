@@ -1659,6 +1659,19 @@ async def preview_render(job_id: str):
     return {"url": str(output)}
 
 
+_PREVIEW_FPS = 30
+
+
+def _preview_music_start(job, data: dict) -> float:
+    """Where the track plays at the first shot. The preview has no title card, so
+    it starts as far into the track as the film is after its card."""
+    from media_probe import title_card_sec
+    cp = configparser.ConfigParser()
+    cp.read([str(APP_DIR / "config.ini"), str(Path(job.params.get("work_dir", "")) / "config.ini")])
+    start = float(data.get("music_ss") or data["sequence"][0].get("music_start", 0.0))
+    return start + title_card_sec(cp)
+
+
 def _build_preview_inputs(job, max_clips: int = 0) -> dict:
     """Build ffmpeg inputs/filter for preview endpoints. Returns dict with all needed parts."""
     import platform as _plat
@@ -1685,7 +1698,7 @@ def _build_preview_inputs(job, max_clips: int = 0) -> dict:
         _cands = [f for f in Path(music_path_str).iterdir()
                   if f.suffix.lower() in (".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg")]
         music_path_str = str(_rndp.choice(_cands)) if _cands else ""
-    music_ss = float(data.get("music_ss") or sequence[0].get("music_start", 0.0))
+    music_ss = _preview_music_start(job, data)
 
     valid_slots: list[tuple] = []
     for slot in sequence:
@@ -1713,14 +1726,13 @@ def _build_preview_inputs(job, max_clips: int = 0) -> dict:
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     from color_correct import chain_from_cp as _cc_chain
+    from media_probe import exact_frames, snap_frames
     cc_chain = _cc_chain(_local_cp)
 
     has_music = bool(music_path_str and Path(music_path_str).exists())
-    _norm_pad  = ("fps=30,setpts=PTS-STARTPTS,"
-                  "scale=1280:720:force_original_aspect_ratio=decrease,"
+    _norm_pad  = ("scale=1280:720:force_original_aspect_ratio=decrease,"
                   "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1")
-    _norm_crop = ("fps=30,setpts=PTS-STARTPTS,"
-                  "scale=1280:720:force_original_aspect_ratio=increase,"
+    _norm_crop = ("scale=1280:720:force_original_aspect_ratio=increase,"
                   "crop=1280:720,setsar=1")
     cam_crop = job.params.get("cam_crop_16x9") or {}
 
@@ -1750,6 +1762,7 @@ def _build_preview_inputs(job, max_clips: int = 0) -> dict:
 
     inputs: list[str] = []
     filter_parts: list[str] = []
+    frames = snap_frames([item[-1] for item in valid_slots], _PREVIEW_FPS)
     for i, item in enumerate(valid_slots):
         if item[0] == "photo":
             _, _s, path, dur = item
@@ -1757,9 +1770,9 @@ def _build_preview_inputs(job, max_clips: int = 0) -> dict:
             vf = (_norm_pad + "," + cc_chain) if cc_chain else _norm_pad
         else:
             _, _s, clip_path, ss, dur = item
-            inputs += ["-ss", f"{ss:.4f}", "-t", f"{dur:.4f}", "-i", clip_path]
+            inputs += ["-ss", f"{ss:.4f}", "-t", f"{dur + 0.1:.4f}", "-i", clip_path]
             vf = _per_cam_filter(clip_path)
-        filter_parts.append(f"[{i}:v]{vf}[v{i}]")
+        filter_parts.append(f"[{i}:v]{exact_frames(_PREVIEW_FPS, frames[i])},{vf}[v{i}]")
     n = len(valid_slots)
     filter_parts.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[out]")
 
@@ -1905,7 +1918,7 @@ async def preview_stream(job_id: str):
         job.params.get("music_file") or
         data.get("music", "")
     )
-    music_ss = float(data.get("music_ss") or sequence[0].get("music_start", 0.0))
+    music_ss = _preview_music_start(job, data)
     has_music = bool(music_path_str and Path(music_path_str).exists())
 
     # If any camera has 4:3→16:9 crop enabled, force 16:9 output with center crop.
@@ -1941,9 +1954,10 @@ async def preview_stream(job_id: str):
         f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black"
     )
 
+    from media_probe import exact_frames, snap_frames
     enc_cmd = [
         ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", "30",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", str(_PREVIEW_FPS),
         "-i", "pipe:0",
     ]
     if has_music:
@@ -1980,15 +1994,16 @@ async def preview_stream(job_id: str):
                 pass
             proc._stderr_tail = bytes(buf)
 
-        async def _start_dec(slot):
+        async def _start_dec(slot, frames):
             dur = float(slot.get("duration", 3.0))
+            exact = exact_frames(_PREVIEW_FPS, frames)
             if slot.get("type") == "photo":
                 photo_path = slot.get("frame_url", "")
                 proc = await asyncio.create_subprocess_exec(
                     ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                    "-loop", "1", "-i", photo_path, "-t", f"{dur:.4f}",
-                    "-vf", photo_vf,
-                    "-pix_fmt", "yuv420p", "-r", "30",
+                    "-loop", "1", "-i", photo_path,
+                    "-vf", f"{photo_vf},{exact}",
+                    "-pix_fmt", "yuv420p",
                     "-f", "rawvideo", "pipe:1",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -1999,8 +2014,8 @@ async def preview_stream(job_id: str):
                 proc = await asyncio.create_subprocess_exec(
                     ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                     "-hwaccel", "cuda",
-                    "-ss", f"{ss:.4f}", "-i", cp, "-t", f"{dur:.4f}",
-                    "-vf", dec_vf, "-pix_fmt", "yuv420p", "-r", "30",
+                    "-ss", f"{ss:.4f}", "-t", f"{dur + 0.1:.4f}", "-i", cp,
+                    "-vf", f"{dec_vf},{exact}", "-pix_fmt", "yuv420p",
                     "-f", "rawvideo", "pipe:1",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -2020,11 +2035,12 @@ async def preview_stream(job_id: str):
             try:
                 if not slots:
                     return
-                cur_dec = await _start_dec(slots[0])
+                frames = snap_frames([float(s.get("duration", 3.0)) for s in slots], _PREVIEW_FPS)
+                cur_dec = await _start_dec(slots[0], frames[0])
                 for i, slot in enumerate(slots):
                     # start next decoder while piping current — overlaps startup latency
                     if i + 1 < len(slots):
-                        nxt_dec = await _start_dec(slots[i + 1])
+                        nxt_dec = await _start_dec(slots[i + 1], frames[i + 1])
                     else:
                         nxt_dec = None
                     while True:
