@@ -2141,3 +2141,63 @@ class TestMusicEnd:
         sync = {"music_ss": 0.52, "last_shot": {"music": "a", "end": 310.9}}
         f.write_text(json.dumps({"sequence": [], **sync}))
         assert _saved_music_sync(f) == sync
+
+
+# ── Music mix over joined shots ──────────────────────────────────────────────
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg")
+class TestMusicMix:
+    """Eight 1 s shots whose AAC is longer than their picture, joined by copy."""
+    SR, SHOTS, SS = 48000, 8, 0.5
+
+    def ff(self, *args):
+        import subprocess
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], capture_output=True)
+        assert r.returncode == 0, r.stderr.decode()
+        return r.stdout
+
+    def film(self, tmp_path):
+        lines = []
+        for i in range(self.SHOTS):
+            f = tmp_path / f"s{i}.mp4"
+            # 5 ms burst at the start of each shot; sound 0.1 s too long
+            self.ff("-f", "lavfi", "-i", "color=s=64x64:r=30:d=1", "-f", "lavfi", "-i",
+                    f"aevalsrc='0.8*sin(2*PI*3000*t)*between(t,0.3,0.305)':s={self.SR}:d=1.1",
+                    "-c:v", "mpeg4", "-c:a", "aac", f)
+            lines += [f"file '{f}'", "duration 1.0"]
+        (tmp_path / "l.txt").write_text("\n".join(lines))
+        self.ff("-f", "concat", "-safe", "0", "-i", tmp_path / "l.txt", "-c", "copy",
+                tmp_path / "film.mp4")
+        # One burst every second of the track
+        self.ff("-f", "lavfi", "-i",
+                f"aevalsrc='0.8*sin(2*PI*1000*t)*lt(mod(t,1),0.005)':s={self.SR}:d=20",
+                tmp_path / "music.wav")
+        return tmp_path / "film.mp4"
+
+    def bursts(self, tmp_path, cam_vol, music_vol):
+        """Times of the bursts in the mix, as its timestamps say."""
+        import subprocess
+        import numpy as np
+        import pipeline
+        out = tmp_path / "out.mp4"
+        r = subprocess.run(pipeline._music_mix_cmd(
+            "ffmpeg", self.film(tmp_path), str(tmp_path / "music.wav"), out,
+            float(self.SHOTS), self.SS, music_vol, cam_vol, 30.0, 1.0), capture_output=True)
+        assert r.returncode == 0, r.stderr.decode()
+        pts = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                              "packet=pts_time", "-of", "csv=p=0", out],
+                             capture_output=True, text=True).stdout.replace(",", "").split()
+        steps = np.diff([float(t) for t in pts])
+        assert steps.min() > 0.0205                       # sample count = playback time
+        y = np.frombuffer(self.ff("-i", out, "-vn", "-ac", "1", "-f", "f32le", "-"), np.float32)
+        loud = np.flatnonzero(np.abs(y) > 0.2) / self.SR
+        return [t for i, t in enumerate(loud) if i == 0 or t - loud[i - 1] > 0.1]
+
+    @pytest.mark.parametrize("cam_vol", [0.001, 0.0])
+    def test_music_keeps_its_own_time(self, tmp_path, cam_vol):
+        got = self.bursts(tmp_path, cam_vol, 1.0)
+        assert got == pytest.approx([i + 0.5 for i in range(self.SHOTS)], abs=0.005)
+
+    def test_camera_sound_stays_with_the_picture(self, tmp_path):
+        got = self.bursts(tmp_path, 1.0, 0.0)
+        assert got == pytest.approx([i + 0.3 for i in range(self.SHOTS)], abs=0.05)
