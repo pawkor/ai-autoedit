@@ -1566,6 +1566,9 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
                 "-avoid_negative_ts", "make_zero",
                 "-i",  entry["clip_path"],
                 *enc_v, *vf_final,
+                # Sound cut at full level clicks. The mix trims up to 20 ms off the
+                # start of a shot, so the fade-in waits for that.
+                "-af", f"afade=t=in:st=0.02:d=0.01,afade=t=out:st={max(0.0, dur - 0.01):.3f}:d=0.01",
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
                 "-map_metadata", "-1",
                 str(out)

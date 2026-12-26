@@ -267,6 +267,27 @@ async def _fade_highlight(src: Path, out: Path, dur: float, fade_dur: float,
     return f"fade: re-encoded the whole film ({reason})"
 
 
+def _music_mix_cmd(ffmpeg: str, src: Path, music: str, out: Path, dur: float,
+                   music_ss: float, music_vol: float, cam_vol: float,
+                   fade_start: float, fade_dur: float) -> list[str]:
+    """Put music under the film. cam_vol 0: music only."""
+    music_f = f"[1:a]volume={music_vol},afade=t=out:st={fade_start:.2f}:d={fade_dur:.1f}"
+    if cam_vol > 0:
+        # The AAC of joined shots overlaps at every cut, so the camera track holds
+        # more samples than time. aresample cuts the surplus out; amix takes its
+        # clock from the first input, which has to be the music.
+        mix = (f"[0:a]aresample=async=1:min_hard_comp=0.001:first_pts=0,volume={cam_vol}[cam];"
+               f"{music_f}[mus];"
+               f"[mus][cam]amix=inputs=2:duration=longest:normalize=0[aout]")
+    else:
+        mix = f"{music_f}[aout]"
+    return [ffmpeg, "-y", "-i", str(src),
+            "-ss", str(music_ss), "-t", str(dur + 0.5), "-i", str(music),
+            "-filter_complex", mix, "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-t", str(dur), str(out)]
+
+
 # ── Output naming ─────────────────────────────────────────────────────────────
 
 def _output_name(work_dir: Path) -> str:
@@ -533,10 +554,8 @@ async def apply_postprocess(
                     _fst       = max(0.0, _vdur - _outro_dur)
                     _mout      = src.with_name(src.stem + "_withmusic.mp4")
 
-                    # amix filter: inputs are [0:a] (camera) and [1:a] (music)
-                    # We apply volume to each before mixing. Camera audio is
-                    # included only when original_volume > 0 AND the video
-                    # actually has an audio stream (photos-only renders may not).
+                    # Camera audio is included only when original_volume > 0 AND
+                    # the video actually has an audio stream.
                     _has_cam_audio = False
                     try:
                         _pa = await asyncio.create_subprocess_exec(
@@ -550,28 +569,9 @@ async def apply_postprocess(
                         _has_cam_audio = bool(_pa_out.decode().strip())
                     except Exception:
                         pass
-                    if _orig_vol > 0 and _has_cam_audio:
-                        _af_mix = (
-                            f"[0:a]volume={_orig_vol}[cam];"
-                            f"[1:a]volume={_mvol},afade=t=out:st={_fst:.2f}:d={_fade_dur:.1f}[mus];"
-                            f"[cam][mus]amix=inputs=2:duration=first:normalize=0[aout]"
-                        )
-                    else:
-                        _af_mix = (
-                            f"[1:a]volume={_mvol},afade=t=out:st={_fst:.2f}:d={_fade_dur:.1f}[aout]"
-                        )
-
-                    _mix_ret, _mix_err = await _run([
-                        ffmpeg, "-y",
-                        "-i", str(src),
-                        "-ss", str(_mss), "-t", str(_vdur + 0.5),
-                        "-i", _mpath,
-                        "-filter_complex", _af_mix,
-                        "-map", "0:v", "-map", "[aout]",
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-                        "-t", str(_vdur),
-                        str(_mout),
-                    ])
+                    _mix_ret, _mix_err = await _run(_music_mix_cmd(
+                        ffmpeg, src, _mpath, _mout, _vdur, _mss, _mvol,
+                        _orig_vol if _has_cam_audio else 0.0, _fst, _fade_dur))
                     if _mix_ret == 0 and _mout.exists():
                         src.unlink(missing_ok=True)
                         src = _mout
