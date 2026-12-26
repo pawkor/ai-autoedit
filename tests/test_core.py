@@ -2008,7 +2008,7 @@ class TestFadeFramePlan:
         line = asyncio.run(pipeline._fade_highlight(
             tmp_path / "a.mp4", tmp_path / "b.mp4", 30.0, 1.0, "ffmpeg", "ffprobe", [], []))
         assert "whole film (no suitable keyframes)" in line
-        assert "fade=t=in:st=0:d=1.0,fade=t=out:st=29.000:d=1.0" in calls[0]
+        assert "fade=t=in:st=0:d=1.0,fade=t=out:st=29.000:d=1.0" in " ".join(calls[0])
 
 
 # ── The film ends with the music that is heard ───────────────────────────────
@@ -2201,3 +2201,190 @@ class TestMusicMix:
     def test_camera_sound_stays_with_the_picture(self, tmp_path):
         got = self.bursts(tmp_path, 1.0, 0.0)
         assert got == pytest.approx([i + 0.3 for i in range(self.SHOTS)], abs=0.05)
+
+
+# ── Cuts exactly on the beat ─────────────────────────────────────────────────
+
+needs_ffmpeg = pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg")
+
+
+def _ff(*args):
+    import subprocess
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], capture_output=True)
+    assert r.returncode == 0, r.stderr.decode()
+    return r.stdout
+
+
+def _packet_times(path):
+    import subprocess
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                          "packet=pts_time", "-of", "csv=p=0", path], capture_output=True, text=True).stdout
+    return [float(t) for t in out.replace(",", "").split()]
+
+
+def _brightness(path):
+    import numpy as np
+    return np.frombuffer(_ff("-i", path, "-an", "-fps_mode", "passthrough", "-vf", "scale=8:8,format=gray",
+                             "-f", "rawvideo", "-"), np.uint8).reshape(-1, 64).mean(1)
+
+
+def _cuts(path):
+    y = _brightness(path) > 128
+    return [i for i in range(1, len(y)) if y[i] != y[i - 1]]
+
+
+def _bursts(path):
+    import numpy as np
+    y = np.frombuffer(_ff("-i", path, "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"), np.float32)
+    loud = np.flatnonzero(np.abs(y) > 0.2) / 48000
+    return [t for i, t in enumerate(loud) if i == 0 or t - loud[i - 1] > 0.1]
+
+
+class TestSnapFrames:
+    def test_boundaries_never_drift(self):
+        from media_probe import snap_frames
+        durs = [0.62, 1.24, 1.86, 2.48, 0.31] * 40
+        for fps in (30, 60):
+            frames, t, n = snap_frames(durs, fps), 0.0, 0
+            for d, f in zip(durs, frames):
+                t, n = t + d, n + f
+                assert abs(n / fps - t) <= 0.5 / fps + 1e-9
+
+    @needs_ffmpeg
+    @pytest.mark.parametrize("src_fps,src_sec", [(30, 3), (60, 3), (50, 1.4)])
+    def test_filter_gives_exactly_the_frames(self, src_fps, src_sec):
+        from media_probe import exact_frames
+        raw = _ff("-f", "lavfi", "-i", f"testsrc=s=8x8:r={src_fps}:d={src_sec}",
+                  "-vf", f"{exact_frames(60, 89)},format=gray", "-f", "rawvideo", "-")
+        assert len(raw) == 89 * 64
+
+
+@needs_ffmpeg
+class TestExactFilm:
+    """Black and white shots with a 5 ms beep 0.2 s into each one, and a black photo,
+    whose picture parameters differ from the shots."""
+    DURS = [0.62, 0.47, 0.93, 0.62, 1.01, 0.55]
+    PHOTO = 2
+
+    @pytest.fixture
+    def film(self, tmp_path):
+        import music_driven
+        edit = []
+        for i, d in enumerate(self.DURS):
+            src = tmp_path / f"c{i}.mp4"
+            _ff("-f", "lavfi", "-i", f"color=c={('black', 'white')[i % 2]}:s=64x36:r={(60, 30)[i % 3 == 0]}:d=3",
+                "-f", "lavfi", "-i", "aevalsrc='0.8*sin(2*PI*3000*t)*between(t,1.2,1.205)':s=48000:d=3",
+                "-pix_fmt", "yuv420p", src)
+            edit.append({"scene": src.stem, "clip_path": str(src), "clip_ss": 1.0, "duration": d})
+        photo, out = tmp_path / "photo.jpg", tmp_path / "film.mp4"
+        _ff("-f", "lavfi", "-i", "color=c=black:s=64x36", "-frames:v", "1", photo)
+        edit[self.PHOTO] = {"type": "photo", "path": str(photo), "duration": self.DURS[self.PHOTO]}
+        music_driven.render(edit, tmp_path / "none", 0.0, out, "ffmpeg", nvenc=False, resolution="64:36")
+        return out
+
+    def starts(self):
+        return [sum(self.DURS[:i]) for i in range(len(self.DURS))]
+
+    def check(self, path, card):
+        t = _packet_times(path)
+        assert t == pytest.approx([i / 60 for i in range(len(t))], abs=1e-4)      # no gap, no overlap
+        cuts = [i / 60 for i in _cuts(path)]
+        want = [card + s for s in self.starts()[1:]]
+        assert [min(cuts, key=lambda c: abs(c - w)) for w in want] == pytest.approx(want, abs=0.0084)
+        assert _bursts(path) == pytest.approx(
+            [card + s + 0.2 for i, s in enumerate(self.starts()) if i != self.PHOTO], abs=0.02)
+
+    def test_highlight(self, film):
+        self.check(film, 0.0)
+        assert len(_packet_times(film)) == round(sum(self.DURS) * 60)
+
+    def test_sound_stays_with_a_picture_that_starts_later(self, tmp_path):
+        import music_driven
+        src, out = tmp_path / "late.mkv", tmp_path / "film.mp4"
+        # The beep belongs to the frame 0.3 s after the first one.
+        _ff("-itsoffset", "0.0667", "-f", "lavfi", "-i", "testsrc=s=64x36:r=30:d=3", "-f", "lavfi", "-i",
+            "aevalsrc='0.8*sin(2*PI*3000*t)*between(t,0.3667,0.3717)':s=48000:d=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", src)
+        assert music_driven._picture_start(str(src)) == pytest.approx(1 / 15, abs=0.002)
+        music_driven.render([{"scene": "a", "clip_path": str(src), "clip_ss": 0.0, "duration": 1.0}],
+                            tmp_path / "none", 0.0, out, "ffmpeg", nvenc=False, resolution="64:36")
+        assert _bursts(out) == pytest.approx([0.3], abs=0.01)
+
+    @pytest.mark.parametrize("whole", [False, True])
+    def test_with_cards(self, film, tmp_path, monkeypatch, whole):
+        import asyncio
+        import pipeline
+        from fractions import Fraction
+        if whole:
+            async def edges(*a):
+                raise ValueError("forced")
+            monkeypatch.setattr(pipeline, "_fade_only_edges", edges)
+        for card in ("intro", "outro"):
+            _ff("-f", "lavfi", "-i", "color=c=black:s=64x36:r=60:d=1", "-pix_fmt", "yuv420p",
+                "-bf", "0", tmp_path / f"{card}.mp4")
+        faded, out = tmp_path / "faded.mp4", tmp_path / "final.mp4"
+        dur = round(sum(self.DURS) * 60) / 60
+
+        async def go():
+            line = await pipeline._fade_highlight(film, faded, dur, 0.1, "ffmpeg", "ffprobe",
+                                                  ["-c:v", "libx264", "-pix_fmt", "yuv420p"], [])
+            await pipeline._join_cards(tmp_path / "intro.mp4", faded, tmp_path / "outro.mp4", film, out,
+                                       Fraction(1), "ffmpeg", "ffprobe")
+            return line
+        assert ("whole film" in asyncio.run(go())) == whole
+        self.check(out, 1.0)
+        assert len(_packet_times(out)) == round(sum(self.DURS) * 60) + 120
+        _ff("-xerror", "-i", out, "-f", "null", "-")
+
+
+# ── Studio preview ───────────────────────────────────────────────────────────
+
+class TestPreviewTiming:
+    def job(self, tmp_path, no_intro=""):
+        import json
+        (tmp_path / "config.ini").write_text(f"[intro_outro]\nduration = 3\n{no_intro}")
+        clip = tmp_path / "a.mp4"
+        clip.touch()
+        durs = [1.24, 0.62, 1.86] * 50
+        (tmp_path / "preview_sequence.json").write_text(json.dumps(
+            {"music": "", "music_ss": 0.52,
+             "sequence": [{"clip_path": str(clip), "clip_ss": 0, "duration": d} for d in durs]}))
+        return durs, type("Job", (), {"params": {"work_dir": str(tmp_path)},
+                                      "auto_dir": lambda self: tmp_path})()
+
+    def test_shots_have_whole_frames_without_drift(self, tmp_path):
+        import re
+        from webapp.routers import jobs
+        durs, job = self.job(tmp_path)
+        parts = jobs._build_preview_inputs(job)["filter_parts"][:-1]
+        frames = [int(re.search(r"end_frame=(\d+)", p).group(1)) for p in parts]
+        assert all(abs(sum(frames[:i]) / 30 - sum(durs[:i])) <= 1 / 30 for i in range(len(durs) + 1))
+
+    @pytest.mark.parametrize("no_intro,start", [("", 3.52), ("[job]\nno_intro = true\n", 0.52)])
+    def test_music_starts_where_the_film_has_it_at_the_first_shot(self, tmp_path, no_intro, start):
+        from webapp.routers import jobs
+        _, job = self.job(tmp_path, no_intro)
+        assert jobs._build_preview_inputs(job)["music_ss"] == pytest.approx(start)
+
+
+# ── Shorts from cameras with different frame rates ───────────────────────────
+
+class TestShortRates:
+    def test_same_rate_leaves_the_graph_alone(self):
+        import make_shorts
+        graph, _ = make_shorts.build_xfade_graph(3, 1.5, ["fade", "fade"], 0.2)
+        assert graph.startswith("[0:v][1:v]xfade") and "fps=" not in graph
+
+    @needs_ffmpeg
+    def test_mixed_rates_join(self, tmp_path):
+        import make_shorts
+        clips = []
+        for i, fps in enumerate(("30", "60", "30000/1001")):
+            clips.append(tmp_path / f"{i}.mp4")
+            _ff("-f", "lavfi", "-i", f"testsrc=s=64x64:r={fps}:d=1.5", "-pix_fmt", "yuv420p", clips[-1])
+        assert make_shorts.common_rate(clips[:1] * 2) == ""
+        rate = make_shorts.common_rate(clips)
+        assert rate == "60/1"
+        graph, out = make_shorts.build_xfade_graph(3, 1.5, ["fade", "fade"], 0.2, rate)
+        _ff(*[a for c in clips for a in ("-i", c)], "-filter_complex", graph, "-map", out, tmp_path / "s.mp4")
+        assert len(_packet_times(tmp_path / "s.mp4")) == pytest.approx(4.1 * 60, abs=2)
