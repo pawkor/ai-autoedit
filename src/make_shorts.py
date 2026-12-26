@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 
 import warnings
@@ -233,17 +234,28 @@ def make_clip(src: Path, ss: float, shot_dur: float,
     return out
 
 
+def common_rate(paths: list[Path]) -> str:
+    """Highest frame rate of the shots, or "" when all already share rate and timebase."""
+    rates = {tuple(subprocess.run(
+        ["ffprobe", "-v", "quiet", "-select_streams", "v:0", "-show_entries",
+         "stream=r_frame_rate,time_base", "-of", "csv=p=0", str(p)],
+        capture_output=True, text=True).stdout.strip().split(",")) for p in paths}
+    return "" if len(rates) == 1 else max((r[0] for r in rates), key=Fraction)
+
+
 def build_xfade_graph(n_clips: int, shot_dur: float, transitions: list[str],
-                      xfade_dur: float = XFADE_DUR) -> tuple[str, str]:
+                      xfade_dur: float = XFADE_DUR, fps: str = "") -> tuple[str, str]:
+    """fps: bring every shot to this rate first, because xfade refuses mixed ones."""
     if n_clips == 1:
         return "[0:v]format=yuv420p[vout]", "[vout]"
-    parts = []
-    prev  = "[0:v]"
+    parts = [f"[{i}:v]fps={fps},settb=AVTB[r{i}]" for i in range(n_clips)] if fps else []
+    shot  = (lambda i: f"[r{i}]") if fps else (lambda i: f"[{i}:v]")
+    prev  = shot(0)
     for i, tr in enumerate(transitions):
         offset = (i + 1) * shot_dur - (i + 1) * xfade_dur
         label  = f"[v{i+1:02d}]" if i < len(transitions) - 1 else "[vraw]"
         parts.append(
-            f"{prev}[{i+1}:v]xfade=transition={tr}:"
+            f"{prev}{shot(i+1)}xfade=transition={tr}:"
             f"duration={xfade_dur}:offset={offset:.4f}{label}"
         )
         prev = label
@@ -854,7 +866,10 @@ def main():
         version   = args.version if args.version else _next_version(work_dir)
         out_path  = work_dir / f"short-{version}.mp4"
 
-        fc, vout = build_xfade_graph(len(clip_paths), shot_dur, transitions, xfade_dur)
+        rate = common_rate(clip_paths)
+        if rate:
+            print(f"  Mixed frame rates: all shots at {rate} fps", flush=True)
+        fc, vout = build_xfade_graph(len(clip_paths), shot_dur, transitions, xfade_dur, rate)
 
         # Per-project color grading: append filter chain to xfade output
         _map_label = vout
