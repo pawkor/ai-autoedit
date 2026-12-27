@@ -2355,6 +2355,23 @@ async def run(params: dict, work_dir: Path,
 
     if analyze_only:
         yield ""
+        yield "Scoring frames along every clip..."
+        _fr_proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(SCRIPT_DIR / "clip_scan.py"),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            cwd=str(work_dir), start_new_session=True,
+            env={**_safe_env, "WORK_DIR": str(work_dir), "AUTO_DIR": str(auto_dir),
+                 "FFMPEG": ffmpeg, "FFPROBE": ffprobe, "CLIP_SCAN_PHASE": "frames",
+                 **({"CLIP_BATCH_SIZE":  str(params["batch_size"])}  if params.get("batch_size")  else {}),
+                 **({"CLIP_NUM_WORKERS": str(params["clip_workers"])} if params.get("clip_workers") else {})})
+        async for raw in _stream(_fr_proc):
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            if line:
+                yield f"  {line}"
+        if _fr_proc.returncode != 0:
+            yield (f"  ! Frame scoring failed (exit {_fr_proc.returncode}) — "
+                   f"Build Timeline will use one score per clip")
+        yield ""
         yield f"✓ Analysis complete — {len(scene_files)} scenes, threshold {threshold}"
         return
 

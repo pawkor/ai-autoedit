@@ -31,7 +31,9 @@ Environment variables:
   CLIP_SCAN_MIN_GAP_SEC    minimum seconds between clips (default 30)
   CLIP_SCAN_SMOOTH         rolling-average window in frames (default 3)
   CLIP_SCAN_THRESHOLD      minimum score to consider as a peak (default 0.0)
-  CLIP_SCAN_PHASE          all | reselect | reextract (default: all)
+  CLIP_SCAN_PHASE          all | reselect | reextract | frames (default: all)
+                           frames: only score several frames of every clip in
+                           autocut/ → frame_scores.json (cached per clip)
 """
 import configparser
 import csv
@@ -88,7 +90,7 @@ MIN_GAP_SEC   = float(_e("CLIP_SCAN_MIN_GAP_SEC",  "30"))
 SMOOTH_WIN    = int(_e("CLIP_SCAN_SMOOTH", "3"))
 SCORE_FLOOR   = float(_e("CLIP_SCAN_THRESHOLD", "0.0"))
 NEG_WEIGHT    = _cfg.getfloat("clip_scoring", "neg_weight", fallback=0.5)
-CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract
+CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract | frames
 GPS_PEAK_WEIGHT  = float(_cfg.get("scene_selection", "gps_weight",               fallback="0.0") or "0.0")
 GPS_ALT_THRESH_M = float(_cfg.get("scene_selection", "gps_altitude_threshold_m", fallback="400.0") or "400.0")
 
@@ -229,6 +231,87 @@ def _score_frames(frame_paths: list[Path]) -> list[float]:
         for path, sc in zip(vp, s.float().cpu().tolist()):
             scores_map[path] = sc
     return [scores_map.get(str(p), 0.0) for p in frame_paths]
+
+
+def _release_model() -> None:
+    global _model, _preprocess, _tokenizer, _pos_feat, _neg_feat
+    if DEVICE != "cuda":
+        return
+    _model = _preprocess = _tokenizer = _pos_feat = _neg_feat = None
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    print("  Scan model released before aesthetic pass")
+
+
+def _batches(paths: list[Path], prepare):
+    """Prepared images in batches; an unreadable one becomes a blank image."""
+    from concurrent.futures import ThreadPoolExecutor
+    def load(p):
+        try:
+            return prepare(Image.open(p).convert("RGB"))
+        except Exception:
+            return prepare(Image.new("RGB", (224, 224)))
+    with ThreadPoolExecutor(max(1, NUM_WORKERS * 2)) as pool:
+        for i in range(0, len(paths), BATCH_SIZE):
+            yield torch.stack(list(pool.map(load, paths[i:i + BATCH_SIZE]))).to(DEVICE)
+
+
+def _aesthetic_scores(paths: list[Path], embeddings: dict[str, np.ndarray] | None = None) -> list[float]:
+    """Aesthetic score of every image. Predictor V2.5 (SigLIP) when installed,
+    else the LAION MLP, which only understands ViT-L-14/openai embeddings: those
+    of the scan when it used that model, otherwise from a ViT-L pass of its own."""
+    native = (_active_scan_model == "ViT-L-14" and _active_scan_pretrained == "openai"
+              and embeddings is not None)
+    if not native:
+        try:
+            from aesthetic_predictor_v2_5 import convert_v2_5_from_siglip
+            print(f"  Aesthetic: predictor V2.5 (SigLIP) on {len(paths)} frames")
+            model, prep = convert_v2_5_from_siglip(low_cpu_mem_usage=True, trust_remote_code=True)
+            model = model.to(DEVICE).eval()
+            vals: list[float] = []
+            for px in _batches(paths, lambda im: prep(images=im, return_tensors="pt").pixel_values[0]):
+                with torch.no_grad(), torch.amp.autocast("cuda", enabled=(DEVICE == "cuda")):
+                    vals += model(px).logits.float().reshape(-1).cpu().tolist()
+            del model
+            if DEVICE == "cuda":
+                torch.cuda.empty_cache()
+            return vals
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"  Aesthetic V2.5 failed ({e}) — ViT-L fallback")
+
+    import torch.nn as nn
+    import urllib.request
+    cache = Path.home() / ".cache/aesthetic_predictor/sac+logos+ava1-l14-linearMSE.pth"
+    if not cache.exists():
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(
+            "https://github.com/christophschuhmann/improved-aesthetic-predictor"
+            "/raw/main/sac%2Blogos%2Bava1-l14-linearMSE.pth", str(cache))
+    aes = nn.Sequential(
+        nn.Linear(768, 1024), nn.Dropout(0.2), nn.Linear(1024, 128), nn.Dropout(0.2),
+        nn.Linear(128, 64), nn.Dropout(0.1), nn.Linear(64, 16), nn.Linear(16, 1))
+    state = torch.load(str(cache), map_location="cpu", weights_only=True)
+    aes.load_state_dict({k.removeprefix("model.").removeprefix("layers."): v
+                         for k, v in state.items()})
+    aes = aes.eval().to(DEVICE)
+    if native:
+        emb = torch.tensor(np.array([embeddings.get(str(p), np.zeros(768, dtype=np.float32))
+                                     for p in paths]), dtype=torch.float32)
+    else:
+        print(f"  Aesthetic: loading ViT-L-14 for {len(paths)} frames")
+        clip, _, prep = open_clip.create_model_and_transforms("ViT-L-14", pretrained="openai")
+        clip = clip.to(DEVICE).eval()
+        with torch.no_grad():
+            emb = torch.cat([clip.encode_image(b).float().cpu() for b in _batches(paths, prep)])
+        del clip
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
+    emb = emb.to(DEVICE)
+    with torch.no_grad():
+        return aes(emb / emb.norm(dim=-1, keepdim=True)).squeeze(-1).cpu().tolist()
 
 
 def _smooth(arr: list[float], window: int) -> list[float]:
@@ -486,8 +569,9 @@ def _write_motion_cache(auto_dir: Path, autocut_dir: Path, clips: list[dict],
         fp = motion_cache_fingerprint(clip_path)
         if fp is None:
             return None
-        peak_t, lvl = motion_profile(clip_path, duration=CLIP_DUR_SEC, ffmpeg_bin=ffmpeg_bin)
-        return scene, {"mtime": fp[0], "size": fp[1], "dur": CLIP_DUR_SEC, "peak": peak_t, "lvl": lvl}
+        dur = c.get("dur") or CLIP_DUR_SEC
+        peak_t, lvl = motion_profile(clip_path, duration=dur, ffmpeg_bin=ffmpeg_bin)
+        return scene, {"mtime": fp[0], "size": fp[1], "dur": dur, "peak": peak_t, "lvl": lvl}
 
     _new = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -499,6 +583,94 @@ def _write_motion_cache(auto_dir: Path, autocut_dir: Path, clips: list[dict],
     _valid = {c["scene"] for c in clips}
     save_motion_cache(_mc_path, _mcache, _valid)
     print(f"  Motion cache: {_new} new, {len(clips) - _new} reused ({len(clips)} clips)")
+
+
+# ── Phase: frames — quality along every clip ─────────────────────────────────
+FRAME_STEP_SEC = 1.5
+
+
+def _sharpness(path: Path) -> float:
+    """Variance of the Laplacian over the upper part, where the view is."""
+    import cv2
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return 0.0
+    img = cv2.resize(img[:int(img.shape[0] * 0.65)], (640, 234), interpolation=cv2.INTER_AREA)
+    return float(cv2.Laplacian(img, cv2.CV_64F).var())
+
+
+def _score_clip_frames() -> None:
+    """frame_scores.json: CLIP, aesthetics and sharpness every FRAME_STEP_SEC of
+    each clip in autocut/. Only new and changed clips are scored."""
+    from concurrent.futures import ThreadPoolExecutor
+    from media_probe import motion_cache_fingerprint
+    from scene_id import is_photo
+    out = AUTO_DIR / "frame_scores.json"
+    key = f"{_SCAN_MODEL}|{_SCAN_PRETRAINED}|{PROMPTS_HASH}|{FRAME_STEP_SEC}"
+    try:
+        old = _json.loads(out.read_text())
+        known = old["clips"] if old["key"] == key else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        known = {}
+    clips, todo = {}, []
+    for f in sorted((AUTO_DIR / "autocut").glob("*.mp4")):
+        if is_photo(f.stem) or not (fp := motion_cache_fingerprint(f)):
+            continue
+        entry = known.get(f.stem)
+        if entry and (entry["mtime"], entry["size"]) == fp:
+            clips[f.stem] = entry
+        else:
+            todo.append((f, {"mtime": fp[0], "size": fp[1]}))
+    print(f"Frame scores: {len(todo)} clip(s) to score, {len(clips)} cached")
+
+    with tempfile.TemporaryDirectory(prefix="clip_frames_") as tmp:
+        def extract(n: int):
+            f, entry = todo[n]
+            d = Path(tmp) / str(n)
+            d.mkdir()
+            entry["dur"] = round(_probe_duration(f), 3)
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-threads", "2", "-i", str(f),
+                            "-vf", f"fps=1/{FRAME_STEP_SEC},scale=960:-2", "-q:v", "4",
+                            str(d / "%05d.jpg")], capture_output=True)
+            frames = sorted(d.glob("*.jpg"))
+            entry["t"] = [round(sampled_frame_ts(i, FRAME_STEP_SEC, entry["dur"]), 3)
+                          for i in range(len(frames))]
+            entry["sharp"] = [round(_sharpness(p), 1) for p in frames]
+            return frames
+
+        t0 = time.time()
+        with ThreadPoolExecutor(max(2, min(12, (os.cpu_count() or 4) // 2))) as pool:
+            paths = list(pool.map(extract, range(len(todo))))
+        flat = [p for ps in paths for p in ps]
+        print(f"  {len(flat)} frames extracted in {time.time() - t0:.0f}s")
+        if flat:
+            t0 = time.time()
+            clip_vals = iter(_score_frames(flat))
+            _release_model()
+            try:
+                aes_vals = iter(_aesthetic_scores(flat))
+            except Exception as e:
+                print(f"  Aesthetic scoring skipped: {e}")
+                aes_vals = iter([float("nan")] * len(flat))
+            for (f, entry), ps in zip(todo, paths):
+                entry["clip"] = [round(next(clip_vals), 5) for _ in ps]
+                entry["aes"] = [round(next(aes_vals), 4) for _ in ps]
+                if ps:
+                    clips[f.stem] = entry
+            print(f"  scored in {time.time() - t0:.0f}s")
+    if _active_scan_model != _SCAN_MODEL:
+        key = "fallback model"          # score again once the right one loads
+    part = out.with_suffix(".tmp")
+    part.write_text(_json.dumps({"key": key, "clips": clips}, separators=(",", ":")))
+    part.replace(out)
+    if clips:
+        _write_motion_cache(AUTO_DIR, AUTO_DIR / "autocut",
+                            [{"scene": s, "dur": e["dur"]} for s, e in clips.items()], FFMPEG)
+
+
+if CLIP_SCAN_PHASE == "frames":
+    _score_clip_frames()
+    sys.exit(0)
 
 
 # ── Source files ──────────────────────────────────────────────────────────────
@@ -898,116 +1070,11 @@ if all_clips:
     # Peak re-scoring was the LAST use of the scan model — free it BEFORE
     # the aesthetic pass. On an 8 GB card the resident SO400M (+ allocator
     # cache) left no room: V2.5 OOMed and even the ViT-L fallback died.
-    if DEVICE == "cuda":
-        _model = _preprocess = _tokenizer = _pos_feat = _neg_feat = None
-        import gc as _gc
-        _gc.collect()
-        torch.cuda.empty_cache()
-        print("  Scan model released before aesthetic pass")
+    _release_model()
 
-    # The LAION predictor is trained specifically on ViT-L/14 768-dim
-    # embeddings.  CLIP-first normally uses SigLIP2, so encode only the
-    # already-selected peak frames with a small ViT-L pass instead of feeding
-    # the predictor vectors from an incompatible embedding space.
     try:
-        _scan_emb_dim = next((int(v.shape[0]) for v in path_to_emb.values()), 0)
-        import torch.nn as nn
-        class _MLP(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.layers = nn.Sequential(
-                    nn.Linear(768, 1024), nn.Dropout(0.2),
-                    nn.Linear(1024, 128), nn.Dropout(0.2),
-                    nn.Linear(128, 64), nn.Dropout(0.1),
-                    nn.Linear(64, 16), nn.Linear(16, 1),
-                )
-            def forward(self, x): return self.layers(x)
-
-        import urllib.request
-        cache = Path.home() / ".cache/aesthetic_predictor/sac+logos+ava1-l14-linearMSE.pth"
-        if not cache.exists():
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            urllib.request.urlretrieve(
-                "https://github.com/christophschuhmann/improved-aesthetic-predictor"
-                "/raw/main/sac%2Blogos%2Bava1-l14-linearMSE.pth", str(cache))
-        aes = _MLP()
-        state = torch.load(str(cache), map_location="cpu", weights_only=True)
-        if any(k.startswith("model.") for k in state): state = {k[6:]: v for k, v in state.items()}
-        aes.load_state_dict(state); aes = aes.eval().to(DEVICE)
-        stems = [c["scene"] for c in all_clips]
-        _use_native_aesthetic = (
-            _active_scan_model == "ViT-L-14" and
-            _active_scan_pretrained == "openai"
-        )
-        # Aesthetic Predictor V2.5 (SigLIP-based, broader domain coverage) is
-        # preferred over the 2022 LAION MLP whenever a separate pass is needed
-        # anyway (non-ViT-L backbones). Optional dependency — silently falls
-        # back to the LAION path when not installed.
-        _v25_vals = None
-        if not _use_native_aesthetic:
-            try:
-                from aesthetic_predictor_v2_5 import convert_v2_5_from_siglip
-                print(f"  Aesthetic: predictor V2.5 (SigLIP) on {len(stems)} peak frames")
-                _v25, _v25_prep = convert_v2_5_from_siglip(
-                    low_cpu_mem_usage=True, trust_remote_code=True)
-                _v25 = _v25.to(DEVICE).eval()
-                _vals: list[float] = []
-                for _i in range(0, len(stems), BATCH_SIZE):
-                    _pils = []
-                    for stem in stems[_i:_i + BATCH_SIZE]:
-                        try:
-                            _pils.append(Image.open(frames_dir / f"{stem}_f0.jpg").convert("RGB"))
-                        except Exception:
-                            _pils.append(Image.new("RGB", (224, 224)))
-                    _px = _v25_prep(images=_pils, return_tensors="pt").pixel_values.to(DEVICE)
-                    with torch.no_grad():
-                        _out = _v25(_px).logits.squeeze(-1).float().cpu().tolist()
-                    _vals.extend(_out if isinstance(_out, list) else [_out])
-                del _v25
-                if DEVICE == "cuda":
-                    torch.cuda.empty_cache()
-                _v25_vals = _vals
-            except ImportError:
-                pass
-            except Exception as _v25e:
-                print(f"  Aesthetic V2.5 failed ({_v25e}) — ViT-L fallback")
-
-        if _v25_vals is not None:
-            aes_vals = _v25_vals
-        elif _use_native_aesthetic:
-            emb_t = torch.tensor(
-                np.array([path_to_emb.get(str(frames_dir / f"{s}_f0.jpg"),
-                          np.zeros(768, dtype=np.float32)) for s in stems]),
-                dtype=torch.float32,
-            ).to(DEVICE)
-        else:
-            print(f"  Aesthetic: loading ViT-L-14 for {len(stems)} peak frames "
-                  f"({_scan_emb_dim}-dim scan embeddings)")
-            _aes_clip, _, _aes_prep = open_clip.create_model_and_transforms(
-                "ViT-L-14", pretrained="openai"
-            )
-            _aes_clip = _aes_clip.to(DEVICE).eval()
-            _aes_imgs = []
-            for stem in stems:
-                try:
-                    _aes_imgs.append(_aes_prep(
-                        Image.open(frames_dir / f"{stem}_f0.jpg").convert("RGB")
-                    ))
-                except Exception:
-                    _aes_imgs.append(torch.zeros(3, 224, 224))
-            _aes_parts = []
-            for _i in range(0, len(_aes_imgs), BATCH_SIZE):
-                _batch = torch.stack(_aes_imgs[_i:_i + BATCH_SIZE]).to(DEVICE)
-                with torch.no_grad():
-                    _aes_parts.append(_aes_clip.encode_image(_batch).float().cpu())
-            del _aes_clip
-            if DEVICE == "cuda":
-                torch.cuda.empty_cache()
-            emb_t = torch.cat(_aes_parts).to(DEVICE)
-        if _v25_vals is None:
-            emb_t = emb_t / emb_t.norm(dim=-1, keepdim=True)
-            with torch.no_grad():
-                aes_vals = aes(emb_t).squeeze(-1).cpu().tolist()
+        aes_vals = _aesthetic_scores([frames_dir / f"{c['scene']}_f0.jpg" for c in all_clips],
+                                     path_to_emb)
         for clip, av in zip(all_clips, aes_vals):
             clip["aesthetic_score"] = round(av, 4)
         print(f"Aesthetic: {min(aes_vals):.2f}–{max(aes_vals):.2f}  mean={sum(aes_vals)/len(aes_vals):.2f}")
