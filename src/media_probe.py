@@ -238,6 +238,20 @@ def save_motion_cache(cache_path: Path, cache: dict, valid_scenes: set | None = 
         pass
 
 
+def photo_epoch(path: Path) -> float | None:
+    """When a photo was taken, from EXIF. None without a date or without its time
+    zone: a bare local time could be hours off the recordings."""
+    try:
+        from datetime import datetime
+        from PIL import Image
+        with Image.open(path) as img:
+            exif = img.getexif().get_ifd(0x8769)
+        return datetime.strptime(f"{exif[0x9003]}{exif[0x9011]}".replace("\0", ""),
+                                 "%Y:%m:%d %H:%M:%S%z").timestamp()
+    except Exception:
+        return None
+
+
 def creation_epoch(path: Path, ffprobe: str = "ffprobe",
                    timeout: float = 10.0):
     """Recording time from the metadata of a media file → epoch float, or None.

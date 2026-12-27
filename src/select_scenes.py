@@ -318,8 +318,13 @@ if CSV_DIR and os.path.isdir(CSV_DIR):
     _work_dir = Path(os.getcwd())
     _ffprobe  = _cfg.get("paths", "ffprobe", fallback="ffprobe")
 
+    from gps_index import recording_times
+    _starts = recording_times(_work_dir, cam_map, _CAM_OFFSETS, _ffprobe)
+
     def _get_file_start(stem: str) -> float | None:
-        from media_probe import creation_epoch, VIDEO_EXTS
+        from media_probe import VIDEO_EXTS
+        if stem in _starts:
+            return _starts[stem]
         cam = cam_map.get(stem)
         dirs_to_try = [_work_dir / cam] if cam else []
         dirs_to_try.append(_work_dir)
@@ -327,9 +332,6 @@ if CSV_DIR and os.path.isdir(CSV_DIR):
             for ext in sorted(VIDEO_EXTS) + [e.upper() for e in VIDEO_EXTS]:
                 p = d / (stem + ext)
                 if p.exists():
-                    ep = creation_epoch(p, _ffprobe)
-                    if ep is not None:
-                        return ep
                     # mtime is NOT capture time (it can reflect copying) —
                     # CLAUDE.md names creation_time as the only source.
                     # Kept as a last resort, but warned loudly so a silent
@@ -359,13 +361,6 @@ if CSV_DIR and os.path.isdir(CSV_DIR):
                 ts_map[_key] = _file_start + _secs
         except Exception:
             pass
-
-    if _CAM_OFFSETS and ts_map:
-        for _key in ts_map:
-            _src = _SCID.sub('', _key)
-            _cam = cam_map.get(_src, 'default')
-            if _cam in _CAM_OFFSETS:
-                ts_map[_key] += _CAM_OFFSETS[_cam]
 
 
 # ── Minimum-gap filter (auto-selected scenes only) ───────────────────────────

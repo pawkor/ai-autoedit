@@ -354,6 +354,7 @@ def build_gps_index(
     rebuild: bool = False,
     log=print,
     ffprobe: str = "ffprobe",
+    read_new: bool = True,
 ) -> dict[str, dict]:
     """
     Usable GPS of the source MP4 files in work_dir:
@@ -361,6 +362,7 @@ def build_gps_index(
     _autoframe/gps_index.json remembers every checked file (size, mtime, track;
     an empty track = no GPS), so only new and changed files are read. Files
     exiftool failed on are not remembered and get retried next time.
+    read_new=False: use only what is remembered and leave the cache alone.
     """
     auto_dir   = work_dir / "_autoframe"
     cache_path = auto_dir / "gps_index.json"
@@ -392,6 +394,9 @@ def build_gps_index(
         else:
             todo.append((rel, f, sig))
 
+    if todo and not read_new:
+        log(f"  GPS index: {len(todo)} file(s) not checked yet — run Analyze")
+        todo = []
     if todo:
         log(f"  GPS index: reading {len(todo)} new or changed file(s), "
             f"{len(files)} already checked")
@@ -418,7 +423,7 @@ def build_gps_index(
         if entry["track"] and "duration" not in entry:
             files[rel] = {**entry, **(_probe_times(work_dir / rel, ffprobe) or {})}
 
-    if files != known:
+    if read_new and files != known:
         auto_dir.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"format": _CACHE_FORMAT, "files": files},
@@ -431,6 +436,118 @@ def build_gps_index(
     log(f"  GPS index: {sum(len(g['track']) for g in index.values())} samples, "
         f"GPS in {len(index)} of {len(files)} files")
     return index
+
+
+# ── Corrected recording times ─────────────────────────────────────────────────
+
+_SAME_START_S = 10.0     # cameras started together agree within this
+_CHAPTER_GAP_S = 3.0     # a recording split by the camera continues within this
+
+
+def _begun(files: list[tuple[float, float]]) -> list[float]:
+    """When the camera was started: (start, duration) of its files without those
+    that only continue the previous one."""
+    starts, until = [], None
+    for start, dur in sorted(files):
+        if until is None or start - until > _CHAPTER_GAP_S:
+            starts.append(start)
+        until = start + dur
+    return starts
+
+
+def clock_error(starts: list[float], reference: list[float]) -> tuple[float, int] | None:
+    """
+    Constant error of a camera clock, from recordings started together with a
+    camera whose time is known: (clock - truth, number of matching recordings).
+    None unless the match is unambiguous: at least 4 recordings and 60% of them
+    agree on one value, and no other value gets half as many.
+    """
+    diffs = sorted((s - r, i) for i, s in enumerate(starts) for r in reference)
+
+    def best(pairs: list[tuple[float, int]]) -> list[tuple[float, int]]:
+        top, a = [], 0
+        for b in range(len(pairs)):
+            while pairs[b][0] - pairs[a][0] > _SAME_START_S:
+                a += 1
+            if len({i for _, i in pairs[a:b + 1]}) > len({i for _, i in top}):
+                top = pairs[a:b + 1]
+        return top
+
+    top = best(diffs)
+    n = len({i for _, i in top})
+    if n < 4 or n < 0.6 * len(starts):
+        return None
+    err = statistics.median(d for d, _ in top)
+    rival = best([p for p in diffs if abs(p[0] - err) > 2 * _SAME_START_S])
+    if 2 * len({i for _, i in rival}) >= n:
+        return None
+    return err, n
+
+
+def recording_times(work_dir: Path, camera_of: dict[str, str] | None = None,
+                    cam_offsets: dict[str, float] | None = None, ffprobe: str = "ffprobe",
+                    log=print) -> dict[str, float]:
+    """
+    When every source recording began: {source_stem: epoch}. The one place that
+    decides it, for chronology, same-moment exclusion and moving bans.
+    A camera with its own (non-zero) offset in cam_offsets: clock + offset.
+    Otherwise satellite time where the file has it; other files of that camera
+    get the camera's clock error. A camera without GPS is corrected only when its
+    recordings clearly started together with those of a camera that has it.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from media_probe import is_time_source
+
+    files = [f for f in sorted(work_dir.rglob("*"))
+             if is_time_source(f) and "_autoframe" not in f.parts]
+    with ThreadPoolExecutor(8) as pool:
+        probed = dict(zip(files, pool.map(lambda f: _probe_times(f, ffprobe), files)))
+    cams: dict[str, dict[str, dict]] = {}
+    for f, info in probed.items():
+        if info and info["created"] is not None:
+            cam = (camera_of or {}).get(f.stem) or f.parent.name
+            cams.setdefault(cam, {})[f.stem] = info
+    gps = {stem: g["start"] for stem, g in
+           build_gps_index(work_dir, log=log, ffprobe=ffprobe, read_new=False).items()}
+    offsets = {k.lower(): v for k, v in (cam_offsets or {}).items() if v}
+
+    times: dict[str, float] = {}
+    reference: list[float] = []
+    no_gps: list[str] = []
+    for cam, recs in cams.items():
+        errors = [recs[s]["created"] - gps[s] for s in recs if s in gps]
+        if cam.lower() in offsets:
+            times.update({s: r["created"] + offsets[cam.lower()] for s, r in recs.items()})
+        elif errors:
+            err = statistics.median(errors)
+            times.update({s: gps.get(s, r["created"] - err) for s, r in recs.items()})
+            reference += _begun([(times[s], r["duration"]) for s, r in recs.items()])
+            if abs(err) > _CLOCK_SLACK_S:
+                log(f"  Time: {cam} from GPS, its clock is off by {_hms(err)}")
+        else:
+            times.update({s: r["created"] for s, r in recs.items()})
+            no_gps.append(cam)
+    if times and not reference:
+        log("  Time: no camera has GPS to compare with, camera clocks are used as they are")
+    for cam in no_gps if reference else []:
+        starts = _begun([(r["created"], r["duration"]) for r in cams[cam].values()])
+        found = clock_error(starts, reference)
+        if found is None:
+            log(f"  Time: {cam} has no GPS and no clear match with GPS recordings, "
+                f"its clock is used as it is")
+        elif abs(found[0]) > _SAME_START_S:
+            log(f"  Time: {cam} corrected by {_hms(-found[0])}: {found[1]} of {len(starts)} "
+                f"recordings started together with a camera that has GPS")
+            for s in cams[cam]:
+                times[s] -= found[0]
+    return times
+
+
+def _hms(sec: float) -> str:
+    if abs(sec) >= 2 * 86400:
+        return f"{sec / 86400:+.0f} days"
+    h, rest = divmod(round(abs(sec)), 3600)
+    return f"{'-' if sec < 0 else '+'}{h}:{rest // 60:02d}:{rest % 60:02d}"
 
 
 # ── Clip time helpers ─────────────────────────────────────────────────────────
