@@ -416,84 +416,6 @@ class TestMusicDriven:
         assert _parse_cam_pattern("", ["helmet", "back"]) is None
         assert _parse_cam_pattern("ab", ["only"]) is None
 
-    def test_hard_no_reuse_and_slot_trim(self):
-        # Audit #14 (restored policy): two 4s slots with an 8s and a 1s clip
-        # must use BOTH clips (no reuse of the 8s one) and trim the second
-        # slot to its 1s source instead of claiming footage it doesn't have.
-        from music_driven import match_clips
-        clips = [
-            {"scene": "a-clip-001", "path": "/x/a.mp4", "duration": 8.0,
-             "score": 0.9, "motion_peak": 4.0},
-            {"scene": "b-clip-001", "path": "/x/b.mp4", "duration": 1.0,
-             "score": 0.1, "motion_peak": 0.5},
-        ]
-        sched = [{"start": 0.0, "end": 4.0, "duration": 4.0,
-                  "energy": 0.5, "n_beats": 2},
-                 {"start": 4.0, "end": 8.0, "duration": 4.0,
-                  "energy": 0.5, "n_beats": 2}]
-        edit = match_clips(sched, clips,
-                           temporal_exclusion_sec=0, adjacent_gap_sec=0)
-        scenes = sorted(e["scene"] for e in edit)
-        assert scenes == ["a-clip-001", "b-clip-001"]
-        short = next(e for e in edit if e["scene"] == "b-clip-001")
-        assert short["duration"] == pytest.approx(1.0)
-
-    def test_segment_boundary_snaps_to_downbeat(self):
-        # User-requested (2026-10-06): "major cuts" = segment (verse/chorus)
-        # transitions snap to the nearest downbeat; cuts within a segment
-        # stay on the plain beat grid. Fixed n_beats=2 sidesteps the energy
-        # percentile tiers — only the segment-boundary slot should move.
-        from music_driven import _build_schedule_segments
-        beat_times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
-        segments = [{"start": 0.0, "end": 2.0, "energy": 0.2},
-                   {"start": 2.0, "end": 10.0, "energy": 0.8}]
-        downbeat_times = [0.0, 1.8, 3.6]  # deliberately offset from the beat grid
-        sched = _build_schedule_segments(
-            beat_times, segments, 2, 2, 2, 2, downbeat_times=downbeat_times)
-        # Natural beat-grid boundary would be exactly 2.0 — must have moved.
-        boundary_slot = next(s for s in sched if s["start"] > 1.0 and s["start"] < 2.0)
-        assert boundary_slot["start"] == pytest.approx(1.8)
-        prev_slot = sched[sched.index(boundary_slot) - 1]
-        assert prev_slot["end"] == pytest.approx(1.8)   # contiguity preserved
-
-    def test_no_downbeats_leaves_grid_unsnapped(self):
-        from music_driven import _build_schedule_segments
-        beat_times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
-        segments = [{"start": 0.0, "end": 2.0, "energy": 0.2},
-                   {"start": 2.0, "end": 10.0, "energy": 0.8}]
-        sched = _build_schedule_segments(beat_times, segments, 2, 2, 2, 2)
-        boundary_slot = next(s for s in sched if s["start"] == pytest.approx(2.0))
-        assert boundary_slot is not None
-
-    def test_snap_rejected_if_it_would_empty_adjacent_slot(self):
-        # Re-audit (2026-10-06) caught this before I did: a nearest downbeat
-        # within the 2-beat-gap bound can still land too close to the
-        # PREVIOUS slot's own start, producing a near-zero/negative duration
-        # slot. 1.05 is the nearest downbeat to the 2.0 boundary (within
-        # bound) but only 0.05s after the previous slot's start (1.0) — the
-        # snap must be rejected, keeping the original 2.0 boundary.
-        from music_driven import _build_schedule_segments
-        beat_times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
-        segments = [{"start": 0.0, "end": 2.0, "energy": 0.2},
-                   {"start": 2.0, "end": 10.0, "energy": 0.8}]
-        downbeat_times = [0.0, 1.05, 3.6]
-        sched = _build_schedule_segments(
-            beat_times, segments, 2, 2, 2, 2, downbeat_times=downbeat_times)
-        boundary_slot = next(s for s in sched if s["start"] == pytest.approx(2.0))
-        assert boundary_slot is not None
-        # No slot anywhere should have a non-positive duration.
-        assert all(s["duration"] > 0 for s in sched)
-
-    def test_reuse_only_when_slots_exceed_pool(self):
-        from music_driven import match_clips
-        clips = [{"scene": "a-clip-001", "path": "/x/a.mp4", "duration": 8.0,
-                  "score": 0.9, "motion_peak": 4.0}]
-        sched = [{"start": i * 4.0, "end": i * 4.0 + 4.0, "duration": 4.0,
-                  "energy": 0.5, "n_beats": 2} for i in range(3)]
-        edit = match_clips(sched, clips,
-                           temporal_exclusion_sec=0, adjacent_gap_sec=0)
-        assert len(edit) == 3   # unavoidable rotation fills every slot
-
     def test_clip_source_strips_only_terminal_suffix(self):
         from music_driven import _clip_source
         assert _clip_source("VID_20250423_082930_00_001-clip-001") == \
@@ -501,85 +423,6 @@ class TestMusicDriven:
         assert _clip_source("GX01-scene-042") == "GX01"
         assert _clip_source("name-without-suffix") == "name-without-suffix"
 
-    # ── max_static_slot_sec hard cap (2026-10-07, "Wada music-driven" krok 3) ──
-    # The production bug: a stopped-at-roadside 360 clip (confirmed low
-    # motion_level, high CLIP score because the FRAME looks nice) won a long
-    # slot purely because the music was calm there. The cap must reject it
-    # from long slots while leaving it free to win SHORT ones, and must never
-    # punish a clip whose motion is merely unmeasured (motion_unknown) or a
-    # placeholder (motion_synthetic) rather than confirmed-static.
-
-    def _static_vs_dynamic(self):
-        return [
-            {"scene": "static-clip-001", "path": "/x/static.mp4", "duration": 8.0,
-             "score": 0.95, "motion_peak": 2.0, "motion_level": 1.0},
-            {"scene": "dynamic-clip-001", "path": "/x/dynamic.mp4", "duration": 8.0,
-             "score": 0.50, "motion_peak": 2.0, "motion_level": 20.0},
-        ]
-
-    def test_static_cap_excludes_clip_from_long_slot(self):
-        from music_driven import match_clips
-        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
-        edit = match_clips(sched, self._static_vs_dynamic(),
-                           temporal_exclusion_sec=0, adjacent_gap_sec=0,
-                           max_static_slot_sec=2.5, static_motion_field="motion_level",
-                           static_motion_threshold=5.0)
-        assert edit[0]["scene"] == "dynamic-clip-001"
-
-    def test_static_cap_off_by_default_lets_score_win(self):
-        # Without the cap, the higher-scored (but static) clip wins — this
-        # pins the pre-existing/default behaviour so the cap is opt-in.
-        from music_driven import match_clips
-        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
-        edit = match_clips(sched, self._static_vs_dynamic(),
-                           temporal_exclusion_sec=0, adjacent_gap_sec=0)
-        assert edit[0]["scene"] == "static-clip-001"
-
-    def test_static_cap_does_not_apply_to_short_slots(self):
-        from music_driven import match_clips
-        sched = [{"start": 0.0, "end": 2.0, "duration": 2.0, "energy": 0.3, "n_beats": 1}]
-        edit = match_clips(sched, self._static_vs_dynamic(),
-                           temporal_exclusion_sec=0, adjacent_gap_sec=0,
-                           max_static_slot_sec=2.5, static_motion_field="motion_level",
-                           static_motion_threshold=5.0)
-        assert edit[0]["scene"] == "static-clip-001"
-
-    def test_static_cap_exempts_motion_unknown_clips(self):
-        from music_driven import match_clips
-        clips = [
-            {"scene": "unknown-clip-001", "path": "/x/u.mp4", "duration": 8.0,
-             "score": 0.95, "motion_peak": 2.0, "motion_level": 1.0,
-             "motion_unknown": True},
-            {"scene": "dynamic-clip-001", "path": "/x/dynamic.mp4", "duration": 8.0,
-             "score": 0.50, "motion_peak": 2.0, "motion_level": 20.0},
-        ]
-        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
-        edit = match_clips(sched, clips, temporal_exclusion_sec=0, adjacent_gap_sec=0,
-                           max_static_slot_sec=2.5, static_motion_field="motion_level",
-                           static_motion_threshold=5.0)
-        assert edit[0]["scene"] == "unknown-clip-001"
-
-    def test_static_cap_relaxes_when_no_alternative_exists(self):
-        # Codex's requirement: never leave a slot empty — the cap is the
-        # LAST relaxation, not a hard failure, when nothing else is available.
-        from music_driven import match_clips
-        clips = [
-            {"scene": "static-clip-001", "path": "/x/static.mp4", "duration": 8.0,
-             "score": 0.95, "motion_peak": 2.0, "motion_level": 1.0},
-        ]
-        sched = [{"start": 0.0, "end": 6.0, "duration": 6.0, "energy": 0.3, "n_beats": 4}]
-        edit = match_clips(sched, clips, temporal_exclusion_sec=0, adjacent_gap_sec=0,
-                           max_static_slot_sec=2.5, static_motion_field="motion_level",
-                           static_motion_threshold=5.0)
-        assert len(edit) == 1 and edit[0]["scene"] == "static-clip-001"
-
-
-# ── media_probe: motion_cache_* (dry-run/render motion parity, 2026-10-07) ───
-# The "static roadside clip in a long slot" bug traced back to Build Timeline
-# (--dry-run) fabricating motion_level=0 for every clip, so the static filter
-# never had real data to act on. The fix is a shared motion_cache.json that
-# clip_scan.py/insta360_scan.py populate at extraction time and that BOTH
-# dry-run and the real render read — these pin the cache contract itself.
 
 class TestMotionCache:
     def test_fingerprint_matches_current_file_and_changes_on_write(self, tmp_path):
@@ -882,9 +725,7 @@ def _music(n=120, beat=0.5, chorus=(60, 90)):
     e = [1.0 if chorus[0] <= i < chorus[1] else 0.0 for i in range(n)]
     return {"duration": n * beat, "tempo": 60 / beat,
             "beat_times": [i * beat for i in range(n)], "downbeat_times": [],
-            "beat_energy": list(e), "onset_energy": list(e), "harm_energy": list(e),
-            "section_energy": list(e), "onset_env_perc": [], "segments": [],
-            "sr": 22050, "hop": 512}
+            "section_energy": list(e), "segments": []}
 
 
 class _Project:
@@ -892,6 +733,7 @@ class _Project:
     def __init__(self, root, monkeypatch, n=130, music=None, config=""):
         import music_driven
         self.md, self.root, self.mp = music_driven, root, monkeypatch
+        monkeypatch.setattr("edit_plan._ROUNDS", 100)
         self.auto = root / "_autoframe"
         (self.auto / "autocut").mkdir(parents=True)
         (root / "config.ini").write_text(config or "[music_driven]\ndedup_similarity = 0\n")
@@ -901,12 +743,15 @@ class _Project:
         self.durs = {s: 10.0 for s in self.rows}
         self.motion = {s: 20.0 for s in self.rows}
         self.no_file = set()
+        self.frames = {}
+        self.times, self.cams = {}, {}      # per source: start epoch, camera
+        monkeypatch.setattr("gps_index.recording_times", lambda *a, **k: dict(self.times))
         music = music or _music()
         monkeypatch.setattr(music_driven, "analyze_music", lambda _p: music)
         monkeypatch.setattr(music_driven, "_probe_clip_duration",
                             lambda p, _f: self.durs[p.stem] if p.exists() else 0.0)
 
-    def run(self, overrides=None, dry_run=True, top_percent=0.4):
+    def run(self, overrides=None, dry_run=True):
         import json
         from media_probe import motion_cache_fingerprint
         cols = ["scene", "score", "avg_brightness", "offset_sec"]
@@ -924,56 +769,47 @@ class _Project:
             cache[s] = {"mtime": mt, "size": sz, "dur": self.durs[s], "peak": 3.0,
                         "lvl": self.motion[s]}
         (self.auto / "motion_cache.json").write_text(json.dumps(cache))
+        (self.auto / "frame_scores.json").write_text(json.dumps({"key": "k", "clips": {
+            s: {"mtime": cache[s]["mtime"], "size": cache[s]["size"], "dur": self.durs[s], **v}
+            for s, v in self.frames.items()}}))
+        for src in self.times:
+            (self.root / f"{src}.mp4").write_bytes(b"x")
+        if self.cams:
+            (self.auto / "camera_sources.csv").write_text("source,camera\n" + "".join(
+                f"{s},{c}\n" for s, c in self.cams.items()))
         (self.auto / "duration_cache.json").write_text(
             json.dumps({f"{s}.mp4": d for s, d in self.durs.items()}))
         if dry_run:
-            out = self.md.assemble(self.root, Path("song.mp3"), dry_run=True,
-                                   top_percent=top_percent)
+            out = self.md.assemble(self.root, Path("song.mp3"), dry_run=True)
             return json.loads(out.read_text())["sequence"]
         got = {}
         self.mp.setattr(self.md, "render", lambda edit, *a, **k: got.update(edit=edit))
-        self.md.assemble(self.root, Path("song.mp3"), output=self.root / "o.mp4",
-                         top_percent=top_percent)
+        self.md.assemble(self.root, Path("song.mp3"), output=self.root / "o.mp4")
         return got["edit"]
 
 
-class TestIntroSyncEnergy:
-    @pytest.mark.parametrize("method", ["segments", "section"])
-    def test_chorus_starts_where_the_music_has_it(self, tmp_path, monkeypatch, method):
-        music = _music()
-        if method == "segments":
-            music["segments"] = [{"start": 0.0, "end": 60.0, "energy": 0.5}]
-        p = _Project(tmp_path, monkeypatch, music=music, config=(
-            f"[music_driven]\ndedup_similarity = 0\nbeats_method = {method}\n"
-            "beat_lock = false\n[intro_outro]\nduration = 3\n"))
-        seq = p.run()
-        # Chorus at 30 s in the track; the first clip starts at 3 s (intro card).
-        first = next(s["music_start"] for s in seq if s["energy"] > 0.5)
-        assert first + 3.0 == pytest.approx(30.0, abs=2.0)   # ≤ one slow slot
-        assert first + 3.0 >= 30.0
-
-    def test_all_per_beat_arrays_cut_together(self):
-        from music_driven import _PER_BEAT_KEYS, _drop_beats
-        beats = {k: list(range(10)) for k in _PER_BEAT_KEYS}
-        beats["harm_energy"] = None
-        out = _drop_beats(beats, 4)
-        assert out.pop("harm_energy") is None
-        assert all(v == list(range(4, 10)) for v in out.values())
+def _check_film(seq, music_ss=0.0, min_shot=3.0):
+    """Rules every film keeps: shot length, no repeats, contiguous slots."""
+    scenes = [s["scene"] for s in seq if s.get("type") != "photo"]
+    assert len(set(scenes)) == len(scenes)
+    assert min(s["duration"] for s in seq) >= min_shot - 0.02
+    for a, b in zip(seq, seq[1:]):
+        assert b["music_start"] == pytest.approx(a["music_start"] + a["duration"], abs=0.03)
 
 
 class TestManualInclude:
-    X = "S9-clip-129"      # lowest score of 130: outside the pool of 50
+    X = "S9-clip-129"      # lowest score of 130
 
     @pytest.fixture(params=[True, False], ids=["dry-run", "render"])
     def dry(self, request):
         return request.param
 
-    def _check(self, p, dry, **kw):
-        assert self.X not in {s["scene"] for s in p.run({}, dry, **kw)}
-        assert self.X in {s["scene"] for s in p.run({self.X: "include"}, dry, **kw)}
+    def _check(self, p, dry):
+        assert self.X not in {s["scene"] for s in p.run({}, dry)}
+        assert self.X in {s["scene"] for s in p.run({self.X: "include"}, dry)}
 
-    def test_pool_limit_and_top_percent(self, tmp_path, monkeypatch, dry):
-        self._check(_Project(tmp_path, monkeypatch), dry, top_percent=0.01)
+    def test_lowest_quality(self, tmp_path, monkeypatch, dry):
+        self._check(_Project(tmp_path, monkeypatch), dry)
 
     def test_brightness(self, tmp_path, monkeypatch, dry):
         p = _Project(tmp_path, monkeypatch)
@@ -999,7 +835,7 @@ class TestManualInclude:
         np.savez(str(p.auto / "scene_embeddings.npz"), names=np.array(names), embeddings=emb)
         self._check(p, dry)
 
-    def test_motion_filter_and_static_cap(self, tmp_path, monkeypatch, dry):
+    def test_motion_filter(self, tmp_path, monkeypatch, dry):
         p = _Project(tmp_path, monkeypatch)
         p.rows[self.X]["score"] = 0.9
         p.motion[self.X] = 0.1
@@ -1011,11 +847,8 @@ class TestManualInclude:
         self._check(p, dry)
 
     def test_sync_ban_spares_include_but_direct_ban_wins(self, tmp_path, monkeypatch, dry):
-        import media_probe
         p = _Project(tmp_path, monkeypatch)
-        for i in range(10):
-            (tmp_path / f"S{i}.mp4").write_bytes(b"x")
-        monkeypatch.setattr(media_probe, "creation_epoch", lambda f, _p: 1000.0)
+        p.times = {f"S{i}": 1000.0 for i in range(10)}
         other = "S0-clip-000"
         p.rows[self.X].update(score=0.9, offset_sec=p.rows[other]["offset_sec"])
         assert self.X not in {s["scene"] for s in p.run({other: "ban"}, dry)}
@@ -1031,77 +864,21 @@ class TestManualInclude:
                "gone-clip-001": "include"}, dry)
         out = capsys.readouterr().out
         assert "S1-clip-001 — clip file missing" in out
-        assert "S2-clip-002 — clip too short" in out
+        assert "S2-clip-002 — shorter than the shortest shot" in out
         assert "gone-clip-001 — no usable entry" in out
 
 
-class TestMatchIncluded:
-    def _clips(self):
-        return [{"scene": f"S{i % 5}-clip-{i:03d}", "path": "x",
-                 "duration": [3.0, 6.0, 9.0][i % 3], "score": ((i * 37) % 100) / 500,
-                 "motion_peak": 2.0, "motion_norm": ((i * 53) % 100) / 100,
-                 "motion_level": float((i * 29) % 20), "camera": "ab"[i % 2],
-                 "source_start": i * 97.0, "clip_time_norm": i / 23} for i in range(24)]
+    def test_more_includes_than_slots(self, tmp_path, monkeypatch, dry, capsys):
+        p = _Project(tmp_path, monkeypatch)
+        seq = p.run({s: "include" for s in list(p.rows)[:40]}, dry)
+        assert {s["scene"] for s in seq} <= set(list(p.rows)[:40])
+        assert capsys.readouterr().out.count("more includes than slots") == 40 - len(seq)
 
-    def _sched(self, n=12, energy=None):
-        return [{"start": i * 3.0, "end": i * 3.0 + 3, "duration": 3.0, "n_beats": 4,
-                 "energy": ((i * 41) % 100) / 100 if energy is None else energy}
-                for i in range(n)]
-
-    def _match(self, sched, clips, **kw):
-        from music_driven import match_clips
-        return match_clips(sched, clips, chron_weight=0.2, max_static_slot_sec=2.5,
-                           static_motion_threshold=5.0, **kw)
-
-    def test_no_include_matches_previous_output(self):
-        # Sequence produced by match_clips() before includes were reserved.
-        golden = [8, 5, 2, 4, 1, 10, 13, 11, 23, 22, 17, 14]
-        for kw in ({}, {"included": set()}):
-            edit = self._match(self._sched(), self._clips(), **kw)
-            assert [int(e["scene"][-3:]) for e in edit] == golden
-
-    def test_more_includes_than_slots(self, capsys):
-        clips = self._clips()
-        inc = {c["scene"] for c in clips[:8]}
-        edit = self._match(self._sched(5), clips, included=inc)
-        ranked = sorted((c for c in clips[:8]), key=lambda c: -c["score"])
-        assert {e["scene"] for e in edit} == {c["scene"] for c in ranked[:5]}
-        out = capsys.readouterr().out
-        assert all(c["scene"] in out for c in ranked[5:])
-
-    def test_includes_follow_energy(self):
-        clips = [{"scene": f"S{i}-clip-001", "path": "x", "duration": 9.0, "score": 0.1,
-                  "motion_peak": 2.0, "motion_norm": 0.5} for i in range(20)]
-        clips[0]["motion_norm"], clips[1]["motion_norm"] = 1.0, 0.0
-        sched = self._sched(10, energy=0.5)
-        sched[6]["energy"], sched[3]["energy"] = 0.95, 0.05
-        from music_driven import match_clips
-        edit = match_clips(sched, clips, included={"S0-clip-001", "S1-clip-001"})
-        assert edit[6]["scene"] == "S0-clip-001"
-        assert edit[3]["scene"] == "S1-clip-001"
-
-    def test_equal_includes_spread_over_timeline(self):
-        clips = [{"scene": f"S{i}-clip-001", "path": "x", "duration": 9.0, "score": 0.1,
-                  "motion_peak": 2.0, "motion_norm": 0.5} for i in range(40)]
-        inc = {f"S{i}-clip-001" for i in range(4)}
-        from music_driven import match_clips
-        edit = match_clips(self._sched(20, energy=0.5), clips, included=inc)
-        pos = [i for i, e in enumerate(edit) if e["scene"] in inc]
-        assert min(b - a for a, b in zip(pos, pos[1:])) >= 2
-        assert pos[0] < 8 and pos[-1] >= 12
-
-    def test_fill_respects_included_neighbour(self):
-        # Free slot before an include must not take a clip shot next to it.
-        base = {"path": "x", "duration": 9.0, "motion_peak": 2.0, "motion_norm": 0.5}
-        clips = [{**base, "scene": "A-clip-001", "score": 0.1, "source_start": 5000.0},
-                 {**base, "scene": "B-clip-001", "score": 0.9, "source_start": 5060.0},
-                 {**base, "scene": "C-clip-001", "score": 0.5, "source_start": 100.0}]
-        from music_driven import match_clips
-        sched = self._sched(2, energy=0.5)
-        sched[1]["duration"], sched[0]["duration"] = 3.0, 8.0
-        clips[0]["duration"] = 4.0        # the include only fits slot 1
-        edit = match_clips(sched, clips, included={"A-clip-001"})
-        assert [e["scene"] for e in edit] == ["C-clip-001", "A-clip-001"]
+    def test_short_include_gets_a_place_of_its_own(self, tmp_path, monkeypatch, dry):
+        p = _Project(tmp_path, monkeypatch)
+        p.durs[self.X] = 3.6
+        got = {s["scene"]: s for s in p.run({self.X: "include"}, dry)}
+        assert 3.0 <= got[self.X]["duration"] <= 3.6
 
 
 # ── gps_index.json: incremental index ────────────────────────────────────────
@@ -1190,23 +967,15 @@ class TestFilmLength:
     CARD, LEN = 3.0, 90.0
 
     @pytest.mark.parametrize("photos", [0, 3])
-    @pytest.mark.parametrize("mode", ["segments", "section", "peaks"])
     @pytest.mark.parametrize("first_beat", [0.0, 9.0])
-    def test_film_ends_with_the_music(self, tmp_path, monkeypatch, mode, photos, first_beat):
+    def test_film_ends_with_the_music(self, tmp_path, monkeypatch, photos, first_beat):
         import json
         music = _music(n=int((self.LEN - first_beat) / 0.5))
         music["duration"] = self.LEN
         music["beat_times"] = [first_beat + t for t in music["beat_times"]]
         music["segments"] = [{"start": 0.0, "end": self.LEN, "energy": 0.5}]
-        if mode == "peaks":
-            fps = 22050 / 512
-            env = [0.0] * int(self.LEN * fps)
-            for t in range(int(first_beat) + 1, int(self.LEN), 2):
-                env[int(t * fps)] = 1.0
-            music["onset_env_perc"] = env
-        cfg = "beats_auto = true" if mode == "peaks" else f"beats_method = {mode}"
         p = _Project(tmp_path, monkeypatch, music=music, config=(
-            f"[music_driven]\ndedup_similarity = 0\n{cfg}\n"
+            "[music_driven]\ndedup_similarity = 0\nbeats_auto = true\nbeats_fast = 1\n"   # old keys
             f"[intro_outro]\nduration = {self.CARD}\n"))
         paths = [tmp_path / f"p{i}.jpg" for i in range(photos)]
         for f in paths:
@@ -1219,7 +988,8 @@ class TestFilmLength:
         film = 2 * self.CARD + sum(s["duration"] for s in seq)
         rounding = 0.005 * len(seq) + 0.01
         assert film <= self.LEN - music_ss + rounding
-        assert film >= self.LEN - music_ss - 1.5 - rounding      # tail-fill threshold
+        assert film >= self.LEN - music_ss - rounding
+        _check_film(seq)
 
 
 # ── Traditional scenes: offset_sec from Scenes.csv ───────────────────────────
@@ -1577,10 +1347,10 @@ class TestMarksAcrossRuns:
 
 class TestSuggestClipParams:
     @pytest.mark.parametrize("footage,music,want", [
-        (8273, 321.4, (10, 2, 6)),
-        (16000, 321.4, (17, 3, 6)),
-        (16000, 0, (22, 4, 7)),          # no track → 240 s
-        (300, 240, (10, 2, 6)),          # lower limits
+        (8273, 321.4, (17, 3, 8)),
+        (16000, 321.4, (33, 4, 10)),
+        (16000, 0, (44, 4, 12)),          # no track → 240 s
+        (300, 240, (10, 2, 8)),          # lower limits
         (40000, 200, (60, 4, 12)),       # upper limits
     ])
     def test_formula(self, footage, music, want):
@@ -1617,7 +1387,7 @@ class TestSuggestClipParams:
         got = self._suggest(tmp_path, monkeypatch, {
             "cameras": ["a", "b", "c"], "cam_no_trim": {"c": 1, "a": 0},
             "selected_track": str(tmp_path / "song.mp3")})
-        assert got == {"total_sec": 3000, "min_gap": 10, "interval": 2, "clip_dur": 6}
+        assert got == {"total_sec": 3000, "min_gap": 10, "interval": 2, "clip_dur": 8}
 
     def test_without_configured_cameras_every_directory_is_one(self, tmp_path, monkeypatch):
         assert self._suggest(tmp_path, monkeypatch, {})["total_sec"] == 9000
@@ -1625,7 +1395,7 @@ class TestSuggestClipParams:
     def test_form_cameras_win_over_saved_ones(self, tmp_path, monkeypatch):
         saved = {"cameras": ["a"], "cam_no_trim": {"b": 1},
                  "selected_track": str(tmp_path / "song.mp3")}
-        assert self._suggest(tmp_path, monkeypatch, saved, "b,c")["min_gap"] == 15
+        assert self._suggest(tmp_path, monkeypatch, saved, "b,c")["min_gap"] == 30
         assert self._suggest(tmp_path, monkeypatch, saved, "")["total_sec"] == 3000
 
 
@@ -1636,151 +1406,448 @@ class TestLowPool:
         return json.loads((p.auto / "preview_sequence.json").read_text()).get("low_pool")
 
     def test_warns_below_two_clips_per_slot(self, tmp_path, monkeypatch, capsys):
-        p = _Project(tmp_path, monkeypatch, n=40)
-        low = self._low(p)
-        assert low["clips"] == 40 and low["slots"] > 20
+        low = self._low(_Project(tmp_path, monkeypatch, n=20))
+        assert low["clips"] == 20 and low["slots"] > 10
         assert "Lower Min gap" in capsys.readouterr().out
 
-    def test_clips_outside_the_capped_pool_count(self, tmp_path, monkeypatch):
-        # The pool stops at 2 per slot, so one static clip in it is not a shortage.
+    def test_static_clips_are_no_choice(self, tmp_path, monkeypatch):
         p = _Project(tmp_path, monkeypatch, n=300)
-        p.motion["S0-clip-000"] = 0.0
         assert self._low(p) is None
-        for s in list(p.rows)[30:]:
+        for s in list(p.rows)[20:]:
             p.motion[s] = 0.0
-        assert self._low(p) is not None
+        assert self._low(p)["clips"] == 20
+
+    def test_fewer_clips_than_slots_shorten_the_film(self, tmp_path, monkeypatch):
+        seq = _Project(tmp_path, monkeypatch, n=6).run()
+        assert len(seq) == 6
+        _check_film(seq)
 
 
-# ── Photo slots ──────────────────────────────────────────────────────────────
+# ── The plan of the film ─────────────────────────────────────────────────────
 
-def _slots(*cuts):
-    return [{"start": a, "end": b, "duration": b - a, "energy": 0.5, "n_beats": 4}
-            for a, b in zip(cuts, cuts[1:])]
+def _clip(name, camera="helmet", time=None, q=0.5, dur=10.0, **kw):
+    import numpy as np
+    t = np.arange(0.75, dur, 1.5)
+    return {"scene": name, "camera": camera, "source": name, "duration": dur, "time": time,
+            "end": None if time is None else time + dur, "q_t": t, "q": np.full(len(t), float(q)),
+            "emb": None, "static": False, "action_n": 0.5, "scenic_n": 0.5, "motion_n": 0.5,
+            "gps_n": 0.0, **kw}
 
 
-class TestPlacePhotos:
-    BEATS = [i * 0.5 for i in range(121)]
+class TestSchedule:
+    BEATS = [i * 0.5 for i in range(241)]           # 120 s, bars of 2 s
+    BARS = BEATS[::4]
 
-    def place(self, slots, n, energy=lambda a, b: 0.5, points=None, min_slot=0.8):
-        from music_driven import place_photos
-        return place_photos(slots, [f"/p/{i}.jpg" for i in range(n)],
-                            points or self.BEATS, energy, min_slot)
+    def plan(self, energy, beats=BEATS, end=120.0, min_shot=3.0, longest=99.0):
+        import edit_plan
+        loud = edit_plan.Loudness(beats, [energy(t) for t in beats])
+        return edit_plan.build_schedule(edit_plan.cut_points(beats, 0.0, end), loud,
+                                        self.BARS, min_shot, longest)
 
-    def check(self, base, out, points, gap=10.0):
-        assert out[0]["start"] == base[0]["start"] and out[-1]["end"] == base[-1]["end"]
-        kinds = [s.get("type") == "photo" for s in out]
-        assert not kinds[0] and not kinds[-1]
-        photos = [s for s in out if s.get("type") == "photo"]
-        assert all(s["start"] >= base[0]["start"] + 15 - 1e-3 for s in photos)
-        assert all(b["start"] - a["end"] >= gap - 1e-3 for a, b in zip(photos, photos[1:]))
-        old_cuts = {s["start"] for s in base}
-        for i, s in enumerate(out):
-            assert s["duration"] == pytest.approx(s["end"] - s["start"])
-            if i:
-                assert s["start"] == out[i - 1]["end"]
-            if kinds[i]:
-                assert 2.0 <= s["duration"] <= 3.5
-                assert s["start"] in points and s["end"] in points
-            else:
-                assert s["duration"] >= 0.8
-                assert s["start"] in old_cuts or kinds[i - 1]
+    def test_length_follows_the_music(self):
+        slots = self.plan(lambda t: t // 40)            # calm, middle, loud
+        by = {lv: [s["duration"] for s in slots if s["level"] == lv] for lv in ("calm", "mid", "loud")}
+        mean = {k: sum(v) / len(v) for k, v in by.items()}
+        assert 3.0 <= mean["loud"] <= 4.0 <= mean["mid"] <= 5.0 <= mean["calm"] <= 6.0
 
-    def test_calmest_place_in_every_part(self):
-        base = _slots(*range(0, 61, 2))
-        calm = (20.0, 38.0, 52.0)
-        out, skipped = self.place(
-            base, 3, lambda a, b: min(abs((a + b) / 2 - c) for c in calm))
-        self.check(base, out, self.BEATS)
-        photos = [s for s in out if s.get("type") == "photo"]
-        assert not skipped and [s["path"] for s in photos] == ["/p/0.jpg", "/p/1.jpg", "/p/2.jpg"]
-        for s, c in zip(photos, calm):
-            assert abs((s["start"] + s["end"]) / 2 - c) <= 0.5
+    @pytest.mark.parametrize("bpm", [60, 77, 128, 175])
+    def test_minimum_and_beats_come_first(self, bpm):
+        import random
+        beats = [i * 60 / bpm for i in range(int(120 * bpm / 60))]
+        rnd = random.Random(1)
+        slots = self.plan(lambda t: rnd.random(), beats=beats, end=beats[-1])
+        assert min(s["duration"] for s in slots) >= 3.0 - 1e-6
+        assert slots[0]["start"] == 0.0 and slots[-1]["end"] == beats[-1]
+        for a, b in zip(slots, slots[1:]):
+            assert a["end"] == b["start"]
+            assert min(abs(b["start"] - t) for t in beats) < 1e-6
 
-    def test_other_cuts_stay(self):
-        base = _slots(*range(0, 61, 2))
-        out, _ = self.place(base, 1, lambda a, b: abs(a - 21.0))
-        cuts = {s["start"] for s in out}
-        assert {s["start"] for s in base} - cuts == {22}      # the one under the photo
-        assert cuts - {s["start"] for s in base} == {21.0, 23.0}
+    def test_end_between_beats_and_other_minimum(self):
+        slots = self.plan(lambda t: 1.0, end=119.8, min_shot=4.0)
+        assert slots[-1]["end"] == 119.8
+        assert min(s["duration"] for s in slots) >= 4.0 - 1e-6
 
-    def test_ideal_length_when_it_fits(self):
-        out, _ = self.place(_slots(*range(0, 76, 5)), 1,
-                            points=[i * 0.5 for i in range(151)])
-        assert [s["duration"] for s in out if s.get("type") == "photo"] == [2.5]
+    def test_no_longer_than_most_clips(self):
+        assert max(s["duration"] for s in self.plan(lambda t: 0.0, longest=4.0)) <= 4.0
 
-    def test_neighbours_keep_the_minimum(self):
-        # 1.4 s slots on a 0.7 s grid: a 0.7 s remainder is below the 0.8 s minimum.
-        beats = [round(i * 0.7, 3) for i in range(41)]
-        base = _slots(*beats[::2])
-        out, skipped = self.place(base, 1, lambda a, b: a, points=beats)
-        assert not skipped
-        self.check(base, out, beats)
 
-    def test_spacing_shrinks_before_photos_are_skipped(self):
-        base = _slots(*range(0, 61, 2))
-        out, log = self.place(base, 5)                 # 9 s per photo
-        placed = [s for s in out if s.get("type") == "photo"]
-        assert len(placed) == 5 and len(log) == 1 and "spacing reduced from 10s to" in log[0]
-        gap = float(log[0].split(" to ")[1].split("s")[0])
-        assert 4 <= gap < 10
-        self.check(base, out, self.BEATS, gap)
+class TestClipQuality:
+    def rate(self, clips, frames, phone=frozenset(), share=0.5):
+        import edit_plan
+        clips = [{"scene": s, "camera": c, "duration": 9.0, "score": 0.1, "aesthetic": float("nan")}
+                 for s, c in clips]
+        self.missing = edit_plan.rate_frames(clips, frames, phone, share)
+        return {c["scene"]: c for c in clips}
 
-    def test_too_many_photos_are_skipped_by_name(self):
-        base = _slots(*range(0, 61, 2))
-        out, log = self.place(base, 20)
-        self.check(base, out, self.BEATS, 4.0)
-        placed = [s["path"] for s in out if s.get("type") == "photo"]
-        skipped = [line for line in log if "skipped" in line]
-        assert 6 <= len(placed) and len(placed) + len(skipped) == 20
-        assert all(".jpg" in line for line in skipped)
+    @staticmethod
+    def frames(clip, aes, sharp=500.0):
+        n = len(clip)
+        return {"t": [0.75 + 1.5 * i for i in range(n)], "clip": clip, "aes": aes,
+                "sharp": [sharp] * n}
 
-    def test_wide_spacing_stays_when_shrinking_does_not_help(self):
-        # No beats in the last third: that photo cannot be placed anyway.
-        base = _slots(*range(0, 61, 2))
-        out, log = self.place(base, 3, points=[p for p in self.BEATS if p < 44])
-        self.check(base, out, self.BEATS, 10.0)
-        assert len(log) == 1 and "skipped" in log[0]
+    def test_best_window_and_worst_frame(self):
+        import edit_plan
+        good_part = _clip("a")
+        good_part["q"][:] = [.1, .1, .1, .9, .9, .9, .1][:len(good_part["q"])]
+        q, ss = edit_plan.best_window(good_part, 3.0, 0.4)
+        assert q > 0.8 and 4.0 <= ss <= 6.5 and ss + 3.0 <= 10.0
+        spike, even = _clip("b", q=0.3), _clip("c", q=0.55)
+        spike["q"][3] = 1.0
+        assert edit_plan.best_window(even, 6.0, 0.4)[0] > edit_plan.best_window(spike, 6.0, 0.4)[0]
 
-    def test_peaks_mode_uses_cut_points(self):
-        cuts = (0, 1.7, 4.0, 5.1, 6.3, 9.0, 10.2, 12.9, 14.0, 16.3, 18.0, 20.7, 22.0, 24.5, 26.0)
-        base = _slots(*cuts)
-        out, _ = self.place(base, 1, points=list(cuts))
-        self.check(base, out, cuts)
-        assert any(s.get("type") == "photo" for s in out)
-        assert {s["start"] for s in out} <= set(cuts)
+    def test_cameras_are_scaled_apart(self):
+        frames = {f"{cam}{i}": self.frames([base + i * 0.01] * 6, [4 + i * 0.1] * 6)
+                  for cam, base in (("h", 0.5), ("b", 0.1)) for i in range(10)}
+        got = self.rate([(s, s[0]) for s in frames], frames)
+        assert self.missing == 0
+        for i in range(10):
+            assert got[f"h{i}"]["q"].mean() == pytest.approx(got[f"b{i}"]["q"].mean(), abs=0.02)
+        assert got["h9"]["q"].mean() > got["h0"]["q"].mean() + 0.5
 
-    def test_no_photos_no_change(self):
-        base = _slots(0, 2, 4)
-        assert self.place(base, 0) == (base, [])
+    def test_blur_costs_quality_and_phones_ignore_the_prompts(self):
+        frames = {f"p{i}": self.frames([-0.5 if i % 2 else 0.5] * 6, [4 + i * 0.1] * 6) for i in range(10)}
+        got = self.rate([(s, "phone") for s in frames], frames, {"phone"})
+        means = [got[f"p{i}"]["q"].mean() for i in range(10)]
+        assert means == sorted(means)
+        frames = {f"h{i}": self.frames([0.1 + i * 0.01] * 6, [5.0] * 6) for i in range(20)}
+        sharp = self.rate([(s, "h") for s in frames], frames)["h10"]["q"].mean()
+        frames["h10"]["sharp"] = [1.0] * 6
+        assert self.rate([(s, "h") for s in frames], frames)["h10"]["q"].mean() < sharp
 
-    @pytest.mark.parametrize("n", [130, 12])
-    @pytest.mark.parametrize("dry_run", [True, False])
-    def test_film_keeps_length_and_order(self, tmp_path, monkeypatch, dry_run, n):
+    def test_old_projects_use_one_score_and_say_so(self, tmp_path, monkeypatch, capsys):
+        _check_film(_Project(tmp_path, monkeypatch).run())
+        assert "130 of 130 clips have one score" in capsys.readouterr().out
+
+    def test_film_plays_the_best_part_of_a_clip(self, tmp_path, monkeypatch, capsys):
+        p = _Project(tmp_path, monkeypatch)
+        for s in p.rows:
+            p.frames[s] = self.frames([.1, .1, .1, .1, .5, .5], [4, 4, 4, 4, 6, 6])
+        seq = p.run()
+        assert all(s["clip_ss"] >= 3.0 for s in seq)
+        assert all(s["clip_ss"] + s["duration"] <= 10.01 for s in seq)
+        assert "have one score" not in capsys.readouterr().out
+
+
+class TestPlanFilm:
+    def slots(self, n, level="mid", dur=4.0):
+        lv = level if isinstance(level, list) else [level] * n
+        e = {"calm": 0.1, "mid": 0.5, "loud": 0.9}
+        return [{"start": i * dur, "end": (i + 1) * dur, "duration": dur, "level": x, "energy": e[x]}
+                for i, x in enumerate(lv)]
+
+    def plan(self, slots, clips, **kw):
+        import edit_plan
+        kw.setdefault("rounds", 300)
+        got = edit_plan.plan_film(slots, clips, {**edit_plan.WEIGHTS, **kw.pop("w", {})}, **kw)
+        assert len(set(got)) == len(slots)
+        return [clips[k] for k in got]
+
+    def day(self, n=120, cams=("helmet", "back"), seed=3, **kw):
+        import random
+        rnd = random.Random(seed)
+        return [_clip(f"c{i:03d}", cams[i % len(cams)], time=i * 300.0, q=rnd.random(), **kw)
+                for i in range(n)]
+
+    def test_opening_is_the_best_of_the_day_and_the_rest_in_order(self):
+        clips = self.day()
+        film = self.plan(self.slots(24), clips)
+        q = [c["q"][0] for c in film]
+        top = sorted((c["q"][0] for c in clips), reverse=True)
+        assert min(q[:4]) >= top[12]
+        assert {c["camera"] for c in film[:4]} == {"helmet", "back"}
+        opening = sorted(c["time"] for c in film[:4])
+        assert min(b - a for a, b in zip(opening, opening[1:])) >= 300
+        times = [c["time"] for c in film[4:]]
+        back = [a - b for a, b in zip(times, times[1:])]
+        assert max(back[:-3]) <= 1800 and max(back) <= 3600 + 600
+        assert times[-1] - times[0] > 0.6 * 120 * 300
+
+    def test_loudest_and_last_shots_get_the_best(self):
+        levels = ["mid"] * 6 + ["loud"] * 6 + ["mid"] * 12
+        film = self.plan(self.slots(24, levels), self.day())
+        q = [float(c["q"][0]) for c in film]
+        mid = q[4:6] + q[12:21]
+        assert sum(q[6:12]) / 6 > sum(mid) / len(mid)
+        assert sum(q[-3:]) / 3 > sum(mid) / len(mid)
+
+    def test_calm_music_gets_views(self):
+        clips = [_clip(f"c{i}", "ab"[i // 2 % 2], q=0.5, scenic_n=float(i % 2), action_n=float(1 - i % 2),
+                       motion_n=float(1 - i % 2)) for i in range(40)]
+        levels = ["calm"] * 6 + ["loud"] * 6
+        film = self.plan(self.slots(12, levels), clips)
+        assert all(c["scenic_n"] == 1 for c in film[:6]) and all(c["action_n"] == 1 for c in film[6:])
+
+    @pytest.mark.parametrize("limit", [1, 2])
+    def test_cameras_take_turns(self, limit):
+        clips = self.day()
+        for c in clips:                                # one camera is much better
+            c["q"] = c["q"] * 0.3 + (0.7 if c["camera"] == "helmet" else 0.0)
+        cams = [c["camera"] for c in self.plan(self.slots(24), clips, max_cam_run=limit)]
+        assert all(len(set(cams[i:i + limit + 1])) > 1 for i in range(24 - limit))
+
+    def test_camera_alone_in_the_afternoon_may_go_on(self):
+        clips = [_clip(f"{c}{i}", c, time=i * 300.0 + d, q=0.5) for c, d, n in
+                 (("helmet", 0, 40), ("back", 100, 120)) for i in range(n)]
+        for pattern in (None, ["helmet", "back"]):
+            film = self.plan(self.slots(24), clips, cam_pattern=pattern)
+            assert film[-1]["time"] > 0.75 * 120 * 300
+            both = [c["camera"] for c in film[4:] if c["time"] < 40 * 300 - 1800]
+            assert all(len(set(both[i:i + 3])) > 1 for i in range(len(both) - 2))
+
+    def test_same_moment_only_once(self):
+        clips = [_clip(f"{cam}{i}", cam, time=i * 600.0 + d, q=1.0 if i < 8 else 0.4)
+                 for i in range(20) for cam, d in (("helmet", 0.0), ("back", 5.0))]
+        times = sorted(c["time"] for c in self.plan(self.slots(12), clips))
+        assert min(b - a for a, b in zip(times, times[1:])) >= 15
+
+    def test_late_photo_does_not_drag_the_film_to_the_night(self):
+        clips = self.day() + [{**_clip("photo", None, time=60 * 3600.0), "reserved": True}]
+        slots = self.slots(24)
+        plain = self.plan([dict(s) for s in slots], clips)
+        slots[20]["fixed"] = len(clips) - 1
+        film = self.plan(slots, clips)
+        assert film[20]["scene"] == "photo"
+        q = lambda f: sum(float(c["q"][0]) for c in f[-3:]) / 3
+        assert q(film) > q(plain) - 0.1
+
+    def test_neighbours_do_not_look_alike(self):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        looks = rng.normal(size=(3, 32))
+        clips = [_clip(f"c{i}", "ab"[i % 2], q=0.5, emb=looks[i % 3] + 0.05 * rng.normal(size=32), kind=i % 3)
+                 for i in range(60)]
+        kinds = [c["kind"] for c in self.plan(self.slots(12), clips)]
+        assert all(a != b for a, b in zip(kinds, kinds[1:]))
+
+    def test_static_only_when_nothing_else(self):
+        clips = [_clip(f"c{i}", q=1.0, static=True) for i in range(8)] + [
+                 _clip(f"d{i}", q=0.1) for i in range(8)]
+        assert not any(c["static"] for c in self.plan(self.slots(8), clips))
+        assert sum(c["static"] for c in self.plan(self.slots(10), clips)) == 2
+
+    def test_includes_always_play_and_unmeasured_is_not_static(self, tmp_path, monkeypatch):
+        clips = self.day(60)
+        worst = sorted(clips, key=lambda c: c["q"][0])[:5]
+        for c in worst:
+            c["static"] = True
+        names = {c["scene"] for c in worst}
+        assert names <= {c["scene"] for c in self.plan(self.slots(12), clips, included=names)}
+        p = _Project(tmp_path, monkeypatch, n=40)
+        p.motion = {s: float("nan") for s in p.rows}
+        p.run()
+
+    def test_same_input_same_film_within_the_time_limit(self):
+        import time
+        clips, slots = self.day(900), self.slots(60)
+        t0 = time.time()
+        first = self.plan(slots, clips, rounds=1500)
+        assert time.time() - t0 < 30
+        assert [c["scene"] for c in first] == [c["scene"] for c in self.plan(slots, clips, rounds=1500)]
+
+
+class TestPlaces:
+    """Photos, phone clips and short includes."""
+    BEATS = [i * 0.5 for i in range(401)]           # 200 s
+
+    def place(self, events, energy=lambda t: 0.5):
+        import edit_plan
+        got, self.log = edit_plan.place_events(
+            events, self.BEATS, edit_plan.Loudness(self.BEATS, [energy(t) for t in self.BEATS]), 3.0)
+        return got
+
+    @staticmethod
+    def event(kind, want, score=0.5, radius=10.0, name=None):
+        lo, ideal, hi = (3.0, 3.5, 4.5) if kind == "photo" else (3.0, 4.0, 5.0)
+        return {"kind": kind, "name": name or f"{kind}{want}", "want": want, "radius": radius,
+                "calm": 1.0, "lo": lo, "ideal": ideal, "hi": hi, "score": score}
+
+    def check(self, got, gap):
+        assert got[0]["start"] >= 15 and got[-1]["end"] <= 190
+        for e in got:
+            assert e["start"] in self.BEATS and e["lo"] <= e["end"] - e["start"] <= e["hi"]
+        assert all(b["start"] - a["end"] >= gap - 1e-6 for a, b in zip(got, got[1:]))
+
+    def test_near_their_time_in_the_calmest_place(self):
+        got = self.place([self.event("photo", 100, radius=15), self.event("phone", 40)],
+                         lambda t: 0.0 if 106 <= t < 111 else 1.0)
+        self.check(got, 10)
+        assert [e["kind"] for e in got] == ["phone", "photo"]
+        assert 106 <= got[1]["start"] and got[1]["end"] <= 111
+        assert abs(got[0]["start"] - 40) <= 12 and not self.log
+
+    def test_spacing_shrinks_first_then_the_worst_phone_goes(self):
+        photos = [self.event("photo", 15 + 175 / 12 * (i + .5)) for i in range(12)]
+        got = self.place(photos + [self.event("phone", 60 + i, score=i / 10) for i in range(4)])
+        assert len(got) == 16 and "spacing reduced" in self.log[0]
+        self.check(got, 4)
+        got = self.place(photos + [self.event("phone", 60 + i * 5, score=(i * 7 % 13) / 13, name=f"p{i}")
+                                   for i in range(13)])
+        self.check(got, 4)
+        left = [e["score"] for e in got if e["kind"] == "phone"]
+        gone = len(photos) + 13 - len(got)
+        assert sum(e["kind"] == "photo" for e in got) == 12 and gone > 0
+        assert min(left) >= gone / 13 - 1e-6
+        assert sum("Phone skipped" in x for x in self.log) == gone
+
+    def test_same_place_keeps_the_order_of_the_day(self):
+        got = self.place([{**self.event(k, 15), "time": t} for k, t in
+                          (("photo", 100), ("photo", 300), ("phone", 200))])
+        assert [e["time"] for e in got] == [100, 200, 300]
+
+    def test_day_position(self):
+        import edit_plan
+        at = edit_plan.day_position([0.0, 100.0, 200.0, 300.0, 1000.0])
+        assert at(-50) <= at(100) < at(250) < at(5000) and 0 <= at(-50) and at(5000) <= 1
+
+    def film(self, tmp_path, monkeypatch, cams, photos=()):
         import json
-        p = _Project(tmp_path, monkeypatch, n=n)
-        plain = p.run(dry_run=dry_run, top_percent=1.0)
-        paths = [tmp_path / f"p{i}.jpg" for i in range(4)]
-        for f in paths:
+        p = _Project(tmp_path, monkeypatch, n=200, music=_music(n=400), config=(
+            "[music_driven]\ndedup_similarity = 0\n[intro_outro]\nduration = 3\n"))
+        p.cams = {f"S{i}": cams[i % len(cams)] for i in range(10)}
+        p.times = {f"S{i}": 1.79e9 + i * 3600 for i in range(10)}
+        for i, s in enumerate(p.rows):
+            p.rows[s]["offset_sec"] = (i // 10) * 60
+            if p.cams[s[:2]] == "phone":
+                p.rows[s]["score"] = -0.1                 # the prompts are about riding
+                p.durs[s] = 5.0
+        files = []
+        for name, t in photos:
+            f = tmp_path / name
             f.write_bytes(b"x")
-        (p.auto / "photo_selection.json").write_text(
-            json.dumps({"photos": [str(f) for f in paths]}))
-        seq = p.run(dry_run=dry_run, top_percent=1.0)
-        photos = [s for s in seq if s.get("type") == "photo"]
-        got = [s["path"] for s in photos]
-        assert got and got == [str(f) for f in paths if str(f) in got]
-        if n == 130:
-            assert len(got) == 4
-        assert not {seq[0].get("type"), seq[-1].get("type")} & {"photo"}
-        clips = [s["scene"] for s in seq if s.get("type") != "photo"]
-        assert len(clips) == len(set(clips))
-        t = 0.0
-        for s in seq:
-            assert s["music_start"] == pytest.approx(t, abs=0.1)
-            t += s["duration"]
-        if n == 130:
-            assert t == pytest.approx(sum(s["duration"] for s in plain), abs=0.2)
-        else:                                  # too few clips: shorter film, no reuse
-            assert len(clips) <= n
+            files.append((str(f), t))
+        monkeypatch.setattr("media_probe.photo_epoch", lambda f: dict(files)[str(f)])
+        (p.auto / "photo_selection.json").write_text(json.dumps({"photos": [f for f, _ in files]}))
+        self.p = p
+        return p.run()
+
+    def test_phones_have_places_in_the_day(self, tmp_path, monkeypatch, capsys):
+        seq = self.film(tmp_path, monkeypatch, ["helmet", "back", "phone"],
+                        [("late.jpg", 1.79e9 + 8.2 * 3600), ("early.jpg", 1.79e9 + 3600), ("none.jpg", None)])
+        _check_film(seq)
+        phones = [s for s in seq if s.get("camera") == "phone"]
+        assert len(phones) == 3 and len({s["scene"][:2] for s in phones}) == 3     # S2, S5, S8
+        assert [s["scene"][:2] for s in phones] == ["S2", "S5", "S8"]
+        shots = [s["frame_path"].rsplit("/")[-1] for s in seq if s.get("type") == "photo"]
+        assert len(shots) == 3 and shots.index("early.jpg") < shots.index("late.jpg")
+        out = capsys.readouterr().out
+        assert "phone=3" in out and "Shot at:" in out and "Quality" in out
+
+    def test_phone_ban_holds(self, tmp_path, monkeypatch):
+        self.film(tmp_path, monkeypatch, ["helmet", "back", "phone"])
+        bans = {s: "ban" for s in self.p.rows if self.p.cams[s[:2]] == "phone"}
+        assert not any(s.get("camera") == "phone" for s in self.p.run(bans))
+
+    def test_phone_alone_is_an_ordinary_camera(self, tmp_path, monkeypatch):
+        with pytest.raises(RuntimeError, match="No usable clips"):
+            self.film(tmp_path, monkeypatch, ["phone"])              # negative scores count again
+        for s in self.p.rows:
+            self.p.rows[s]["score"], self.p.durs[s] = 0.3, 10.0
+        seq = self.p.run()
+        assert len(seq) > 20
+        _check_film(seq)
+
+    def test_photo_time_needs_a_time_zone(self, tmp_path):
+        from PIL import Image
+        from media_probe import photo_epoch, parse_creation_time
+        for name, tags in (("a.jpg", {0x9003: "2026:06:22 14:30:00", 0x9011: "+02:00"}),
+                           ("b.jpg", {0x9003: "2026:06:22 14:30:00"}), ("c.jpg", {})):
+            exif = Image.Exif()
+            exif.get_ifd(0x8769).update(tags)
+            Image.new("RGB", (8, 8)).save(tmp_path / name, exif=exif)
+        assert photo_epoch(tmp_path / "a.jpg") == parse_creation_time("2026-06-22T12:30:00Z")
+        assert photo_epoch(tmp_path / "b.jpg") is None and photo_epoch(tmp_path / "c.jpg") is None
+
+
+# ── When recordings really began ─────────────────────────────────────────────
+
+class TestRecordingTimes:
+    T0 = 1.79e9
+
+    def run(self, monkeypatch, tmp_path, cams, gps, offsets=None):
+        """cams: camera → [(name, clock epoch, seconds)]; gps: name → true start"""
+        import gps_index
+        info = {}
+        for cam, files in cams.items():
+            (tmp_path / cam).mkdir()
+            for name, created, dur in files:
+                (tmp_path / cam / f"{name}.mp4").write_bytes(b"x")
+                info[name] = {"created": created, "duration": dur}
+        monkeypatch.setattr(gps_index, "_probe_times", lambda f, _p: info[f.stem])
+        monkeypatch.setattr(gps_index, "build_gps_index",
+                            lambda *a, **k: {n: {"start": t, "track": []} for n, t in gps.items()})
+        self.log = []
+        return gps_index.recording_times(tmp_path, {}, offsets, log=self.log.append)
+
+    def rides(self, wrong, seed=1, n=8):
+        import random
+        rnd = random.Random(seed)
+        starts = [self.T0 + i * 2400 + rnd.uniform(0, 1500) for i in range(n)]
+        return ([(f"h{i}", t - 8 * 365 * 86400, 300.0) for i, t in enumerate(starts)],
+                [(f"b{i}", t + wrong + rnd.uniform(0, 2), 300.0) for i, t in enumerate(starts)],
+                {f"h{i}": t for i, t in enumerate(starts)})
+
+    def test_gps_time_and_camera_error_for_the_rest(self, monkeypatch, tmp_path):
+        helmet, _, gps = self.rides(0)
+        lost = gps.pop("h3")
+        got = self.run(monkeypatch, tmp_path, {"helmet": helmet}, gps)
+        assert got["h0"] == gps["h0"] and got["h3"] == pytest.approx(lost, abs=1)
+
+    def test_manual_offset_wins_and_is_applied_once(self, monkeypatch, tmp_path):
+        helmet, back, gps = self.rides(513)
+        got = self.run(monkeypatch, tmp_path, {"helmet": helmet, "back": back}, gps,
+                       {"helmet": 100.0, "Back": -513.0})
+        assert got["h0"] == helmet[0][1] + 100 and got["b0"] == back[0][1] - 513
+
+    @pytest.mark.parametrize("wrong", [513.0, 7200.0])
+    def test_clear_match_corrects_a_camera_without_gps(self, monkeypatch, tmp_path, wrong):
+        helmet, back, gps = self.rides(wrong)
+        got = self.run(monkeypatch, tmp_path, {"helmet": helmet, "back": back}, gps)
+        assert all(abs(got[f"b{i}"] - got[f"h{i}"]) < 3 for i in range(8))
+        assert "8 of 8" in self.log[-1]
+
+    def test_unclear_match_is_only_logged(self, monkeypatch, tmp_path):
+        helmet, _, gps = self.rides(0)
+        _, other, _ = self.rides(0, seed=9)
+        got = self.run(monkeypatch, tmp_path, {"helmet": helmet, "phone": other}, gps)
+        assert all(got[n] == t for n, t, _ in other) and "no clear match" in self.log[-1]
+
+
+# ── Frame scores: only new and changed clips ─────────────────────────────────
+
+class TestFrameScores:
+    def test_cache(self, clip_scan, tmp_path, monkeypatch, capsys):
+        import json
+        cut = tmp_path / "autocut"
+        cut.mkdir()
+        for n in ("A-clip-000", "B-clip-000", "P-photo-001"):
+            (cut / f"{n}.mp4").write_bytes(b"1")
+        seen = []
+        monkeypatch.setattr(clip_scan, "AUTO_DIR", tmp_path)
+        monkeypatch.setattr(clip_scan, "_probe_duration", lambda f: 6.0)
+        monkeypatch.setattr(clip_scan, "_score_frames", lambda ps: seen.extend(ps) or [0.2] * len(ps))
+        monkeypatch.setattr(clip_scan, "_aesthetic_scores", lambda ps, e=None: [5.0] * len(ps))
+        monkeypatch.setattr(clip_scan, "_release_model", lambda: None)
+        monkeypatch.setattr(clip_scan, "_write_motion_cache", lambda *a, **k: None)
+        monkeypatch.setattr(clip_scan, "_active_scan_model", clip_scan._SCAN_MODEL)
+        def ffmpeg(cmd, **_):
+            for i in range(1, 5):
+                Path(cmd[-1] % i).write_bytes(b"x")
+        monkeypatch.setattr(clip_scan.subprocess, "run", ffmpeg)
+        monkeypatch.setattr(clip_scan, "_sharpness", lambda p: 100.0)
+        def run():
+            seen.clear()
+            clip_scan._score_clip_frames()
+            return json.loads((tmp_path / "frame_scores.json").read_text())["clips"]
+        got = run()
+        assert set(got) == {"A-clip-000", "B-clip-000"} and len(seen) == 8
+        assert got["A-clip-000"]["t"] == [0.75, 2.25, 3.75, 5.25] and got["A-clip-000"]["dur"] == 6.0
+        assert run() == got and not seen
+        (cut / "B-clip-000.mp4").write_bytes(b"22")
+        run()
+        assert len(seen) == 4
+        monkeypatch.setattr(clip_scan, "PROMPTS_HASH", "other")
+        run()
+        assert len(seen) == 8
 
 
 # ── Chronology ───────────────────────────────────────────────────────────────
@@ -1807,30 +1874,15 @@ class TestChronology:
         assert main_session({"a": 0, "b": 10, "x": 90 * day, "y": 90 * day + 5}, dur) == {"x", "y"}
 
     def test_outlier_has_no_place_on_the_time_axis(self, tmp_path, monkeypatch, capsys):
-        import media_probe
-        import music_driven
-        cap = {}
-        real = music_driven.match_clips
-        def spy(schedule, clips, **kw):
-            cap.update(clips=clips, **kw)
-            return real(schedule, clips, **kw)
-        monkeypatch.setattr(music_driven, "match_clips", spy)
-        p = _Project(tmp_path, monkeypatch)
-        starts = {f"S{i}": 1.79e9 + i * 600 for i in range(10)}
-        starts["S9"] += 60 * self.DAY
-        (tmp_path / "cam").mkdir()
-        for s in starts:
-            (tmp_path / "cam" / f"{s}.mov").write_bytes(b"x")
-        monkeypatch.setattr(media_probe, "creation_epoch", lambda f, _p: starts[f.stem])
+        p = _Project(tmp_path, monkeypatch, n=20)
+        p.times = {f"S{i}": 1.79e9 + i * 600 for i in range(10)}
+        p.times["S9"] += 60 * self.DAY
+        for s in p.rows:                              # S9 is by far the best
+            p.rows[s]["score"] = 0.9 if s.startswith("S9") else 0.5
         seq = p.run()
-        norm = {c["scene"]: c["clip_time_norm"] for c in cap["clips"]}
-        out = {k: v for k, v in norm.items() if k.startswith("S9")}
-        rest = [v for k, v in norm.items() if k not in out]
-        assert out and set(out.values()) == {None}
-        assert min(rest) == 0.0 and max(rest) == 1.0
-        assert cap["adjacent_gap_sec"] == pytest.approx(720)     # 600 s × 1.2
-        assert any(s["scene"].startswith("S9") for s in seq)
-        assert "S9.mov" in capsys.readouterr().out
+        norm = {s["scene"][:2]: s["clip_time_norm"] for s in seq}
+        assert norm.pop("S9") is None and None not in norm.values()
+        assert "S9.mp4" in capsys.readouterr().out
 
 
 # ── One Build Timeline per project ───────────────────────────────────────────
@@ -2050,48 +2102,48 @@ class TestMusicEnd:
 
     def test_track_without_silence_is_unchanged(self, monkeypatch):
         got, end = self.end(monkeypatch, "plays to the end", beats=[86.5, 87.2])
-        assert got == (90.0, 90.0, 90.0) and end == (87.0, False)
+        assert got == (90.0, 90.0, 90.0) and end == 87.0
 
     def test_silence_after_a_sudden_stop(self, monkeypatch):
-        (fade, audible, _), (end, moved) = self.end(monkeypatch, "silence")
+        (fade, audible, _), end = self.end(monkeypatch, "silence")
         assert audible == pytest.approx(80, abs=0.2) and audible - fade < 1
-        assert end == pytest.approx(77, abs=0.2) and moved       # the card fits before it
+        assert end == pytest.approx(77, abs=0.2)       # the card fits before it
 
     def test_fade_carries_the_end_card(self, monkeypatch):
-        (fade, audible, _), (end, _) = self.end(monkeypatch, "fade")
+        (fade, audible, _), end = self.end(monkeypatch, "fade")
         assert fade == pytest.approx(80.3, abs=0.6)
         assert audible == pytest.approx(85, abs=0.3)
         assert end == fade
 
     def test_long_fade_shortens_the_film_by_8_s_at_most(self, monkeypatch):
-        (fade, audible, _), (end, _) = self.end(monkeypatch, "long fade")
+        (fade, audible, _), end = self.end(monkeypatch, "long fade")
         assert audible == pytest.approx(80, abs=1.0)
         assert audible - fade == pytest.approx(8, abs=0.11) and end == fade
 
     def test_quiet_ending_is_not_a_fade(self, monkeypatch):
-        (fade, audible, _), (end, _) = self.end(monkeypatch, "quiet ending")
+        (fade, audible, _), end = self.end(monkeypatch, "quiet ending")
         assert audible == pytest.approx(87, abs=0.2) and audible - fade < 1
         assert end == pytest.approx(84, abs=0.2)
 
     def test_without_cards_the_film_ends_with_the_sound(self, monkeypatch):
         for case in ("fade", "silence", "quiet ending"):
-            (_, audible, _), (end, _) = self.end(monkeypatch, case, card=0.0, beats=range(90))
+            (_, audible, _), end = self.end(monkeypatch, case, card=0.0, beats=range(90))
             assert end == audible
 
     def test_beat_within_a_second_is_used(self, monkeypatch):
         (fade, audible, _), _ = self.end(monkeypatch, "fade")
-        assert self.end(monkeypatch, "fade", beats=[fade - 5, fade - 0.8])[1][0] == fade - 0.8
-        assert self.end(monkeypatch, "fade", beats=[fade - 1.2])[1][0] == fade
+        assert self.end(monkeypatch, "fade", beats=[fade - 5, fade - 0.8])[1] == fade - 0.8
+        assert self.end(monkeypatch, "fade", beats=[fade - 1.2])[1] == fade
         # Never so late that the card would outlast the music.
-        latest = self.end(monkeypatch, "silence")[1][0]
-        assert self.end(monkeypatch, "silence", beats=[latest + 0.2, latest - 0.9])[1][0] == latest - 0.9
+        latest = self.end(monkeypatch, "silence")[1]
+        assert self.end(monkeypatch, "silence", beats=[latest + 0.2, latest - 0.9])[1] == latest - 0.9
 
     def test_unmeasurable_track_uses_the_file_length(self, monkeypatch, capsys):
         import music_driven
         self.track(monkeypatch, None)
-        assert music_driven.last_shot_end(Path("x"), 90.0, 3.0, []) == (87.0, False)
+        assert music_driven.last_shot_end(Path("x"), 90.0, 3.0, []) == 87.0
         self.track(monkeypatch, [(90, -120, -120)])
-        assert music_driven.last_shot_end(Path("x"), 90.0, 3.0, []) == (87.0, False)
+        assert music_driven.last_shot_end(Path("x"), 90.0, 3.0, []) == 87.0
         assert capsys.readouterr().out.count("could not be measured") == 2
 
     def project(self, tmp_path, monkeypatch, case, extra=""):
