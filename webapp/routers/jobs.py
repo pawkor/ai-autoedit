@@ -88,11 +88,6 @@ _JOB_CONFIG_MAP = {
     "clip_scan_clip_dur":  ("clip_scan", "clip_dur_sec"),
     "clip_scan_min_gap":   ("clip_scan", "min_gap_sec"),
     "ui_timeline_method":  ("music_driven", "ui_timeline_method"),
-    "beats_auto":          ("music_driven", "beats_auto"),
-    "beats_method":        ("music_driven", "beats_method"),
-    "beats_fast":          ("music_driven", "beats_fast"),
-    "beats_mid":           ("music_driven", "beats_mid"),
-    "beats_slow":          ("music_driven", "beats_slow"),
     "adjacent_time_gap_sec": ("music_driven", "adjacent_time_gap_sec"),
     "chron_weight":          ("music_driven", "chron_weight"),
     "dedup_similarity":      ("music_driven", "dedup_similarity"),
@@ -183,14 +178,13 @@ def read_job_config(work_dir: Path) -> dict:
                 raw = cp.get(section, key)
                 if not raw.strip():
                     continue
-                if field in ("no_intro", "no_music", "clip_first", "beats_auto"):
+                if field in ("no_intro", "no_music", "clip_first"):
                     result[field] = raw.strip().lower() in ("true", "1", "yes")
                 elif field == "sd_min_scene":
                     v = float(raw.rstrip('s').strip())
                     result[field] = f"{int(v) if v == int(v) else v}s"
                 elif field in ("threshold", "max_scene", "per_file", "target_minutes", "sd_threshold",
                                "clip_scan_interval", "clip_scan_clip_dur", "clip_scan_min_gap",
-                               "beats_fast", "beats_mid", "beats_slow",
                                "adjacent_time_gap_sec",
                                "gps_weight", "gps_altitude_threshold_m"):
                     try:
@@ -1292,8 +1286,6 @@ async def _preview_sequence_inner(job_id: str):
             cmd += ["--music", music_path_str]
         else:
             cmd += ["--music-dir", music_path_str]
-    top_pct = float(job.params.get("md_top_percent", 0.40))
-    cmd += ["--top-percent", str(top_pct)]
 
     _build_lines: list[str] = []
     proc = None
@@ -2111,11 +2103,6 @@ async def render_music_driven(job_id: str, data: dict = Body(default={})):
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(404)
-    # Update beats-per-shot if sent from UI
-    for _bk in ("beats_fast", "beats_mid", "beats_slow"):
-        if data.get(_bk) is not None:
-            job.params[_bk] = int(data[_bk])
-    job.save()
 
     # Resolve music file: explicit → pinned track → music_files param → auto-pick from music_dir
     music_path_str = data.get("music_file") or job.selected_track or ""
@@ -2161,7 +2148,7 @@ async def render_music_driven(job_id: str, data: dict = Body(default={})):
             await job.broadcast({"type": "status", "status": "running", "phase": "music-driven"})
             try:
                 # Flush in-memory params to config.ini so music_driven.py sees
-                # the latest cam_pattern / beats_* / gps_weight even when the
+                # the latest cam_pattern / gps_weight even when the
                 # frontend PUT /api/job-config was still in-flight at render time.
                 save_job_config(Path(job.params["work_dir"]), job.params)
 
@@ -2197,8 +2184,6 @@ async def render_music_driven(job_id: str, data: dict = Body(default={})):
                         cmd += ["--music", music_path_str]
                     else:
                         cmd += ["--music-dir", music_path_str]
-                top_pct = float(job.params.get("md_top_percent", 0.40))
-                cmd += ["--top-percent", str(top_pct)]
                 if _use_saved:
                     cmd += ["--use-saved-sequence"]
 
@@ -2461,7 +2446,7 @@ async def patch_job_params(job_id: str, data: dict = Body(...)):
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(404)
-    allowed = {"threshold", "max_scene", "per_file", "music_dir", "min_gap_sec", "music_files", "selected_track", "manual_timeline", "manual_overrides", "cam_pattern", "beats_auto", "beats_method", "shorts_text", "shorts_multicam", "shorts_beat_sync", "shorts_best", "shorts_duration", "shorts_music_dir", "shorts_music_dirs", "selected_photos", "cameras", "cam_offsets", "cam_crop_16x9", "cam_no_trim", "cc_brightness", "cc_gamma", "cc_contrast", "cc_saturation", "cc_temperature"}
+    allowed = {"threshold", "max_scene", "per_file", "music_dir", "min_gap_sec", "music_files", "selected_track", "manual_timeline", "manual_overrides", "cam_pattern", "shorts_text", "shorts_multicam", "shorts_beat_sync", "shorts_best", "shorts_duration", "shorts_music_dir", "shorts_music_dirs", "selected_photos", "cameras", "cam_offsets", "cam_crop_16x9", "cam_no_trim", "cc_brightness", "cc_gamma", "cc_contrast", "cc_saturation", "cc_temperature"}
     for k, v in data.items():
         if k in allowed:
             job.params[k] = v
@@ -3224,14 +3209,14 @@ async def get_photos(job_id: str):
 
 
 def _clip_params(footage_sec: float, music_sec: float) -> dict:
-    """Scan parameters that give about 6 clips per ~2 s slot of the track,
-    because the filters leave far fewer."""
-    slots = (music_sec or 240.0) / 2
+    """Scan parameters that give about 6 clips per shot of the film (4 s on
+    average), because the filters leave far fewer."""
+    slots = (music_sec or 240.0) / 4
     def whole(x: float, lo: int, hi: int) -> int:
         return min(hi, max(lo, int(x + 0.5)))
     min_gap = whole(footage_sec / (6 * slots), 10, 60)
     return {"min_gap": min_gap, "interval": whole(min_gap / 6, 2, 4),
-            "clip_dur": whole(min_gap * 0.3, 6, 12)}
+            "clip_dur": whole(min_gap * 0.3, 8, 12)}
 
 
 async def _suggest_clip_params(work_dir: Path, params: dict) -> dict:

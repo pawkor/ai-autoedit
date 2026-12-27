@@ -66,7 +66,7 @@ The **⚙ Advanced** button opens a modal with detection parameters.
 | Interval (s) | `3` | Sekundy między próbkowanymi klatkami |
 | Clip dur (s) | `8` | Długość wycinanego klipu |
 | Min gap (s) | `30` | Min. odstęp między klipami |
-| ↻ Auto | — | Oblicza Interval / Clip dur / Min gap na podstawie długości nagrań (kamera z największym materiałem) i wybranego utworu, tak żeby na slot przypadało ok. 6 klipów przed filtrami. Kliknij po wyborze katalogu lub użyj auto-wypełnienia przy nowym projekcie. |
+| ↻ Auto | — | Oblicza Interval / Clip dur / Min gap na podstawie długości nagrań (kamera z największym materiałem) i wybranego utworu, tak żeby na ujęcie (średnio 4 s) przypadało ok. 6 klipów przed filtrami. Clip dur to co najmniej 8 s. Kliknij po wyborze katalogu lub użyj auto-wypełnienia przy nowym projekcie. |
 | Score all cameras | `on` (auto) | Scoruje klatki ze wszystkich kamer → `scene_scores_allcam.csv`. Wymagane dla music-driven multicam. Automatycznie włączane przy zaznaczeniu CLIP-first. |
 
 **Auto-wypełnienie przy nowym projekcie** — po wpisaniu katalogu parametry CLIP-first są automatycznie obliczane z łącznej długości nagrań. Dla 2 kamer domyślnie wpisywany jest wzorzec `abab`.
@@ -130,14 +130,14 @@ Scenes with fast cornering get higher priority. Requires `exiftool` in the conta
 
 ### Camera cut pattern *(Music-driven)*
 
-Pole **Camera pattern** (np. `ab`, `aabaab`, `aabb`) steruje kolejnością kamer w music-driven render. Litery `a` i `b` odpowiadają Cam A i Cam B z sekcji Camera configuration powyżej. Puste = automatyczne przeplatanie na podstawie score (a/b wybierane per slot najlepszym dostępnym klipem).
+Pole **Camera pattern** (np. `ab`, `aabaab`, `aabb`) steruje kolejnością kamer w music-driven render. Litery `a` i `b` odpowiadają Cam A i Cam B z sekcji Camera configuration powyżej. Puste = automatyczne przeplatanie. Zawsze najwyżej 2 ujęcia z jednej kamery pod rząd.
 
 Przykłady:
 - `ab` — naprzemiennie 1:1
 - `aabaab` — dwa ujęcia Cam A, jedno Cam B, powtarzane
 - `aabb` — pary po dwa
 
-The **Camera pattern** field (e.g. `ab`, `aabaab`, `aabb`) controls camera order in music-driven render. Letters `a` and `b` correspond to Cam A and Cam B from the Camera configuration section above. Empty = automatic score-driven alternation (best available clip per slot, no forced camera order).
+The **Camera pattern** field (e.g. `ab`, `aabaab`, `aabb`) controls camera order in music-driven render. Letters `a` and `b` correspond to Cam A and Cam B from the Camera configuration section above. Empty = automatic. Never more than 2 shots in a row from one camera.
 
 Examples:
 - `ab` — strict 1:1 alternation

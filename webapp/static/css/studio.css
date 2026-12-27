@@ -579,14 +579,10 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
   .m-rf { flex-wrap: wrap; }
   .m-rf-name { flex-basis: 100%; }
 
-  /* Settings rows (e.g. Beats/shot: method select + fast/mid/slow inputs +
-     adjacent-gap, ~445px required — Codex audit finding #3) never fit the
-     345-384px mobile body. Wrap the label onto its own line, let the rest
-     flow onto the next; #m-beats-manual (nested fast/mid/slow group) wraps
-     independently so it doesn't force one unbroken line either. */
+  /* Settings rows with several controls never fit the 345-384px mobile
+     body: label on its own line, the rest flows onto the next. */
   .m-settings-row { flex-wrap: wrap; }
   .m-settings-label { flex-basis: 100%; }
-  #m-beats-manual { flex-wrap: wrap; }
   /* Global Settings: Insta360 SDK path can be a long unbroken segment
      with no slash to wrap at (Codex audit finding #7) — force it to
      respect the row width instead of overflowing past it. */

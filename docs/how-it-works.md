@@ -21,9 +21,9 @@ Wyniki kroków 1–5 są cache'owane — ponowne uruchomienie pomija już przetw
 
 | Krok | Opis |
 |------|------|
-| 6 | Analiza muzyki — librosa: beaty, energia → harmonogram cięć zsynchronizowany z rytmem; długość slotu = beats_fast/mid/slow beatów per segment |
-| 7 | Analiza ruchu klipów — OpenCV frame diff dla top-N klipów wg CLIP score |
-| 8 | Dopasowanie klipów do slotów — rank: CLIP×0.50 + ruch×0.30 + łuk chronologiczny×0.20; naprzemienne kamery wg wzorca `cam_pattern` |
+| 6 | Analiza muzyki (Beat This! / librosa): beaty, takty, głośność → ujęcia 3-6 s z cięciami na beatach |
+| 7 | Ocena klipów z klatek co 1,5 s (`frame_scores.json` z Analyze): CLIP, estetyka, ostrość; najlepsze okno w każdym klipie |
+| 8 | Jeden plan całego filmu (`edit_plan.py`): jakość, kolejność dnia, kamery na zmianę, nastrój muzyki, miejsca dla zdjęć i telefonu |
 | 9 | Trimming + enkodowanie każdego klipu (NVENC) → concat → miks muzyczny |
 | 10 | Intro (klatka z najwyższym score CLIP, pełna rozdzielczość) + outro + fade |
 | 11 | Wynik: `YYYY-MM-Miejsce-DD-md_v1.mp4` — kolejne rundy `md_v2`, `md_v3…` |
@@ -125,42 +125,44 @@ Tło intro: klatka z najwyższym score CLIP. Nad nią dwie linie fontem Caveat B
 
 ### Music-driven render
 
-Tryb domyślny. Zamiast sekwencji timeline dobiera klipy pod strukturę muzyczną: podział na segmenty (intro/verse/chorus/outro), synchronizacja z beatami.
+Tryb domyślny. Muzyka decyduje, gdzie są cięcia, a jeden plan całego filmu decyduje, co w nich gra.
 
-The default render mode. Instead of a timeline sequence, clips are matched to the music structure: segment split (intro/verse/chorus/outro), beat synchronisation.
+The default render mode. The music decides where the cuts are, one plan for the whole film decides what plays there.
 
 ```
-src/music_driven.py
-  load_audio()       → librosa beat/segment analysis
-  match_clips()      → fill each segment with highest-scoring available clips
-  render()           → ffmpeg concat + music mix
+src/gps_index.py     recording_times()  → when every recording really began
+src/music_driven.py  analyze_music()    → beats, bars, loudness
+                     assemble()         → clips, places, schedule, plan, log
+                     render()           → ffmpeg, exact cuts
+src/edit_plan.py     place_events()     → photos and phone clips
+                     build_schedule()   → shots between them
+                     rate_frames(), best_window() → quality
+                     plan_film()        → a clip for every slot
 ```
 
-Różnorodność źródeł: `recent_sources` deque (maxlen = max(4, num_sources×2)) zapobiega skupieniu klipów z jednego pliku. Każda scena użyta max raz (`used` set).
+**Czas nagrań**: ręczny `cam_offsets` → początek z GPS → błąd zegara tej samej kamery. Kamera bez GPS jest poprawiana tylko wtedy, gdy jej nagrania wyraźnie zaczynały się razem z nagraniami kamery z GPS; inaczej zostaje jej zegar i jest o tym linia w logu.
 
-Różnorodność kamer: wzorzec `cam_pattern` (np. `aabaab`) definiuje kolejność kamer — litery `a`/`b` odpowiadają Cam A / Cam B z Settings. Puste = score-driven alternation (najlepszy dostępny klip per slot, bez wymuszania kolejności). Gdy wzorzec jest aktywny, _desired_camera_ per slot pochodzi z wzorca cyklicznego.
+**Recording times**: manual `cam_offsets` → start from GPS → clock error of the same camera. A camera without GPS is corrected only when its recordings clearly started together with those of a camera with GPS; otherwise its clock is used and the log says so.
 
-Camera diversity: the `cam_pattern` field (e.g. `aabaab`) defines camera order — letters `a`/`b` map to Cam A / Cam B from Settings. Empty = score-driven alternation (best available clip per slot). When a pattern is active, the desired camera for each slot cycles through the pattern string.
+**Długość ujęć**: nic nie trwa krócej niż `min_shot_sec` (3 s). Głośno 3-3,5 s, zwrotki 4-5 s, spokojnie 5-6 s, cięcia na beatach, najlepiej na początku taktu.
 
-Łuk chronologiczny: gdy pliki źródłowe mają `creation_time` w metadanych, czas każdego klipu normalizowany jest do [0, 1] w skali dnia. Rank funkcja dostaje dodatkowy składnik `chron_match × 0.20` — klipy z rana trafiają na początku muzyki, wieczorne pod koniec (zachody słońca w finale).
+**Shot length**: nothing is shorter than `min_shot_sec` (3 s). Loud 3-3.5 s, verses 4-5 s, calm 5-6 s, cuts on beats, preferably on the first beat of a bar.
 
-Chronological arc: when source files have `creation_time` metadata, each clip's timestamp is normalised to [0, 1] over the recording day. The rank function gains a `chron_match × 0.20` term — morning clips land at the start of the track, evening clips (sunsets) towards the fade-out.
+**Jakość**: CLIP i estetyka każdej klatki, skalowane osobno dla każdej kamery, z karą za nieostrość. Okno ujęcia dostaje średnią obniżoną przez najsłabszą klatkę. Projekt bez `frame_scores.json` używa jednej oceny na klip, a log radzi uruchomić Analyze.
 
-GPS boost: gdy `gps_weight > 0` i sceny mają kolumny GPS, score CLIP jest modyfikowany już na etapie kroku 5b. Music-driven używa zmodyfikowanego score — sceny z szybką jazdą / ostrymi zakrętami mają wyższy priorytet przy dopasowaniu do slotów.
+**Quality**: CLIP and aesthetics of every frame, scaled per camera, less for blur. A window gets the average lowered by its worst frame. A project without `frame_scores.json` uses one score per clip and the log suggests running Analyze.
 
-GPS boost: when `gps_weight > 0` and scenes have GPS columns, CLIP score is modified in step 5b. Music-driven uses the boosted score — fast-riding / sharp-cornering scenes get higher slot priority.
+**Plan**: 4 najlepsze ujęcia dnia na otwarcie, potem kolejność dnia (drobne przestawienia do ok. 20 min), najlepsze ujęcia w najgłośniejszych fragmentach i w 3 ostatnich slotach, najwyżej 2 ujęcia z jednej kamery pod rząd, żadna chwila dwa razy. Te same dane dają ten sam film.
 
-Beaty per ujęcie / Beats per shot: harmonogram cięć budowany przez `build_schedule()` z trzema tierami: fast (`beats_fast` beatów/slot, domyślnie 3), mid (`beats_mid`, domyślnie 4), slow (`beats_slow`, domyślnie 6). Tier przypisywany per muzyczny segment na podstawie energii. Przy 99 BPM: fast ≈ 1.8s/slot, mid ≈ 2.4s/slot, slow ≈ 3.6s/slot.
+**Plan**: the 4 best shots of the day open the film, then the order of the day (small swaps up to about 20 min), the best shots in the loudest parts and in the last 3 slots, at most 2 shots in a row from one camera, no moment twice. The same data give the same film.
 
-Synchronizacja beat — precyzja cięć: `music_ss` (offset startowy muzyki) ustawiany na `schedule[0]["start"]` = czas pierwszego wykrytego beatu. Librosa rzadko wykrywa pierwszy beat w t=0 — zwykle jest 0.3–0.8s ciszy przed pierwszym uderzeniem. Bez tego offsetu każde cięcie ląduje `beat_times[0]` sekund za wcześnie. Z offsetem: cięcie k w filmie wypada w czasie `beat_times[k] - beat_times[0]`, muzyka gra od pozycji `beat_times[0]` → w chwili cięcia muzyka jest dokładnie na `beat_times[k]`.
+**Telefon i zdjęcia**: mają własne miejsca tam, gdzie wypadają w ciągu dnia, zdjęcia w najspokojniejszym fragmencie w pobliżu. Zdjęcie bez czasu ze strefą w EXIF dostaje miejsce w swojej równej części filmu. Między nimi jest co najmniej 10 s; przy braku miejsca odstęp maleje do 4 s, potem odpada najsłabszy film z telefonu.
 
-Beat alignment — cut precision: `music_ss` (music playback offset) is set to `schedule[0]["start"]` = first detected beat time. Librosa rarely detects the first beat at t=0 — there is typically 0.3–0.8s of silence before the first hit. Without this offset every cut lands `beat_times[0]` seconds early. With the offset: cut k in the video falls at video time `beat_times[k] - beat_times[0]`, music plays from position `beat_times[0]` → at the moment of the cut the music is exactly at `beat_times[k]`.
+**Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes.
 
-Wykluczenia w music-driven: `manual_overrides.json` z galerii Select scenes jest wczytywany — sceny oznaczone jako `exclude` są pomijane niezależnie od wyniku CLIP. Dodatkowo klips z `final_score < 0` (gdy `neg_score × 0.5 > pos_score`) jest twardym wykluczeniem: nawet wysoki wynik pozytywny nie wystarczy, jeśli negatywny prompt dominuje. Oba wykluczenia logowane są w logu renderowania.
+Wykluczenia w music-driven: `manual_overrides.json` z galerii Select scenes jest wczytywany — sceny oznaczone jako `ban` są pomijane niezależnie od wyniku CLIP. Dodatkowo klips z `final_score < 0` (gdy `neg_score × 0.5 > pos_score`) jest twardym wykluczeniem: nawet wysoki wynik pozytywny nie wystarczy, jeśli negatywny prompt dominuje. Nie dotyczy to filmów z telefonu. Oba wykluczenia są w logu.
 
-Music-driven exclusions: `manual_overrides.json` from the Select scenes gallery is read — scenes marked `exclude` are skipped regardless of CLIP score. Additionally, clips with `final_score < 0` (i.e. `neg_score × 0.5 > pos_score`) are hard-excluded: even a high positive score is not enough if the negative prompt dominates. Both exclusion counts are logged at render time.
-
-Beats per shot: the cut schedule is built by `build_schedule()` with three tiers: fast (`beats_fast` beats/slot, default 3), mid (`beats_mid`, default 4), slow (`beats_slow`, default 6). Tier assigned per music segment by energy level. At 99 BPM: fast ≈ 1.8s/slot, mid ≈ 2.4s/slot, slow ≈ 3.6s/slot.
+Music-driven exclusions: `manual_overrides.json` from the Select scenes gallery is read — scenes marked `ban` are skipped regardless of CLIP score. Additionally, clips with `final_score < 0` (i.e. `neg_score × 0.5 > pos_score`) are hard-excluded: even a high positive score is not enough if the negative prompt dominates. Phone clips are exempt from the score rule. Both exclusion counts are logged.
 
 ### Dobór i miks muzyki (Traditional mode)
 
@@ -194,6 +196,7 @@ projekt/
     ├── manual_overrides.json               ← ręczne oznaczenia z Select scenes
     ├── analyze_result.json                 ← cache wyników analizy (threshold, cam_ratio…)
     ├── scene_embeddings.npz                ← embeddingi peaków + metadane model/pretrained (dla mood_score)
+    ├── frame_scores.json                   ← CLIP, estetyka i ostrość co 1,5 s każdego klipu
     └── gps_index.json                      ← cache GPS (speed/turn per scena, gdy gps_weight > 0)
 ```
 
@@ -220,9 +223,9 @@ Steps 1–5 results are cached — rerunning skips already-processed stages.
 
 | Step | Description |
 |------|-------------|
-| 6 | Music analysis — librosa: beats + energy envelope → cut schedule synced to rhythm; slot length = beats_fast/mid/slow beats per segment |
-| 7 | Motion analysis — OpenCV frame diff for top-N clips by CLIP score |
-| 8 | Clip matching — rank: CLIP×0.50 + motion×0.30 + chronological arc×0.20; camera order from `cam_pattern` |
+| 6 | Music analysis (Beat This! / librosa): beats, bars, loudness → shots of 3-6 s cut on the beats |
+| 7 | Clips rated on a frame every 1.5 s (`frame_scores.json` from Analyze): CLIP, aesthetics, sharpness; the best window of each clip |
+| 8 | One plan for the whole film (`edit_plan.py`): quality, order of the day, cameras taking turns, mood of the music, places for photos and phone clips |
 | 9 | Trim + encode each clip (NVENC) → concat → music mix |
 | 10 | Intro (top CLIP-scored frame, full resolution) + outro + fade |
 | 11 | Output: `YYYY-MM-Place-DD-md_v1.mp4` — subsequent runs `md_v2`, `md_v3…` |

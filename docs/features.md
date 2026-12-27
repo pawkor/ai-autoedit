@@ -9,13 +9,13 @@ Status legend: ✅ Done · 🔄 In progress · 💡 Planned · ❌ Not planned
 | PySceneDetect scene splitting | ✅ | configurable threshold + min_scene_len |
 | CLIP-first mode | ✅ | skips scenedetect; frame scanning + CLIP peak extraction; `-clip-NNN` clips |
 | CLIP-first 3-phase incremental cache | ✅ | model/interval→full rescan; min_gap→reselect peaks (GPU); clip_dur→reextract ffmpeg only (no GPU); no change→skip; per-file coverage check on recovery |
-| Auto-suggest clip params | ✅ | longest camera + track length → about 6 clips per slot before filtering; auto-fills on new project dir select; ↻ Auto button |
+| Auto-suggest clip params | ✅ | longest camera + track length → about 6 clips per 4 s shot before filtering, clip_dur ≥ 8 s; auto-fills on new project dir select; ↻ Auto button |
 | CLIP scoring (GPU) | ✅ | CLIP-first: `[clip_scan]` model (default SigLIP2 SO400M/webli); Traditional: `[clip_scoring]` model (ViT-L-14/openai); positive/negative prompts, neg_weight; multi-frame (_f0/_f1/_f2) |
 | Score all cameras (allcam CSV) | ✅ | `scene_scores_allcam.csv`; auto-enabled with CLIP-first |
 | LAION Aesthetic Predictor | ✅ | MLP on ViT-L-14/openai embeddings; direct path only for that exact backbone, otherwise dedicated ViT-L-14 pass on peak frames; `aesthetic_score` column in CSV |
 | Threshold-based scene selection | ✅ | per-file cap, camera balance; Traditional mode only; instant client-side binary search |
 | GPS speed/turn scoring | ✅ | exiftool GPS extraction, Haversine speed+bearing, `gps_weight` blends into CLIP score |
-| Music-driven render | ✅ | beat/segment sync (cuts land on downbeats via `_bar_ceil()` rounding to nearest bar; frame-snapped durations + concat `duration` directive eliminate drift over long renders), source diversity, per-shot camera alternation, chronological arc (morning→evening), full-res intro, configurable beats-per-tier (▼▲), camera cut pattern, hard-excludes `ban` scenes (propagated to sync-cam via time overlap), back-cam mirror filter, fallback pool fills to music duration |
+| Music-driven render | ✅ | shots of 3-6 s cut exactly on beats, one plan for the whole film (quality along every clip, order of the day, cameras taking turns, best shots in the opening, loudest parts and finale), places for phone clips and photos, camera cut pattern, `include`/`ban`, ban propagated to other cameras by corrected recording time |
 | Multi-cam sync (timestamp + clock offset) | ✅ | MP4 creation_time fallback |
 | Intro / outro overlay | ✅ | full-res frame from autocut clip (not thumbnail) |
 | Music mix with BPM/energy matching | ✅ | target duration drives track selection |

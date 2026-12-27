@@ -210,10 +210,7 @@ const TRANS = {
       'm.tip_interval':'How often to sample a frame for CLIP scoring (seconds). Lower = more detail, slower analysis.',
       'm.tip_min_gap':'Minimum time between extracted clips (seconds). Prevents overlapping clips from the same moment.',
       'm.tip_score_all':'Run CLIP scoring on all cameras. Required for music-driven multicam. Auto-enabled with CLIP-first.',
-      'm.tip_cam_pattern':'Camera cut pattern. ab = strict alternation, aabaab = 2:1 rhythm, aabb = pairs. Empty = auto group-2.',
-      'm.tip_beats_shot':'Beats per shot per energy level. Rock/metal → lower (2/3/4). Pop/RnB → default (3/4/6). Ignored when auto is on.',
-      'm.tip_beats_method':'segments: cut speed follows the SONG STRUCTURE — verse/chorus/bridge from structural analysis blended with onset events (35% segment + 15% loudness + 50% percussive/vocal attacks), so the chorus cuts fast even at similar loudness. section energy: loudness only — smoothed RMS tiers decide beats/shot; also the automatic fallback when structure analysis finds nothing.',
-      'm.tip_beats_auto':'Auto mode: shot duration driven by music energy. Quiet intro → long shots, loud chorus → fast cuts.',
+      'm.tip_cam_pattern':'Camera cut pattern. ab = strict alternation, aabaab = 2:1 rhythm, aabb = pairs. Empty = automatic.',
       'm.lbl_description':'Description',
       'm.ph_description':'Describe the footage (location, activity, mood)…',
       'm.btn_gen_prompts':'✦ Generate prompts',
@@ -228,15 +225,13 @@ const TRANS = {
       'm.ph_intro_card':'Subtitle shown below title on intro card…',
       'm.sec_render':'Render',
       'm.lbl_cam_pattern':'Cam pattern',
-      'm.lbl_beats_shot':'Beats/shot',
-      'm.lbl_fast':'fast',           'm.lbl_mid':'mid',     'm.lbl_slow':'slow',
-      'm.lbl_adj_gap':'adj. gap',
+      'm.lbl_adj_gap':'Shot gap',
       'm.panel_critic':'🧠 Critic',
       'm.title_critic':'AI reviews the built timeline and suggests improvements',
       'm.panel_critic_deep':'🎬 Deep critic',
       'm.title_critic_deep':'Renders a 1080p draft and AI watches the actual edit — slower, much deeper verdict',
       'm.title_suggest_music':'Rank tracks by fit: duration, footage energy, freshness',
-      'm.title_adj_gap':'Minimum capture-time jump between consecutive shots (seconds). Prevents back-to-back clips from the same moment of the ride. 0 = off.',
+      'm.title_adj_gap':'Preferred capture-time jump between consecutive shots (seconds). Prevents back-to-back clips from the same moment of the ride. 0 = off.',
       'm.sec_shorts_cfg':'Shorts',
       'm.lbl_shorts_music':'Music dir',
       'm.ph_shorts_music':'/data/music/shorts…',
@@ -255,16 +250,13 @@ const TRANS = {
       'm.help.score_all':
         'Scores clips from every camera with the AI model, not just the main one. Required for multicam music-driven renders — allows selecting the best angle for each beat.',
       'm.help.timeline_method':
-        'Music-driven — assembles clips so cuts land on the beat of the selected music track. Clip duration adapts to music energy (loud chorus → fast cuts). Select a track in the Music panel first.\n' +
+        'Music-driven — assembles clips so cuts land on the beat of the selected music track. Shots last 3-6 s: shorter where the music is loud, longer where it is calm. Select a track in the Music panel first.\n' +
         'Traditional — picks the highest-scored scenes and concatenates them in chronological order.',
       'm.help.cam_pattern':
-        'Controls how cameras alternate in the output. Leave empty for automatic mode (diversity-cap: max 3 consecutive shots from one camera, then switches). ' +
+        'Controls how cameras alternate in the output. Leave empty for automatic mode (at most 2 shots in a row from one camera). ' +
         'Examples: ab = strict A/B alternation, aabaab = camera A twice as often, aabb = pairs.',
-      'm.help.beats_shot':
-        'How many music beats each shot lasts. Auto mode adapts dynamically — quiet intro gets long shots, loud chorus gets fast cuts. ' +
-        'Manual: set a fixed number of beats per shot for each energy level (fast/mid/slow). ' +
-        'Method — segments: the song structure drives the cut speed (verse/chorus plus percussive/vocal attacks, so the chorus cuts fast even when loudness barely changes); section energy: loudness (RMS) tiers only, simpler and used as the fallback. ' +
-        'Adj. gap: minimum capture-time jump (seconds) between consecutive shots, so neighbouring cuts never come from the same moment of the ride; 0 disables it.',
+      'm.help.adj_gap':
+        'Preferred capture-time jump (seconds) between consecutive shots, so neighbouring cuts do not come from the same moment of the ride. Empty = automatic, 0 = off.',
       'm.help.description':
         'Describe the footage — location, route, road conditions, mood. Used by Claude AI to generate CLIP prompts automatically when you click ✦ Generate prompts.',
       'm.help.prompts':
@@ -539,10 +531,7 @@ const TRANS = {
       'm.tip_interval':'Co ile sekund próbkować klatkę do oceny CLIP. Niższy = więcej detali, wolniejsza analiza.',
       'm.tip_min_gap':'Minimalny odstęp między wycinanymi klipami (sekundy). Zapobiega nakładaniu się klipów z tego samego momentu.',
       'm.tip_score_all':'Ocenia CLIP-em wszystkie kamery. Wymagane dla music-driven multicam. Włącza się automatycznie z CLIP-first.',
-      'm.tip_cam_pattern':'Wzorzec cięcia kamer. ab = ścisłe przeplatanie, aabaab = rytm 2:1, aabb = pary. Puste = auto grupa-2.',
-      'm.tip_beats_shot':'Beaty na ujęcie wg poziomu energii. Rock/metal → mniej (2/3/4). Pop/RnB → domyślne (3/4/6). Ignorowane w trybie auto.',
-      'm.tip_beats_method':'segments: tempo cięć podąża za STRUKTURĄ UTWORU — zwrotka/refren/bridge z analizy strukturalnej zmieszane z akcentami (35% segment + 15% głośność + 50% ataki perkusyjne/wokalne), więc refren tnie szybko nawet przy podobnej głośności. section energy: tylko głośność — wygładzone progi RMS decydują o beats/shot; to też automatyczny fallback, gdy analiza struktury nic nie znajdzie.',
-      'm.tip_beats_auto':'Tryb auto: czas ujęcia dopasowany do energii muzyki. Ciche intro → długie ujęcia, głośny refren → szybkie cięcia.',
+      'm.tip_cam_pattern':'Wzorzec cięcia kamer. ab = ścisłe przeplatanie, aabaab = rytm 2:1, aabb = pary. Puste = automatycznie.',
       'm.lbl_description':'Opis',
       'm.ph_description':'Opisz materiał (lokalizacja, aktywność, nastrój)…',
       'm.btn_gen_prompts':'✦ Generuj prompty',
@@ -557,9 +546,7 @@ const TRANS = {
       'm.ph_intro_card':'Podtytuł wyświetlany pod tytułem na planszy intro…',
       'm.sec_render':'Renderowanie',
       'm.lbl_cam_pattern':'Wzorzec kamer',
-      'm.lbl_beats_shot':'Uderzenia/ujęcie',
-      'm.lbl_fast':'szybki',      'm.lbl_mid':'średni',   'm.lbl_slow':'wolny',
-      'm.lbl_adj_gap':'odstęp',
+      'm.lbl_adj_gap':'Odstęp ujęć',
       'm.panel_critic':'🧠 Krytyk',
       'm.title_critic':'AI ogląda zbudowany timeline i podpowiada poprawki',
       'm.panel_critic_deep':'🎬 Głęboki krytyk',
@@ -584,15 +571,13 @@ const TRANS = {
       'm.help.score_all':
         'Ocenia klipy z każdej kamery modelem AI, nie tylko głównej. Wymagane dla multicam music-driven — pozwala wybrać najlepszy kąt dla każdego beatu.',
       'm.help.timeline_method':
-        'Music-driven — składa klipy tak, żeby cięcia trafiały w beat wybranego utworu. Czas ujęcia dopasowuje się do energii muzyki (głośny refren → szybkie cięcia). Wybierz utwór w panelu Muzyka.\n' +
+        'Music-driven — składa klipy tak, żeby cięcia trafiały w beat wybranego utworu. Ujęcia trwają 3-6 s: krócej w głośnych fragmentach, dłużej w spokojnych. Wybierz utwór w panelu Muzyka.\n' +
         'Traditional — wybiera najlepiej ocenione sceny i łączy je w kolejności chronologicznej.',
       'm.help.cam_pattern':
-        'Kontroluje kolejność kamer w wynikowym filmie. Zostaw puste dla trybu automatycznego (diversity-cap: max 3 ujęcia z rzędu z jednej kamery, potem zmiana). ' +
+        'Kontroluje kolejność kamer w wynikowym filmie. Zostaw puste dla trybu automatycznego (najwyżej 2 ujęcia z rzędu z jednej kamery). ' +
         'Przykłady: ab = ścisłe przeplatanie A/B, aabaab = kamera A dwa razy częściej, aabb = pary.',
-      'm.help.beats_shot':
-        'Ile beatów muzycznych trwa jedno ujęcie. Tryb auto dostosowuje dynamicznie — ciche intro = długie ujęcia, głośny refren = szybkie cięcia. ' +
-        'Ręcznie: ustaw stałą liczbę beatów na ujęcie dla każdego poziomu energii (fast/mid/slow). ' +
-        'Odstęp: minimalny skok czasu nagrania (sekundy) między sąsiednimi ujęciami — kolejne cięcia nie pochodzą z tego samego momentu jazdy; 0 wyłącza.',
+      'm.help.adj_gap':
+        'Pożądany skok czasu nagrania (sekundy) między sąsiednimi ujęciami, żeby kolejne cięcia nie pochodziły z tego samego momentu jazdy. Puste = automatycznie, 0 = wyłączone.',
       'm.help.description':
         'Opisz materiał — lokalizację, trasę, warunki, nastrój. Używane przez Claude AI do automatycznego generowania promptów CLIP po kliknięciu ✦ Generuj prompty.',
       'm.help.prompts':

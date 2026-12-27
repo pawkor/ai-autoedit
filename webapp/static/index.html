@@ -508,7 +508,7 @@
           <span class="m-settings-label"
                 data-i18n="m.lbl_cam_pattern"
                 data-i18n-tip="m.tip_cam_pattern"
-                data-tip="Camera cut pattern. ab = alternation, aabaab = 2:1 rhythm, aabb = pairs. Empty = auto (diversity-cap for music-driven).">Cam pattern</span>
+                data-tip="Camera cut pattern. ab = alternation, aabaab = 2:1 rhythm, aabb = pairs. Empty = automatic (at most 2 shots in a row from one camera).">Cam pattern</span>
           <input id="m-settings-cam-pattern" class="m-input"
                  type="text" placeholder="ab, aabaab, aabb… (empty = auto)"
                  style="width:180px;font-family:monospace">
@@ -517,38 +517,15 @@
         <div id="m-music-driven-settings">
         <div class="m-settings-row" style="margin-top:4px">
           <span class="m-settings-label"
-                data-i18n="m.lbl_beats_shot"
-                data-i18n-tip="m.tip_beats_shot"
-                data-tip="Beats per shot per energy level. Rock/metal → lower (2/3/4). Pop/RnB → default (3/4/6).">Beats/shot</span>
-          <select id="m-settings-beats-method" class="m-input" style="width:auto;margin-right:8px"
-                  data-i18n-tip="m.tip_beats_method"
-                  data-tip="segments: cuts follow the song structure (verse/chorus + onset events). section energy: loudness (RMS) only.">
-            <option value="segments">segments</option>
-            <option value="section">section energy</option>
-          </select>
-          <span id="m-beats-manual" style="display:flex;align-items:center">
-            <span class="m-section-meta" style="margin-right:4px"
-                  data-i18n="m.lbl_fast">fast</span>
-            <input id="m-settings-beats-fast" class="m-input" type="number"
-                   min="1" max="16" step="1" style="width:46px" placeholder="3">
-            <span class="m-section-meta" style="margin:0 4px"
-                  data-i18n="m.lbl_mid">mid</span>
-            <input id="m-settings-beats-mid" class="m-input" type="number"
-                   min="1" max="16" step="1" style="width:46px" placeholder="4">
-            <span class="m-section-meta" style="margin:0 4px"
-                  data-i18n="m.lbl_slow">slow</span>
-            <input id="m-settings-beats-slow" class="m-input" type="number"
-                   min="1" max="16" step="1" style="width:46px" placeholder="6">
-          </span>
-          <span class="m-section-meta" style="margin:0 4px 0 10px"
-                data-i18n="m.lbl_adj_gap" data-i18n-title="m.title_adj_gap"
-                title="Minimum capture-time jump between consecutive shots (seconds); 0 = off">adj. gap</span>
+                data-i18n="m.lbl_adj_gap"
+                data-i18n-tip="m.title_adj_gap"
+                data-tip="Preferred capture-time jump between consecutive shots (seconds); 0 = off">Shot gap</span>
           <input id="m-settings-adjacent-gap" class="m-input" type="number"
                  min="0" max="3600" step="10" style="width:60px" placeholder="180"
                  data-i18n-title="m.title_adj_gap"
                  title="Minimum capture-time jump between consecutive shots (seconds); 0 = off">
         </div>
-        <div class="m-field-help" data-i18n-help="m.help.beats_shot"></div>
+        <div class="m-field-help" data-i18n-help="m.help.adj_gap"></div>
         </div>
 
         <!-- Shorts -->

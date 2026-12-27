@@ -23,12 +23,9 @@ function _resetProjectModalFields() {
   const camList = document.getElementById('m-analyze-cam-list');
   if (camList) camList.innerHTML = '';
   ['m-settings-title', 'm-settings-intro-card', 'm-settings-cam-pattern',
-   'm-settings-beats-fast', 'm-settings-beats-mid', 'm-settings-beats-slow',
    'm-settings-shorts-music', 'm-analyze-photos-dir',
    'm-settings-gps-weight', 'm-settings-gps-alt-threshold',
    'm-settings-adjacent-gap'].forEach(id => set(id, ''));
-  const bm = document.getElementById('m-settings-beats-method');
-  if (bm) bm.value = 'segments';
   const tm = document.getElementById('m-settings-timeline-method');
   if (tm) { tm.value = 'music-driven'; if (typeof _applyTimelineMethod === 'function') _applyTimelineMethod('music-driven'); }
 }
@@ -45,8 +42,6 @@ async function _restoreProjectSettingsFields() {
   if (!cfg) return;
   const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
   set('m-settings-cam-pattern', cfg.cam_pattern ?? '');
-  const bm2 = document.getElementById('m-settings-beats-method');
-  if (bm2 && cfg.beats_method) bm2.value = cfg.beats_method;
   const tm2 = document.getElementById('m-settings-timeline-method');
   const _tmv = cfg.ui_timeline_method ?? 'music-driven';
   if (tm2) { tm2.value = _tmv; if (typeof _applyTimelineMethod === 'function') _applyTimelineMethod(_tmv); }
@@ -139,11 +134,6 @@ async function openProjectModal(mode = 'edit') {
       set('m-settings-title',        _titleParts[0] ?? '');
       set('m-settings-intro-card',   _titleParts.slice(1).join('\n'));
       set('m-settings-cam-pattern',  cfg?.cam_pattern ?? '');
-      const _bmEl = document.getElementById('m-settings-beats-method');
-      if (_bmEl && cfg?.beats_method) _bmEl.value = cfg.beats_method;
-      set('m-settings-beats-fast',   cfg?.beats_fast  ?? '');
-      set('m-settings-beats-mid',    cfg?.beats_mid   ?? '');
-      set('m-settings-beats-slow',   cfg?.beats_slow  ?? '');
       set('m-settings-shorts-music',      cfg?.shorts_music_dir ?? '');
       set('m-analyze-photos-dir',         cfg?.photos_dir || (wd + '/photos'));
       set('m-settings-gps-weight',        cfg?.gps_weight                 ?? '');
@@ -755,10 +745,6 @@ function _collectOutputConfig() {
     photos_dir:            document.getElementById('m-analyze-photos-dir')?.value.trim()    || null,
     cam_pattern:           document.getElementById('m-settings-cam-pattern')?.value.trim()  || '',
     ui_timeline_method:    document.getElementById('m-settings-timeline-method')?.value || 'music-driven',
-    beats_method:               document.getElementById('m-settings-beats-method')?.value ?? 'segments',
-    beats_fast:                 parseInt(document.getElementById('m-settings-beats-fast')?.value)  || null,
-    beats_mid:                  parseInt(document.getElementById('m-settings-beats-mid')?.value)   || null,
-    beats_slow:                 parseInt(document.getElementById('m-settings-beats-slow')?.value)  || null,
     gps_weight:                 parseFloat(document.getElementById('m-settings-gps-weight')?.value) || null,
     gps_altitude_threshold_m:   parseFloat(document.getElementById('m-settings-gps-alt-threshold')?.value) || null,
     // parseFloat('0')||null would drop an explicit 0 (= disabled) — keep it.
