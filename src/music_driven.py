@@ -374,6 +374,7 @@ def last_shot_end(music_path: Path, duration: float, card: float,
     return end
 
 
+from picture import camera_looks, picture_info, shot_vf
 from media_probe import (exact_frames, snap_frames, title_card_sec,
                          load_motion_cache, motion_cache_lookup)
 
@@ -436,14 +437,14 @@ def _picture_start(clip_path: str) -> float:
 
 def render(edit: list[dict], music_path: Path, music_ss: float,
            output: Path, ffmpeg: str, nvenc: bool = True,
-           resolution: str = "", framerate: str = "60",
+           resolution: str = "1920:1080", framerate: str = "60",
            color_correct: str = "",
-           cam_crop: dict | None = None) -> None:
+           cam_crop: dict | None = None, looks: dict | None = None) -> None:
     """
     Trim each clip to its slot duration, concat, overlay music.
     Uses NVENC if available (detected by nvenc flag).
-    resolution: e.g. "3840:2160" — scale all clips to this; empty = preserve source.
-    color_correct: optional ffmpeg filter chain appended after scale/fps (per-project grading).
+    resolution: e.g. "3840:2160" — all clips are scaled to this.
+    looks: {camera: look} of picture.camera_looks(); color_correct: the sliders, on top.
     """
     enc_v = (
         ["-c:v", "h264_nvenc", "-rc", "constqp", "-qp", "18", "-preset", "p4",
@@ -452,26 +453,20 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
         ["-c:v", "libx264", "-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p", "-bf", "0"]
     )
 
-    # Build -vf filter: normalise resolution + fps so all clips are compatible for concat
-    _cam_crop_map = cam_crop or {}
+    w, h = map(int, resolution.split(":"))
+    crops = cam_crop or {}
 
-    def _build_vf(camera: str, frames: int) -> str:
-        """Filter chain for a shot of a given camera."""
-        if resolution:
-            w, h = resolution.split(":")
-            _use_crop = _cam_crop_map.get(camera)
-            if not _use_crop and camera in ("", "unknown") and len(_cam_crop_map) == 1:
-                _use_crop = next(iter(_cam_crop_map.values()))
-            if _use_crop:
-                _scale = (f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-                          f"crop={w}:{h}")
-            else:
-                _scale = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
-            vf = f"{_scale},setsar=1,{exact_frames(framerate, frames)}"
-        else:
-            vf = exact_frames(framerate, frames)
-        return f"{vf},{color_correct}" if color_correct else vf
+    def _build_vf(entry: dict, frames: int) -> str:
+        """Filter chain of one shot."""
+        exact = exact_frames(framerate, frames)
+        if entry.get("type") == "photo":
+            return shot_vf(entry["path"], w, h, exact=exact)
+        camera = entry.get("camera", "")
+        crop = crops.get(camera)
+        if not crop and camera in ("", "unknown") and len(crops) == 1:
+            crop = next(iter(crops.values()))
+        return shot_vf(entry["clip_path"], w, h, look=(looks or {}).get(camera), crop=bool(crop),
+                       sliders=color_correct, exact=exact)
 
     with tempfile.TemporaryDirectory() as _tmp:
         tmp = Path(_tmp)
@@ -506,21 +501,12 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
             # Photo slot: still image → video with fade in/out
             if entry.get("type") == "photo":
                 fade_dur = min(0.4, dur * 0.2)
-                if resolution:
-                    w, h = resolution.split(":")
-                    _photo_vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-                                 f"{exact_frames(framerate, n_frames)},"
-                                 f"fade=t=in:st=0:d={fade_dur},"
-                                 f"fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}")
-                else:
-                    _photo_vf = (f"{exact_frames(framerate, n_frames)},"
-                                 f"fade=t=in:st=0:d={fade_dur},"
-                                 f"fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}")
+                _photo_vf = (f"{_build_vf(entry, n_frames)},"
+                             f"fade=t=in:st=0:d={fade_dur},"
+                             f"fade=t=out:st={dur - fade_dur:.3f}:d={fade_dur}")
                 cmd = [
                     ffmpeg, "-y",
-                    "-loop", "1", "-t", str(dur),
-                    "-i", entry["path"],
+                    "-i", entry["path"],       # one frame, held by exact_frames()
                     "-vf", _photo_vf,
                     *enc_v,
                     "-map", "0:v",
@@ -547,7 +533,7 @@ def render(edit: list[dict], music_path: Path, music_ss: float,
 
             cmd = [
                 ffmpeg, "-y", *source, "-map", "0:v:0",
-                *enc_v, "-vf", _build_vf(entry.get("camera", ""), n_frames),
+                *enc_v, "-vf", _build_vf(entry, n_frames),
                 "-map_metadata", "-1",
                 str(out)
             ]
@@ -729,6 +715,7 @@ def assemble(
     # with legacy vf_chain= still honoured as a manual override.
     from color_correct import chain_from_cp as _cc_chain
     _color_correct   = _cc_chain(_cp)
+    _looks = camera_looks(work_dir, lambda line: print(line, flush=True))
     # Camera order from config: cam_a = 'a', cam_b = 'b' in pattern.
     # Falls back to alphabetical if not configured.
     _cam_a = _cp.get("job", "cam_a", fallback="")
@@ -811,7 +798,7 @@ def assemble(
             output = auto_dir / "highlight_music_driven.mp4"
         render(edit, music_path, music_ss, output, ffmpeg=ffmpeg, nvenc=nvenc,
                resolution=_resolution, framerate=_framerate,
-               color_correct=_color_correct, cam_crop=_cam_crop_16x9)
+               color_correct=_color_correct, cam_crop=_cam_crop_16x9, looks=_looks)
         _music_vol = _cp.getfloat("music", "music_volume", fallback=0.7)
         (auto_dir / "music_info.json").write_text(
             _json.dumps({"music_path": str(music_path), "music_ss": music_ss, "music_vol": _music_vol})
@@ -936,7 +923,7 @@ def assemble(
 
     _weights = {k: _cpfloat(k, v) for k, v in edit_plan.WEIGHTS.items()}
     _min_shot = _cpfloat("min_shot_sec", 3.0)
-    _BRIGHTNESS_BAN = _cpfloat("brightness_ban", 50.0)
+    _BRIGHTNESS_BAN = _cpfloat("brightness_ban", 25.0)
     _min_clip = _cpfloat("min_clip_score", 0.0)
 
     # Clips that may play: bans, darkness and negative scores are decided here.
@@ -1097,12 +1084,11 @@ def assemble(
             print(f"  Dedup: {len(_twins) - _short} near-duplicate clip(s) removed "
                   f"(cos>{_dedup_thr:.2f} within source)")
 
-    # 2. Photos, phone clips and includes too short for an ordinary shot
+    # 2. The opening, then photos, phone clips and includes too short for an ordinary shot
     _loud = edit_plan.Loudness(beat_times, music_info["section_energy"], music_info["segments"])
     _points = edit_plan.cut_points(beat_times, _start, _last_shot)
     _riding = [c for c in clips if c["camera"] not in _phones]
     _part_of_day = edit_plan.day_position([c["time"] for c in _riding])
-    _body = _start + min(edit_plan.EVENT_LEAD_SEC, _film_sec / 4)
 
     def _where(t: float) -> float:
         return _body + _part_of_day(t) * (_last_shot - _body)
@@ -1115,13 +1101,41 @@ def assemble(
         pass
     except Exception as _pe:
         print(f"  Photos: failed to load selection — {_pe}", flush=True)
-    events: list[dict] = []
     from media_probe import photo_epoch
+    _photos = []
+    for p in _photo_paths:
+        _w, _h, _ = picture_info(p)
+        _rated = motion_cache_lookup(_fcache, f"{Path(p).stem}-photo-001", Path(p))
+        _photos.append({"name": Path(p).name, "path": p, "time": photo_epoch(Path(p)), "upright": _h > _w,
+                        "aes": _rated["aes"][0] if _rated else float("nan")})
+    _by_file: dict[str, bool] = {}      # clips of one recording share the shape
+    for c in clips:
+        if c["source"] not in _by_file:
+            _w, _h, _ = picture_info(str(c["path"]), ffprobe)
+            _by_file[c["source"]] = _h > _w
+        c["upright"] = _by_file[c["source"]]
+
+    # Its slots are those of the whole film cut in one go, before anything has a place
+    _longest = float(np.percentile([c["duration"] for c in _riding or clips], 40))
+    _first = edit_plan.build_schedule(_points, _loud, downbeat_times, _min_shot, _longest)
+    _first = _first[:min(edit_plan.OPENING_SHOTS, max(1, len(_first) // 4))]
+    _opening = edit_plan.choose_opening([s["duration"] for s in _first], clips, _photos, _phones,
+                                        _manual_included, _weights["worst_frame_share"])
+    _first = _first[:len(_opening)]
+    for s, o in zip(_first, _opening):
+        s["opening"] = o
+        if "clip" in o:
+            o["clip"]["reserved"] = True
+    _body = _first[-1]["end"] if _first else _start
+    _seen = [o["clip" if "clip" in o else "photo"] for o in _opening]
+    _photos = [p for p in _photos if not any(p is x for x in _seen)]
+
+    events: list[dict] = []
     _lo, _ideal, _hi = edit_plan.PHOTO_SEC
-    for i, p in enumerate(_photo_paths):
-        t = photo_epoch(Path(p))
-        part = (_last_shot - _body) / len(_photo_paths)
-        events.append({"kind": "photo", "name": Path(p).name, "path": p, "time": t, "calm": 1.0,
+    for i, p in enumerate(_photos):
+        t = p["time"]
+        part = (_last_shot - _body) / len(_photos)
+        events.append({"kind": "photo", **p, "calm": 1.0,
                        "want": _where(t) if t else _body + (i + 0.5) * part,
                        "radius": 15.0 if t else part / 2,
                        "lo": _min_shot, "ideal": max(_ideal, _min_shot), "hi": max(_hi, _min_shot + 1)})
@@ -1133,27 +1147,25 @@ def assemble(
                 "lo": _min_shot, "ideal": min(_min_shot + 1, c["duration"]),
                 "hi": min(_min_shot + 2, c["duration"])}
 
-    _room = round(_film_sec / 35)
-    _from: set[str] = set()
+    _taken = [c for c in _seen if c.get("camera") in _phones]
+    _on_phone = []
     for c in clips:                     # best first, includes before the others
-        _short_include = c["scene"] in _manual_included and c["duration"] < _min_shot + 2.5
-        if c["camera"] in _phones:
+        if c.get("reserved"):
+            continue
+        _forced = c["scene"] in _manual_included
+        if c["camera"] in _phones or (_forced and c["duration"] < _min_shot + 2.5):
             c["reserved"] = True
-            if c["scene"] in _manual_included:
+            if _forced:
                 events.append(_own_place(c, "include"))
-                _from.add(c["source"])
-            elif len(_from) < _room and c["source"] not in _from:
-                events.append(_own_place(c, "phone"))
-                _from.add(c["source"])
-        elif _short_include:
-            c["reserved"] = True
-            events.append(_own_place(c, "include"))
-    events, _event_log = edit_plan.place_events(events, [t for t, _ in _points], _loud, _min_shot)
+            if c["camera"] in _phones and (_forced or _rough(c) > 0):   # blurred ones only fill the quota
+                (_taken if _forced else _on_phone).append(c)
+    events += [_own_place(c, "phone") for c in
+               edit_plan.pick_phone_clips(_on_phone, _taken, round(_film_sec / 35))]
+    events, _event_log = edit_plan.place_events(events, [t for t, _ in _points], _loud, _min_shot, _body)
 
     # 3. Everything between them is cut into shots, none longer than most clips
-    _longest = float(np.percentile([c["duration"] for c in _riding or clips], 40))
-    slots: list[dict] = []
-    _at = _start
+    slots: list[dict] = list(_first)
+    _at = _body
     for ev in [*events, {"start": _last_shot, "end": None}]:
         slots += edit_plan.build_schedule([p for p in _points if _at - 1e-6 <= p[0] <= ev["start"] + 1e-6],
                                           _loud, downbeat_times, _min_shot, _longest)
@@ -1162,21 +1174,25 @@ def assemble(
             _at = ev["end"]
 
     _usable = [c for c in clips if not c.get("reserved")]
-    _free = sum("event" not in s for s in slots)
+    def _ordinary() -> int:
+        return sum("event" not in s and "opening" not in s for s in slots)
+
+    _free = _ordinary()
     _low_pool = None
-    _avail = sum(not c["static"] for c in _usable)
-    if _avail < 2 * _free:
-        _low_pool = {"clips": _avail, "slots": _free}
-        print(f"  ! Little to choose from: {_avail} clips for {_free} slots "
-              f"({_avail / _free:.1f} per slot). Lower Min gap in Analyze to get more")
+    _opened = sum("clip" in o for o in _opening)
+    _avail = sum(not c["static"] for c in _usable) + _opened
+    if _avail < 2 * (_free + _opened):
+        _low_pool = {"clips": _avail, "slots": _free + _opened}
+        print(f"  ! Little to choose from: {_avail} clips for {_free + _opened} slots "
+              f"({_avail / (_free + _opened):.1f} per slot). Lower Min gap in Analyze to get more")
     if len(_usable) < _free:
         print(f"  ⚠ Only {len(_usable)} unique clips for {_free} slots — film shortened (no reuse)")
-        while sum("event" not in s for s in slots) > len(_usable):
+        while _ordinary() > len(_usable):
             slots.pop()
         if not slots:
             raise RuntimeError("No clips left for ordinary shots")
     _inc = [c for c in _usable if c["scene"] in _manual_included]
-    _free = sum("event" not in s for s in slots)
+    _free = _ordinary()
     for c in _inc[_free:]:
         print(f"  ! Include skipped: {c['scene']} — more includes than slots "
               f"({len(_inc)} > {_free}), lower quality")
@@ -1191,14 +1207,15 @@ def assemble(
     # 4. One plan for the whole film
     pool = list(clips)
     for s in slots:
-        if "event" in s:
-            ev = s["event"]
-            if ev["kind"] == "photo":
-                s["fixed"] = len(pool)
-                pool.append({"scene": ev["name"], "camera": None, "source": ev["name"], "duration": 1e9,
-                             "time": ev["time"], "end": ev["time"], "reserved": True, "emb": None})
-            else:
-                s["fixed"] = next(i for i, c in enumerate(pool) if c is ev["clip"])
+        own = s.get("event") or s.get("opening")
+        if own and "clip" in own:
+            s["fixed"] = next(i for i, c in enumerate(pool) if c is own["clip"])
+        elif own:
+            ph = own.get("photo") or own
+            s["fixed"] = len(pool)
+            pool.append({"scene": ph["name"], "camera": None, "source": ph["name"], "duration": 1e9,
+                         "time": ph["time"], "end": ph["time"], "reserved": True, "emb": None,
+                         "path": ph["path"]})
     _ride_cams = [c for c in (_cam_order or sorted(set(_src_cam_map.values())))
                   if any(x["camera"] == c for x in _usable)]
     _pattern = _parse_cam_pattern(_cam_pattern, _cam_order or _ride_cams)
@@ -1218,7 +1235,7 @@ def assemble(
         slots, pool, _weights, included=_manual_included,
         max_cam_run=int(_cpfloat("max_consecutive_cam", 2)), cam_pattern=_pattern,
         same_moment_sec=_cpfloat("temporal_exclusion_sec", 15), neighbour_gap_sec=_adjacent_gap,
-        gps_weight=_gps_weight)
+        gps_weight=_gps_weight, n_open=len(_first))
 
     _t_known = [c["time"] for c in clips if c["time"] is not None]
     _t_lo, _t_span = (min(_t_known), max(_t_known) - min(_t_known)) if _t_known else (0, 0)
@@ -1226,12 +1243,15 @@ def assemble(
     for i, (s, k) in enumerate(zip(slots, plan)):
         c = pool[k]
         entry = {"duration": s["duration"], "energy": s["energy"], "level": s["level"],
-                 "shot_at": c["time"]}
+                 "shot_at": c["time"], "opening": "opening" in s}
         if c["camera"] is None:
-            edit.append({**entry, "type": "photo", "path": s["event"]["path"],
+            edit.append({**entry, "type": "photo", "path": c["path"],
                          "clip_score": 1.0, "scene": f"photo_{i}"})
             continue
         q, ss = edit_plan.best_window(c, s["duration"], _weights["worst_frame_share"])
+        if "opening" in s:
+            ss = s["opening"]["clip_ss"]
+            q = edit_plan.window_value(c["q_t"], c["q"], ss, s["duration"], _weights["worst_frame_share"])
         edit.append({**entry, "scene": c["scene"], "clip_path": str(c["path"]),
                      "duration": min(s["duration"], c["duration"]),
                      "clip_ss": ss, "clip_score": round(c["score"], 4), "quality": round(q, 3),
@@ -1248,6 +1268,9 @@ def assemble(
     print(f"{_ts()}  Planned: {len(edit)} slots  {sum(e['duration'] for e in edit):.1f}s  "
           + "  ".join(f"{k}={v}" for k, v in sorted(_cams.items())))
     print("  Quality (0-1): " + "  ".join(f"{k}={v:.2f}" for k, v in edit_plan.summary(edit).items()))
+    print("  Opening: " + "  ".join(
+        f"{o['place']} ({o['cam'] or 'photo'}, aesthetics {o['value']:.2f}{', wide' if o['wide'] else ''})"
+        for o in _opening))
     _clock = [f"{datetime.fromtimestamp(e['shot_at']):%H:%M}" if e["shot_at"] else "--:--" for e in edit]
     for i in range(0, len(edit), 10):
         print("  " + ("Shot at: " if i == 0 else "         ") + "  ".join(
@@ -1312,7 +1335,7 @@ def assemble(
 
     render(edit, music_path, music_ss, output, ffmpeg=ffmpeg, nvenc=nvenc,
            resolution=_resolution, framerate=_framerate,
-           color_correct=_color_correct, cam_crop=_cam_crop_16x9)
+           color_correct=_color_correct, cam_crop=_cam_crop_16x9, looks=_looks)
 
     # Write music info so apply_postprocess() can mix music over the final video
     # (after intro/outro are added), ensuring the fade covers the outro too.

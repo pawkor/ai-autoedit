@@ -134,7 +134,11 @@ src/gps_index.py     recording_times()  → when every recording really began
 src/music_driven.py  analyze_music()    → beats, bars, loudness
                      assemble()         → clips, places, schedule, plan, log
                      render()           → ffmpeg, exact cuts
-src/edit_plan.py     place_events()     → photos and phone clips
+src/picture.py       camera_looks()     → one correction per camera
+                     shot_vf()          → filters of a shot
+src/edit_plan.py     choose_opening()   → first 4 shots
+                     pick_phone_clips() → one per stop
+                     place_events()     → photos and phone clips
                      build_schedule()   → shots between them
                      rate_frames(), best_window() → quality
                      plan_film()        → a clip for every slot
@@ -152,13 +156,21 @@ src/edit_plan.py     place_events()     → photos and phone clips
 
 **Quality**: CLIP and aesthetics of every frame, scaled per camera, less for blur. A window gets the average lowered by its worst frame. A project without `frame_scores.json` uses one score per clip and the log suggests running Analyze.
 
-**Plan**: 4 najlepsze ujęcia dnia na otwarcie, potem kolejność dnia (drobne przestawienia do ok. 20 min), najlepsze ujęcia w najgłośniejszych fragmentach i w 3 ostatnich slotach, najwyżej 2 ujęcia z jednej kamery pod rząd, żadna chwila dwa razy. Te same dane dają ten sam film.
+**Otwarcie**: 4 najładniejsze ujęcia dnia ze wszystkich źródeł, porównane samą estetyką we wspólnej skali. Każde z innego miejsca (co najmniej 30 min od siebie, przy krótkim dniu mniej), co najmniej jeden szeroki widok, najwyżej jedno zdjęcie i najwyżej jedno ujęcie z kamery, której kadry są do siebie bardzo podobne. Bez pionowych. Zdjęcia dostają ocenę w Analyze; dodane później nie trafiają do otwarcia.
 
-**Plan**: the 4 best shots of the day open the film, then the order of the day (small swaps up to about 20 min), the best shots in the loudest parts and in the last 3 slots, at most 2 shots in a row from one camera, no moment twice. The same data give the same film.
+**Opening**: the 4 most beautiful shots of the day from all sources, compared by aesthetics alone on one scale. Each from another place (at least 30 min apart, less on a short day), at least one wide view, at most one photo and one shot from a camera whose pictures are all much alike. Nothing upright. Photos are rated by Analyze; those added later do not open the film.
 
-**Telefon i zdjęcia**: mają własne miejsca tam, gdzie wypadają w ciągu dnia, zdjęcia w najspokojniejszym fragmencie w pobliżu. Zdjęcie bez czasu ze strefą w EXIF dostaje miejsce w swojej równej części filmu. Między nimi jest co najmniej 10 s; przy braku miejsca odstęp maleje do 4 s, potem odpada najsłabszy film z telefonu.
+**Plan**: po otwarciu kolejność dnia (drobne przestawienia do ok. 20 min), najlepsze ujęcia w najgłośniejszych fragmentach i w 3 ostatnich slotach, najwyżej 2 ujęcia z jednej kamery pod rząd, żadna chwila dwa razy. Te same dane dają ten sam film.
 
-**Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes.
+**Plan**: after the opening the order of the day (small swaps up to about 20 min), the best shots in the loudest parts and in the last 3 slots, at most 2 shots in a row from one camera, no moment twice. The same data give the same film.
+
+**Telefon i zdjęcia**: mają własne miejsca tam, gdzie wypadają w ciągu dnia, zdjęcia w najspokojniejszym fragmencie w pobliżu. Zdjęcie bez czasu ze strefą w EXIF dostaje miejsce w swojej równej części filmu. Między nimi jest co najmniej 10 s; przy braku miejsca odstęp maleje do 4 s, potem odpada najsłabszy film z telefonu. Z jednego postoju (do 10 min) wchodzi jeden film, drugi tylko wtedy, gdy pokazuje coś wyraźnie innego.
+
+**Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes. One stop (up to 10 min) gives one clip, a second only when it shows something clearly different.
+
+**Obraz** (`src/picture.py`): każda kamera dostaje jedną stałą korektę na projekt, liczoną z klatek dziennych nagranych w tej samej chwili (asfalt i zieleń; tunele i noc pominięte), z ograniczoną siłą. Wartości są w logu i w `camera_looks.json`. Zdjęcia i telefon zostają bez zmian, tak samo projekt z jedną kamerą. Co nie wypełnia 16:9, dostaje w tle własną kopię, powiększoną, rozmytą i przyciemnioną. Film, podglądy i shorty używają tych samych filtrów.
+
+**Picture** (`src/picture.py`): every camera gets one fixed correction per project, measured on daylight frames taken at the same moments (asphalt and greenery; no tunnels, no night), with limited strength. The values are in the log and in `camera_looks.json`. Photos and the phone stay as they are, and so does a project with one camera. Whatever does not fill 16:9 gets an enlarged, blurred and darker copy of itself behind it. The film, the previews and the shorts use the same filters.
 
 Wykluczenia w music-driven: `manual_overrides.json` z galerii Select scenes jest wczytywany — sceny oznaczone jako `ban` są pomijane niezależnie od wyniku CLIP. Dodatkowo klips z `final_score < 0` (gdy `neg_score × 0.5 > pos_score`) jest twardym wykluczeniem: nawet wysoki wynik pozytywny nie wystarczy, jeśli negatywny prompt dominuje. Nie dotyczy to filmów z telefonu. Oba wykluczenia są w logu.
 

@@ -601,7 +601,7 @@ def _sharpness(path: Path) -> float:
 
 def _score_clip_frames() -> None:
     """frame_scores.json: CLIP, aesthetics and sharpness every FRAME_STEP_SEC of
-    each clip in autocut/. Only new and changed clips are scored."""
+    each clip in autocut/, and of every photo. Only new and changed ones are scored."""
     from concurrent.futures import ThreadPoolExecutor
     from media_probe import motion_cache_fingerprint
     from scene_id import is_photo
@@ -613,12 +613,14 @@ def _score_clip_frames() -> None:
     except (OSError, ValueError, KeyError, TypeError):
         known = {}
     clips, todo = {}, []
-    for f in sorted((AUTO_DIR / "autocut").glob("*.mp4")):
-        if is_photo(f.stem) or not (fp := motion_cache_fingerprint(f)):
+    names = {f: f.stem for f in sorted((AUTO_DIR / "autocut").glob("*.mp4")) if not is_photo(f.stem)}
+    names |= {f: f.stem.removesuffix("_f0") for f in sorted((AUTO_DIR / "frames").glob("*-photo-*_f0.jpg"))}
+    for f, name in names.items():
+        if not (fp := motion_cache_fingerprint(f)):
             continue
-        entry = known.get(f.stem)
+        entry = known.get(name)
         if entry and (entry["mtime"], entry["size"]) == fp:
-            clips[f.stem] = entry
+            clips[name] = entry
         else:
             todo.append((f, {"mtime": fp[0], "size": fp[1]}))
     print(f"Frame scores: {len(todo)} clip(s) to score, {len(clips)} cached")
@@ -626,6 +628,9 @@ def _score_clip_frames() -> None:
     with tempfile.TemporaryDirectory(prefix="clip_frames_") as tmp:
         def extract(n: int):
             f, entry = todo[n]
+            if f.suffix == ".jpg":
+                entry |= {"dur": 0.0, "t": [0.0], "sharp": [round(_sharpness(f), 1)]}
+                return [f]
             d = Path(tmp) / str(n)
             d.mkdir()
             entry["dur"] = round(_probe_duration(f), 3)
@@ -656,7 +661,7 @@ def _score_clip_frames() -> None:
                 entry["clip"] = [round(next(clip_vals), 5) for _ in ps]
                 entry["aes"] = [round(next(aes_vals), 4) for _ in ps]
                 if ps:
-                    clips[f.stem] = entry
+                    clips[names[f]] = entry
             print(f"  scored in {time.time() - t0:.0f}s")
     if _active_scan_model != _SCAN_MODEL:
         key = "fallback model"          # score again once the right one loads
@@ -665,7 +670,7 @@ def _score_clip_frames() -> None:
     part.replace(out)
     if clips:
         _write_motion_cache(AUTO_DIR, AUTO_DIR / "autocut",
-                            [{"scene": s, "dur": e["dur"]} for s, e in clips.items()], FFMPEG)
+                            [{"scene": s, "dur": e["dur"]} for s, e in clips.items() if not is_photo(s)], FFMPEG)
 
 
 if CLIP_SCAN_PHASE == "frames":

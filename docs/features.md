@@ -15,7 +15,7 @@ Status legend: ✅ Done · 🔄 In progress · 💡 Planned · ❌ Not planned
 | LAION Aesthetic Predictor | ✅ | MLP on ViT-L-14/openai embeddings; direct path only for that exact backbone, otherwise dedicated ViT-L-14 pass on peak frames; `aesthetic_score` column in CSV |
 | Threshold-based scene selection | ✅ | per-file cap, camera balance; Traditional mode only; instant client-side binary search |
 | GPS speed/turn scoring | ✅ | exiftool GPS extraction, Haversine speed+bearing, `gps_weight` blends into CLIP score |
-| Music-driven render | ✅ | shots of 3-6 s cut exactly on beats, one plan for the whole film (quality along every clip, order of the day, cameras taking turns, best shots in the opening, loudest parts and finale), places for phone clips and photos, camera cut pattern, `include`/`ban`, ban propagated to other cameras by corrected recording time |
+| Music-driven render | ✅ | shots of 3-6 s cut exactly on beats, one plan for the whole film (quality along every clip, order of the day, cameras taking turns, the most beautiful views first, best shots in the loudest parts and finale), cameras matched in colour, blurred background behind upright pictures, places for phone clips and photos, camera cut pattern, `include`/`ban`, ban propagated to other cameras by corrected recording time |
 | Multi-cam sync (timestamp + clock offset) | ✅ | MP4 creation_time fallback |
 | Intro / outro overlay | ✅ | full-res frame from autocut clip (not thumbnail) |
 | Music mix with BPM/energy matching | ✅ | target duration drives track selection |

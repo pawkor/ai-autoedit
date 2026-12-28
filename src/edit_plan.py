@@ -5,6 +5,7 @@ functions, no ffmpeg; music_driven.py loads the data and renders the result.
 """
 from __future__ import annotations
 
+import itertools
 import random
 
 import numpy as np
@@ -13,15 +14,18 @@ import numpy as np
 
 # Defaults of the [music_driven] keys described in config.ini.
 WEIGHTS = {
-    "w_opening": 2.0, "w_loud": 1.5, "w_finale": 2.0, "w_mood": 0.35,
+    "w_loud": 1.5, "w_finale": 2.0, "w_mood": 0.35,
     "chron_weight": 0.20, "w_order": 3.0, "w_similar": 0.4, "w_neighbour_gap": 0.15,
     "repeat_penalty": 0.08, "aesthetic_share": 0.5, "worst_frame_share": 0.4,
 }
 
 _ORDER_SLACK_SEC = 20 * 60        # shots may swap places within this much of the day
-_OPENING_APART_SEC = 30 * 60      # opening shots come from different moments
-_OPENING_SHOTS = 4
+_OPENING_APART_SEC = 30 * 60      # opening shots come from different places
+OPENING_SHOTS = 4
 _FINALE_SHOTS = 3
+_WIDE_PART = 85                   # percentile of the scenic score that makes a wide view
+_UNIFORM = 0.015                  # more alike than the most varied camera: every shot looks the same
+_STOP_SEC = 10 * 60               # phone clips this close were taken at one stop
 _CONFLICT = 50.0                  # one moment twice, or a clip shorter than its slot
 _STATIC = 5.0                     # a parked bike loses to anything that moves
 _ALONE_SEC = 30 * 60             # no other camera ran this close: nothing to alternate with
@@ -168,18 +172,18 @@ def _place(costs: list[tuple[np.ndarray, np.ndarray]], t: np.ndarray,
 
 
 def place_events(events: list[dict], points: list[float], loud: Loudness,
-                 min_shot: float) -> tuple[list[dict], list[str]]:
+                 min_shot: float, opening_end: float = 0.0) -> tuple[list[dict], list[str]]:
     """
     Give photos, phone clips and short includes their own place in the film.
     event: kind (photo | phone | include), name, want (where in the music it
     belongs), radius (seconds it may move for free), calm (weight of a quiet
-    place), lo/ideal/hi (length), score (phone).
+    place), lo/ideal/hi (length), score (phone). None starts in the opening.
     The space between them shrinks before anything is left out; then the
     lowest-scored phone clip goes first, then the most crowded photo.
     Returns (events with start and end, log lines).
     """
     events, log = sorted(events, key=lambda e: (e["want"], e.get("time") or 0)), []
-    first, last = points[0] + EVENT_LEAD_SEC, points[-1] - _EVENT_TAIL_SEC
+    first, last = max(points[0] + EVENT_LEAD_SEC, opening_end + min_shot), points[-1] - _EVENT_TAIL_SEC
     widest, tightest = _EVENT_GAP_SEC
     t = np.asarray(points, float)
     costs = {id(e): _own_costs(e, t, loud, first, last) for e in events}
@@ -223,7 +227,8 @@ def _scale(x: np.ndarray) -> np.ndarray:
 def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str],
                 aesthetic_share: float) -> int:
     """
-    Set clip["q_t"], clip["q"]: times and 0-1 quality of the scored frames.
+    Set clip["q_t"], clip["q"]: times and 0-1 quality of the scored frames, and
+    clip["aes_t"]: their aesthetics on the one scale all cameras share.
     CLIP and aesthetics are scaled per camera; clips without frame scores use
     the single old score and are scaled among themselves. The prompts describe
     riding, so clips of phone cameras go by aesthetics alone.
@@ -247,28 +252,158 @@ def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str],
         at = 0
         for c, r in zip(group, rows):
             c["q_t"], c["q"] = np.asarray(r["t"], float), q[at:at + len(r["t"])]
+            c["aes_t"] = np.asarray(r["aes"], float)
             at += len(r["t"])
     return sum(len(g) for (_, scored), g in groups.items() if not scored)
 
 
-def best_window(clip: dict, dur: float, worst_share: float) -> tuple[float, float]:
+def window_value(t: np.ndarray, q: np.ndarray, ss: float, dur: float, worst_share: float) -> float:
+    inside = q[(t >= ss) & (t <= ss + dur)]
+    if not len(inside):
+        inside = q[[int(np.argmin(np.abs(t - ss - dur / 2)))]]
+    mean = inside.mean()
+    return float(mean - worst_share * (mean - inside.min()))
+
+
+def best_window(clip: dict, dur: float, worst_share: float, by: str = "q") -> tuple[float, float]:
     """(quality, start) of the best dur-long part of a clip. One bad frame pulls
     the quality down, one good frame does not save it."""
     room = max(0.0, clip["duration"] - dur)
-    t, q = clip["q_t"], clip["q"]
+    t, q = clip["q_t"], clip[by]
     if len(t) == 1:
         # Nothing to choose by: the strongest movement a third into the shot.
         peak = clip.get("motion_peak", clip["duration"] / 2)
         return float(q[0]), round(float(np.clip(peak - 0.3 * dur, 0, room)), 3)
     best = (-np.inf, 0.0, 0.0)
     for ss in np.arange(0, room + 1e-6, 0.25):
-        inside = q[(t >= ss) & (t <= ss + dur)]
-        if not len(inside):
-            inside = q[[int(np.argmin(np.abs(t - ss - dur / 2)))]]
-        mean = inside.mean()
-        value = mean - worst_share * (mean - inside.min())
-        best = max(best, (round(float(value), 4), -abs(float(ss) - room / 2), float(ss)))
+        value = window_value(t, q, ss, dur, worst_share)
+        best = max(best, (round(value, 4), -abs(float(ss) - room / 2), float(ss)))
     return best[0], round(best[2], 3)
+
+
+# ── Opening and phone clips ───────────────────────────────────────────────────
+
+def _alike(a: dict, b: dict) -> float:
+    return float(np.dot(a["emb"], b["emb"])) if a["emb"] is not None and b["emb"] is not None else np.nan
+
+
+def uniform_cameras(clips: list[dict], phone: set[str]) -> set[str]:
+    """Cameras whose shots all look much the same, such as one that always sees the
+    rider: clearly more alike than those of the most varied camera on the bike."""
+    alike = {}
+    for cam in sorted({c["camera"] for c in clips} - phone):
+        own = sorted((c for c in clips if c["camera"] == cam and c["emb"] is not None),
+                     key=lambda c: c["scene"])
+        own = own[::len(own) // 300 + 1]
+        if len(own) < 10:
+            continue
+        emb, src = np.stack([c["emb"] for c in own]), np.array([c["source"] for c in own])
+        sims = (emb @ emb.T)[src[:, None] != src[None, :]]
+        if len(sims):
+            alike[cam] = float(np.median(sims))
+    return {c for c, v in alike.items() if v > min(alike.values()) + _UNIFORM}
+
+
+def choose_opening(durations: list[float], clips: list[dict], photos: list[dict], phone: set[str],
+                   included: set[str], worst_share: float) -> list[dict]:
+    """
+    The shots the film opens with, one per duration: the most beautiful ones of all
+    cameras and photos, compared by plain aesthetics. Different places, at most one
+    photo and one shot of each uniform camera, nothing upright, at least one wide view.
+    photos: {"name", "time", "aes", "upright"}; clips need "upright" as well.
+    Returns {"clip" or "photo", "clip_ss", "value"} per slot; the limits are only
+    loosened when they leave nothing to choose from.
+    """
+    longest = max(durations)
+    uniform = uniform_cameras(clips, phone)
+    views = [c["scenic_score"] for c in clips if np.isfinite(c["scenic_score"])]
+    wide = np.percentile(views, _WIDE_PART) if views else np.inf
+    rated = [c for c in clips if np.isfinite(c["aes_t"]).all()]
+    by = "aes_t" if rated else "q"
+    found = []
+    for c in rated or clips:
+        if (c["upright"] or c["duration"] < longest or
+                (c["static"] and c["camera"] not in phone and c["scene"] not in included)):
+            continue
+        found.append({"value": best_window(c, longest, worst_share, by)[0], "clip": c, "time": c["time"],
+                      "group": c["camera"] if c["camera"] in uniform else None, "cam": c["camera"],
+                      "place": c["source"], "wide": c["scenic_score"] > wide})
+    if rated:
+        found += [{"value": p["aes"], "photo": p, "time": p["time"], "group": "a photo", "cam": None,
+                   "place": p["name"], "wide": False}
+                  for p in photos if not p["upright"] and np.isfinite(p["aes"])]
+    found.sort(key=lambda f: (-f["value"], f["place"]))
+
+    def goes(a: dict, b: dict, apart: float) -> bool:
+        if a["place"] == b["place"] or (a["group"] and a["group"] == b["group"]):
+            return False
+        return a["time"] is None or b["time"] is None or abs(a["time"] - b["time"]) >= apart
+
+    def search(n: int, apart: float, need_wide: bool) -> list[dict] | None:
+        best: tuple[float, list | None] = (-np.inf, None)
+        last_wide = max((i for i, f in enumerate(found) if f["wide"]), default=-1)
+
+        def add(start: int, got: list[dict], value: float, seen_wide: bool) -> None:
+            nonlocal best
+            if len(got) == n:
+                if value > best[0] and (seen_wide or not need_wide):
+                    best = (value, got)
+                return
+            left = n - len(got)
+            for i in range(start, len(found)):
+                f = found[i]
+                if value + left * f["value"] <= best[0] or (need_wide and not seen_wide and i > last_wide):
+                    return
+                if left == 1 and need_wide and not seen_wide and not f["wide"]:
+                    continue
+                if all(goes(f, g, apart) for g in got):
+                    add(i + 1, [*got, f], value + f["value"], seen_wide or f["wide"])
+        add(0, [], 0.0, False)
+        return best[1]
+
+    chosen = None
+    for n in range(len(durations), 0, -1):
+        for apart in (_OPENING_APART_SEC, _OPENING_APART_SEC / 3, _OPENING_APART_SEC / 10):
+            chosen = chosen or search(n, apart, True)
+        chosen = chosen or search(n, _OPENING_APART_SEC / 10, False)
+    if not chosen:
+        return []
+    # The best one first, then no two neighbours from one camera
+    order = min(itertools.permutations(range(len(chosen))), key=lambda o: (
+        sum(chosen[a]["cam"] == chosen[b]["cam"] for a, b in zip(o, o[1:])), o))
+    out = []
+    for i, dur in zip(order, durations):
+        f = chosen[i]
+        ss = best_window(f["clip"], dur, worst_share, by)[1] if "clip" in f else 0.0
+        out.append({**f, "clip_ss": ss})
+    return out
+
+
+def pick_phone_clips(clips: list[dict], taken: list[dict], room: int) -> list[dict]:
+    """
+    Which phone clips get a place in the film, best first: one per recording and one
+    per stop. A second one from a stop only when it shows something clearly else:
+    less alike than most pairs from different stops. taken: phone clips that are in
+    the film anyway (opening, includes); they count for their stops.
+    """
+    def one_stop(a: dict, b: dict) -> bool:
+        return a["time"] is not None and b["time"] is not None and abs(a["time"] - b["time"]) <= _STOP_SEC
+
+    everyone = [*taken, *clips]
+    other = [s for a, b in itertools.combinations(everyone, 2)
+             if not one_stop(a, b) and np.isfinite(s := _alike(a, b))]
+    different = float(np.percentile(other, 25)) if len(other) >= 20 else -np.inf
+    chosen: list[dict] = []
+    for c in clips:
+        there = [*taken, *chosen]
+        if len(there) >= room:
+            break
+        near = [x for x in there if one_stop(c, x)]
+        if any(x["source"] == c["source"] for x in there) or len(near) > 1:
+            continue
+        if not near or _alike(c, near[0]) < different:
+            chosen.append(c)
+    return chosen
 
 
 # ── The plan ──────────────────────────────────────────────────────────────────
@@ -294,21 +429,21 @@ def _fit_mood(clip: dict, energy: float, gps_weight: float) -> float:
 def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] = frozenset(),
               max_cam_run: int = 2, cam_pattern: list | None = None, same_moment_sec: float = 15.0,
               neighbour_gap_sec: float = 180.0, gps_weight: float = 0.0,
-              rounds: int | None = None, seed: int = 0) -> list[int]:
+              rounds: int | None = None, seed: int = 0, n_open: int = 0) -> list[int]:
     """
     Choose a clip for every slot, looking at the whole film at once.
     slots: in film order; {"start", "duration", "energy", "level"}, plus "fixed" =
     index into clips for a slot that is already decided (photo, phone clip).
     clips: {"scene", "duration", "camera", "source", "q_t", "q", "time", "end",
     "static", "emb", ...}; camera None = photo. Clips outside "fixed" with
-    "reserved" set are not used.
+    "reserved" set are not used. The first n_open slots are the opening: decided
+    already, and outside the order of the day.
     Returns clip indices, one per slot. Needs at least as many usable clips as
     free slots. Same input, same result.
     """
     n, m = len(slots), len(clips)
     fixed = {i: s["fixed"] for i, s in enumerate(slots) if s.get("fixed") is not None}
     free = [i for i in range(n) if i not in fixed]
-    n_open = min(_OPENING_SHOTS, max(1, n // 4))
     opening = np.arange(n) < n_open
     finale = np.arange(n) >= n - min(_FINALE_SHOTS, max(1, n // 6))
 
@@ -328,7 +463,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     for i, s in enumerate(slots):
         if i in fixed:
             continue
-        gain = max(w["w_opening"] if opening[i] else 1.0, w["w_finale"] if finale[i] else 1.0,
+        gain = max(w["w_finale"] if finale[i] else 1.0,
                    w["w_loud"] if s["level"] == "loud" else 1.0)
         want_cam = cam_pattern[free.index(i) % len(cam_pattern)] if cam_pattern else None
         at = (s["start"] - t0) / (t1 - t0) if t1 > t0 else 0.5
@@ -340,7 +475,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
             if key not in fits:
                 fits[key] = best_window(c, s["duration"], w["worst_frame_share"])[0]
             v = gain * fits[key] + w["w_mood"] * _fit_mood(c, s["energy"], gps_weight)
-            if not opening[i] and known[k]:
+            if known[k]:
                 off = abs(pos[k] - at)
                 if finale[i]:      # any of the late ones, or they could not be the best
                     off = 0.2 * off + max(0.0, _LATE_PART - pos[k])
@@ -368,7 +503,6 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
                 x[part] = np.minimum(x[part], 0.5 * w["w_order"])
         near = np.where(gap < neighbour_gap_sec,
                         1 - np.maximum(gap, 0) / max(neighbour_gap_sec, 1e-6), 0.0)
-        twice = np.where(apart < _OPENING_APART_SEC, 1.0, 0.0)
     src = np.array([c["source"] for c in clips])
     cam_ids = {c: i for i, c in enumerate(sorted({c["camera"] for c in clips if c["camera"]}))}
     cam = np.array([cam_ids.get(c["camera"], -1) for c in clips])
@@ -383,8 +517,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         look[np.ix_(has, has)] = np.clip((sim - lo) / max(hi - lo, 1e-6), 0, 1.5)
     always = _CONFLICT * clash + w["repeat_penalty"] * same_src + w["w_similar"] * (look > 1)
     beside = w["w_similar"] * look + w["w_neighbour_gap"] * near
-    in_opening = twice + 0.5 * ((cam[:, None] == cam[None, :]) & (cam >= 0)[:, None])
-    for a in (always, order, order_last, beside, in_opening):
+    for a in (always, order, order_last, beside):
         np.fill_diagonal(a, 0.0)
     limit_run = len({cam[k] for k in range(m) if cam[k] >= 0 and not clips[k].get("reserved")}) > 1
 
@@ -397,14 +530,10 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         v = unary[i].copy()
         used = seq[(seq >= 0) & (np.arange(n) != i)]
         v -= always[used].sum(0)
-        if opening[i]:
-            others = seq[opening & (np.arange(n) != i) & (seq >= 0)]
-            v -= in_opening[others].sum(0)
-        else:
-            rest = ~opening & (seq >= 0)
-            v -= (order_last if finale[i] else order)[seq[rest & (np.arange(n) < i)]].sum(0)
-            after = rest & (np.arange(n) > i)
-            v -= order[:, seq[after & ~finale]].sum(1) + order_last[:, seq[after & finale]].sum(1)
+        rest = ~opening & (seq >= 0)
+        v -= (order_last if finale[i] else order)[seq[rest & (np.arange(n) < i)]].sum(0)
+        after = rest & (np.arange(n) > i)
+        v -= order[:, seq[after & ~finale]].sum(1) + order_last[:, seq[after & finale]].sum(1)
         if i > 0 and seq[i - 1] >= 0:
             v -= beside[seq[i - 1]]
         if i < n - 1 and seq[i + 1] >= 0:
@@ -427,7 +556,6 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         idx = np.arange(n)
         s = sum(unary[i, seq[i]] for i in free)
         s -= always[np.ix_(seq, seq)].sum() / 2
-        s -= in_opening[np.ix_(seq[opening], seq[opening])].sum() / 2
         body, last = seq[~opening & ~finale], seq[finale & ~opening]
         s -= np.triu(order[np.ix_(body, body)], 1).sum() + order_last[np.ix_(body, last)].sum()
         s -= np.triu(order_last[np.ix_(last, last)], 1).sum()
@@ -498,7 +626,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
 def summary(edit: list[dict]) -> dict[str, float]:
     """Mean quality of the whole film and of its key parts (photos left out)."""
     shots = [e for e in edit if e.get("type") != "photo"]
-    n_open = min(_OPENING_SHOTS, max(1, len(shots) // 4))
+    n_open = sum(1 for e in edit if e.get("opening") and e.get("type") != "photo")
     n_last = min(_FINALE_SHOTS, max(1, len(shots) // 6))
 
     def mean(part: list[dict]) -> float:

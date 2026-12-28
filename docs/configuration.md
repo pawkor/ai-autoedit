@@ -70,14 +70,21 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 |-------|-----------|------|
 | `min_shot_sec` | `3.0` | Najkrótsze ujęcie, zdjęcie i film z telefonu. Głośna muzyka: min. do +0,5 s, zwrotki +1 do +2 s, spokojne fragmenty +2 do +3 s. |
 | `max_consecutive_cam` | `2` | Najwięcej ujęć z jednej kamery pod rząd, o ile jest z czego wybierać. |
-| `phone_cameras` | `phone` | Katalogi kamer z własnymi miejscami w filmie (ok. jedno na 35 s). Gdy to jedyna kamera, działa jak zwykła. |
-| `w_opening`, `w_loud`, `w_finale` | `2.0`, `1.5`, `2.0` | Ile razy więcej liczy się jakość w otwarciu, w najgłośniejszych fragmentach i w ostatnich ujęciach. |
+| `phone_cameras` | `phone` | Katalogi kamer z własnymi miejscami w filmie (ok. jedno na 35 s, jedno z postoju). Kolory telefonu nie są wyrównywane. Gdy to jedyna kamera, działa jak zwykła. |
+| `brightness_ban` | `25` | Klipy ciemniejsze niż ta średnia jasność klatki (0–255) nie grają. Działa też w trybie traditional. |
+| `w_loud`, `w_finale` | `1.5`, `2.0` | Ile razy więcej liczy się jakość w najgłośniejszych fragmentach i w ostatnich ujęciach. |
 | `w_mood` | `0.35` | Widoki do spokojnej muzyki, jazda i zakręty do energicznej. |
 | `chron_weight`, `w_order` | `0.20`, `3.0` | Trzymanie się godziny dnia; kara za cofnięcie się w czasie. |
 | `w_similar`, `w_neighbour_gap`, `repeat_penalty` | `0.4`, `0.15`, `0.08` | Kary: podobne sąsiednie ujęcia, sąsiednie z tej samej chwili, kolejne z tego samego nagrania. |
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Udział estetyki w jakości klatki; udział najsłabszej klatki w jakości ujęcia. |
 | `min_motion_score` | `5.0` | Klipy z mniejszym ruchem grają tylko, gdy nie ma nic innego. `0` = wyłączone. |
 | `cam_pattern` | *(puste)* | Wzorzec kolejności kamer — np. `aabaab`. Litera `a` = Cam A, `b` = Cam B. Puste = score-driven alternation. |
+
+### `[color_correct]`
+
+| Klucz | Domyślnie | Opis |
+|-------|-----------|------|
+| `match_cameras` | `true` | Wyrównanie kamer projektu: jasność, kontrast, nasycenie i balans bieli, jedna korekta na kamerę. Suwaki Picture działają na wierzchu. |
 
 ### `[video]`
 
@@ -206,14 +213,21 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 |-----|---------|-------------|
 | `min_shot_sec` | `3.0` | Shortest shot, photo and phone clip. Loud music: min to +0.5 s, verses +1 to +2 s, calm parts +2 to +3 s. |
 | `max_consecutive_cam` | `2` | Most shots in a row from one camera, as long as there is a choice. |
-| `phone_cameras` | `phone` | Camera folders with places of their own in the film (about one per 35 s). As the only camera it works like any other. |
-| `w_opening`, `w_loud`, `w_finale` | `2.0`, `1.5`, `2.0` | How many times more quality counts in the opening, the loudest parts and the last shots. |
+| `phone_cameras` | `phone` | Camera folders with places of their own in the film (about one per 35 s, one from each stop). Their colours are not matched. As the only camera it works like any other. |
+| `brightness_ban` | `25` | Clips darker than this mean brightness of the frame (0–255) never play. Traditional mode uses it as well. |
+| `w_loud`, `w_finale` | `1.5`, `2.0` | How many times more quality counts in the loudest parts and the last shots. |
 | `w_mood` | `0.35` | Views for calm music, riding and corners for energetic music. |
 | `chron_weight`, `w_order` | `0.20`, `3.0` | Keeping to the time of day; penalty for going back in time. |
 | `w_similar`, `w_neighbour_gap`, `repeat_penalty` | `0.4`, `0.15`, `0.08` | Penalties: neighbours that look alike, neighbours from one moment, more shots from one recording. |
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Aesthetics in the quality of a frame; the worst frame in the quality of a shot. |
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
 | `cam_pattern` | *(empty)* | Camera order pattern — e.g. `aabaab`. Letter `a` = Cam A, `b` = Cam B from Settings. Empty = score-driven alternation. |
+
+### `[color_correct]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `match_cameras` | `true` | Match the cameras of a project: brightness, contrast, saturation and white balance, one correction per camera. The Picture sliders go on top. |
 
 ### `[video]`
 
