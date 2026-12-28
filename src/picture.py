@@ -47,19 +47,32 @@ def _apply(rgb: np.ndarray, look: dict) -> np.ndarray:
     return np.clip(luma + (rgb - luma) * (1 + v * (1 - np.sign(v) * chroma)), 0, 1)
 
 
-def _measure(path: Path) -> dict | None:
-    """Pixels of road and vegetation in a frame; None for night, tunnels and
-    frames without road."""
+def read_small(path: Path) -> np.ndarray | None:
+    """A frame as 240x135 pixels, 0-1; None when it cannot be read."""
     from PIL import Image
     try:
         with Image.open(path) as im:
             im.draft("RGB", (480, 270))
-            rgb = np.asarray(im.convert("RGB").resize((240, 135)), float) / 255
+            return np.asarray(im.convert("RGB").resize((240, 135)), float) / 255
     except OSError:
         return None
+
+
+def is_dark(rgb: np.ndarray | None) -> bool:
+    """Night, a tunnel, or nothing to see at all."""
+    if rgb is None:
+        return True
     luma = rgb @ _LUMA
-    if luma.mean() < 0.14 or np.percentile(luma, 95) < 0.4:
+    return bool(luma.mean() < 0.14 or np.percentile(luma, 95) < 0.4)
+
+
+def _measure(path: Path) -> dict | None:
+    """Pixels of road and vegetation in a frame; None for night, tunnels and
+    frames without road."""
+    rgb = read_small(path)
+    if is_dark(rgb):
         return None
+    luma = rgb @ _LUMA
     top, low = rgb.max(-1), rgb.min(-1)
     road = ((top - low) < 0.16 * top) & (luma > 0.2) & (luma < 0.8)
     road[:len(road) // 2] = False
@@ -129,10 +142,11 @@ def _project_config(work_dir: Path) -> configparser.ConfigParser:
     return cp
 
 
-def camera_looks(work_dir: Path, log=lambda line: None) -> dict[str, dict]:
+def camera_looks(work_dir: Path, log=lambda line: None, cache: Path | None = None) -> dict[str, dict]:
     """{camera: look} of a project, measured on the frames of Analyze and kept in
     camera_looks.json until the next one. Empty with [color_correct]
-    match_cameras = false, or fewer than two cameras to match. Phones are left alone."""
+    match_cameras = false, or fewer than two cameras to match. Phones are left alone.
+    cache: another file to keep them in, for callers that must not write to projects."""
     work_dir = Path(work_dir)
     cp, auto = _project_config(work_dir), work_dir / "_autoframe"
     if not cp.getboolean("color_correct", "match_cameras", fallback=True):
@@ -150,7 +164,7 @@ def camera_looks(work_dir: Path, log=lambda line: None) -> dict[str, dict]:
     cameras = {c for c in camera_of.values() if c.lower() not in phones}
     if len(cameras) < 2:
         return {}
-    cache = auto / "camera_looks.json"
+    cache = cache or auto / "camera_looks.json"
     try:
         saved = json.loads(cache.read_text())
         looks = saved["looks"] if saved["key"] == key else None
@@ -208,6 +222,19 @@ def _daylight_frames(work_dir, scores, camera_of, cameras, cp) -> dict[str, list
             else [m for k, _, m in found if k == c] for c in cameras}
 
 
+# Tone mapping leaves HDR brighter and richer than the photos of the same phone;
+# this brings it close to them.
+_HDR_LOOK = {"gain": [1, 1, 1], "gamma": 0.68, "vibrance": -0.25}
+
+
+def sdr_vf(path: str, ffprobe: str = "ffprobe") -> str:
+    """Filters that turn an HDR recording (HLG, PQ) into BT.709, '' for all others.
+    First in every chain that decodes a recording or a clip cut from it."""
+    if not picture_info(str(path), ffprobe)[2].endswith(" hdr"):
+        return ""
+    return f"format=yuv420p10le,tonemapx=tonemap=bt2390:format=yuv420p10le:range=tv,{look_vf(_HDR_LOOK)},{_BACK_TO_YUV}"
+
+
 def look_vf(look: dict | None) -> str:
     """ffmpeg filters of a look, '' for none. In 10 bits, so the sky does not band."""
     if not look:
@@ -227,13 +254,15 @@ def look_vf(look: dict | None) -> str:
 # them too dark or too pale: players go by the description of the first one.
 STANDARD = "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 _TO_STANDARD = "out_color_matrix=bt709:out_range=tv"
+_BACK_TO_YUV = f"scale={_TO_STANDARD},{STANDARD}"
 
 
 # ── The frame ─────────────────────────────────────────────────────────────────
 
 @lru_cache(maxsize=4096)
 def picture_info(path: str, ffprobe: str = "ffprobe") -> tuple[int, int, str]:
-    """(width, height, "colour matrix range") as displayed; (0, 0, "") on failure."""
+    """(width, height, "matrix range") as displayed, with " hdr" added for HLG and PQ;
+    (0, 0, "") on failure."""
     try:
         if Path(path).suffix.lower() not in VIDEO_EXTS:
             from PIL import Image
@@ -242,26 +271,28 @@ def picture_info(path: str, ffprobe: str = "ffprobe") -> tuple[int, int, str]:
                 return (*(im.size[::-1] if turned else im.size), "")
         r = subprocess.run(
             [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-             "stream=width,height,color_space,color_range:stream_side_data=rotation", "-of", "json", path],
+             "stream=width,height,color_space,color_range,color_transfer:stream_side_data=rotation", "-of", "json", path],
             capture_output=True, text=True, timeout=10)
         s = json.loads(r.stdout)["streams"][0]
         turned = any(abs(int(d.get("rotation", 0))) % 180 == 90 for d in s.get("side_data_list", ()))
         size = (s["width"], s["height"])
         return (*(size[::-1] if turned else size),
-                f"{s.get('color_space', 'unknown')} {s.get('color_range', 'unknown')}")
+                f"{s.get('color_space', 'unknown')} {s.get('color_range', 'unknown')}"
+                + (" hdr" if s.get("color_transfer") in ("arib-std-b67", "smpte2084") else ""))
     except (OSError, ValueError, LookupError, subprocess.SubprocessError):
         return 0, 0, ""
 
 
-def to_standard(look: dict) -> str:
-    """Look alone, at the size of the source."""
-    return f"{look_vf(look)},scale={_TO_STANDARD},{STANDARD}"
+def to_standard(path: str, look: dict | None) -> str:
+    """Colours alone, at the size of the source; '' when there is nothing to change."""
+    colours = ",".join(p for p in (sdr_vf(path), look_vf(look)) if p)
+    return f"{colours},{_BACK_TO_YUV}" if colours else ""
 
 
 def shot_vf(path: str, width: int, height: int, look: dict | None = None, crop: bool = False,
             sliders: str = "", exact: str = "", tag: str = "") -> str:
     """
-    Whole filter chain of one shot: look, frame, exact length, sliders. A picture
+    Whole filter chain of one shot: colours, frame, exact length, sliders. A picture
     that does not fill the frame gets a blurred, darker copy of itself behind it;
     crop cuts it to the frame instead.
     tag: makes the inner labels unique when several chains share a filter graph.
@@ -270,8 +301,7 @@ def shot_vf(path: str, width: int, height: int, look: dict | None = None, crop: 
     out = _TO_STANDARD
     if colours.startswith("unknown") and h >= 720:
         out += ":in_color_matrix=bt709"          # ffmpeg would assume BT.601
-    first = look_vf(look)
-    first = first + "," if first else ""
+    first = "".join(p + "," for p in (sdr_vf(path), look_vf(look)) if p)
     if crop:
         body = f"{first}scale={width}:{height}:{out}:force_original_aspect_ratio=increase,crop={width}:{height}"
     elif not w or abs(w * height / (h * width) - 1) < 0.01:

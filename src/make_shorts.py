@@ -167,12 +167,13 @@ def make_clip(src: Path, ss: float, shot_dur: float,
     _enc_crop = (["-c:v", "h264_nvenc", "-rc", "constqp", "-qp", "18", "-preset", "p4"]
                  if USE_NVENC else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"])
     _fg_h = (int(height * 0.52) >> 1) << 1  # 52% of portrait height, even
-    _graded = f"[0:v]{to_standard(look)},split[a][b];" if look else ""
+    _colours = to_standard(str(src), look)
+    _graded = f"[0:v]{_colours},split[a][b];" if _colours else ""
     _fc = _graded + (
         # bg: center-crop to 9:16 first (no stretch), then scale + blur
-        f"{'[a]' if look else '[0:v]'}crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale={width}:{height}:flags=lanczos,boxblur=25:5[bg];"
+        f"{'[a]' if _graded else '[0:v]'}crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale={width}:{height}:flags=lanczos,boxblur=25:5[bg];"
         # fg: scale to target height keeping AR, then center-crop to target width
-        f"{'[b]' if look else '[0:v]'}scale=-2:{_fg_h}:flags=lanczos[fg_s];"
+        f"{'[b]' if _graded else '[0:v]'}scale=-2:{_fg_h}:flags=lanczos[fg_s];"
         f"[fg_s]crop={width}:{_fg_h}:(iw-{width})/2:0[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2[out]"
     )

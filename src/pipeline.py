@@ -463,7 +463,8 @@ async def apply_postprocess(
                     if _cdur > 0:
                         _fproc = await asyncio.create_subprocess_exec(
                             ffmpeg, "-ss", f"{_cdur * 0.5:.3f}", "-i", str(_clip_file),
-                            "-vframes", "1", "-q:v", "2", str(_hq_frame), "-y", "-loglevel", "quiet",
+                            "-vframes", "1", "-vf", picture.sdr_vf(str(_clip_file), ffprobe) or "null",
+                            "-q:v", "2", str(_hq_frame), "-y", "-loglevel", "quiet",
                             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                         )
                         await _fproc.wait()
@@ -1801,7 +1802,9 @@ async def run(params: dict, work_dir: Path,
                 continue
             proc = await asyncio.create_subprocess_exec(
                 ffmpeg, *hwaccel, "-ss", f"{dur * frac:.3f}", "-i", str(sf),
-                "-vframes", "1", "-vf", "scale=640:-2,crop=iw:ih*0.65:0:0", "-q:v", "4", "-update", "1",
+                "-vframes", "1", "-vf", ",".join(p for p in (
+                    "scale=640:-2,crop=iw:ih*0.65:0:0", picture.sdr_vf(str(sf), ffprobe)) if p),
+                "-q:v", "4", "-update", "1",
                 str(out_jpg), "-y", "-loglevel", "error",
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             )
@@ -2054,7 +2057,8 @@ async def run(params: dict, work_dir: Path,
                     _dur_sec = float(_dur_raw.decode().strip() or "0")
                     _fp = await asyncio.create_subprocess_exec(
                         ffmpeg, "-y", "-ss", str(_dur_sec / 2), "-i", str(_sf),
-                        "-frames:v", "1", "-q:v", "2", str(_frame_out),
+                        "-frames:v", "1", "-vf", picture.sdr_vf(str(_sf), ffprobe) or "null",
+                        "-q:v", "2", str(_frame_out),
                         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                     )
                     await _fp.wait()
