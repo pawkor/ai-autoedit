@@ -2128,6 +2128,8 @@ class TestRecordingTimes:
 class TestFrameScores:
     def test_cache(self, clip_scan, tmp_path, monkeypatch, capsys):
         import json
+        import frame_store
+        import numpy as np
         cut = tmp_path / "autocut"
         cut.mkdir()
         for n in ("A-clip-000", "B-clip-000", "P-photo-001"):
@@ -2135,7 +2137,13 @@ class TestFrameScores:
         seen = []
         monkeypatch.setattr(clip_scan, "AUTO_DIR", tmp_path)
         monkeypatch.setattr(clip_scan, "_probe_duration", lambda f: 6.0)
-        monkeypatch.setattr(clip_scan, "_score_frames", lambda ps: seen.extend(ps) or [0.2] * len(ps))
+        monkeypatch.setattr(clip_scan, "sdr_vf", lambda *a: "")
+
+        def score(ps, keep):
+            seen.extend(ps)
+            keep.update({str(p): np.ones(3, np.float16) for p in ps})
+            return [0.2] * len(ps)
+        monkeypatch.setattr(clip_scan, "_score_frames", score)
         monkeypatch.setattr(clip_scan, "_aesthetic_scores", lambda ps, e=None: [5.0] * len(ps))
         monkeypatch.setattr(clip_scan, "_release_model", lambda: None)
         monkeypatch.setattr(clip_scan, "_write_motion_cache", lambda *a, **k: None)
@@ -2156,7 +2164,12 @@ class TestFrameScores:
         assert set(got) == {"A-clip-000", "B-clip-000", "P-photo-001"} and len(seen) == 9
         assert got["P-photo-001"]["aes"] == [5.0]
         assert got["A-clip-000"]["t"] == [0.75, 2.25, 3.75, 5.25] and got["A-clip-000"]["dur"] == 6.0
+        assert {n: len(e) for n, e in frame_store.load(tmp_path).items()} == {
+            "A-clip-000": 4, "B-clip-000": 4, "P-photo-001": 1}
         assert run() == got and not seen
+        (tmp_path / frame_store.NAME).unlink()          # scores from before the embeddings
+        run()
+        assert len(seen) == 9
         (cut / "B-clip-000.mp4").write_bytes(b"22")
         run()
         assert len(seen) == 4
@@ -2755,3 +2768,343 @@ class TestShortRates:
         graph, out = make_shorts.build_xfade_graph(3, 1.5, ["fade", "fade"], 0.2, rate)
         _ff(*[a for c in clips for a in ("-i", c)], "-filter_complex", graph, "-map", out, tmp_path / "s.mp4")
         assert len(_packet_times(tmp_path / "s.mp4")) == pytest.approx(4.1 * 60, abs=2)
+
+
+# ── Places, taste (round 11) ─────────────────────────────────────────────────
+
+def _spot(camera, time, pos=None, view=None):
+    import numpy as np
+    return {"camera": camera, "time": time, "pos": pos, "view": None if view is None else np.array(view, float)}
+
+
+class TestSamePlace:
+    A, NEAR, FAR = (60.0, 7.0), (60.001, 7.0), (60.1, 7.0)
+
+    def same(self, *shots):
+        import edit_plan
+        return edit_plan.same_place(list(shots), {"phone"})
+
+    def test_position_decides_when_known(self):
+        s = self.same(_spot("helmet", 0, self.A), _spot("back", 9000, self.NEAR), _spot("helmet", 5, self.FAR))
+        assert s[0, 1] and s[1, 0] and not s[0, 2] and not s[0, 0]
+
+    def test_alike_from_a_little_further_is_the_same_view(self):
+        km = (60.02, 7.0)
+        s = self.same(_spot("a", 0, self.A, [1, 0]), _spot("a", 900, km, [1, 0]),
+                      _spot("a", 900, km, [0, 1]), _spot("a", 0, self.FAR, [1, 0]))
+        assert s[0, 1] and not s[0, 2] and not s[0, 3]
+
+    def test_time_decides_without_position(self):
+        s = self.same(_spot("a", 0), _spot("b", 50), _spot("b", 200), _spot(None, 300), _spot("phone", 600))
+        assert s[0, 1] and not s[0, 2] and s[3, 4] and not s[2, 3]
+        assert not self.same(_spot(None, None), _spot(None, None)).any()
+
+    def test_place_twice_at_most_and_a_minute_apart(self):
+        import edit_plan
+        t = TestPlanFilm()
+        clips = t.day(120)
+        spots = [_spot(c["camera"], c["time"], (60 + i // 3, 7.0)) for i, c in enumerate(clips)]
+        same = edit_plan.same_place(spots, set())
+        for c in clips:
+            c["q"] = c["q"] * 0.4 + (0.6 if int(c["scene"][1:]) // 3 == 9 else 0)   # one place is the best
+        film = t.plan(t.slots(20), clips, same=same)
+        at = {}
+        for i, c in enumerate(film):
+            at.setdefault(int(c["scene"][1:]) // 3, []).append(i * 4.0)
+        assert max(map(len, at.values())) <= edit_plan.PLACE_SHOTS
+        assert all(b - a >= edit_plan.PLACE_GAP_SEC for v in at.values() for a, b in zip(v, v[1:]))
+
+    def test_uniform_camera_gets_a_quarter(self):
+        t = TestPlanFilm()
+        clips = t.day(160)
+        for c in clips:
+            c["q"] = c["q"] * 0.4 + (0.6 if c["camera"] == "back" else 0)
+        cams = [c["camera"] for c in t.plan(t.slots(24), clips, uniform={"back"}, rounds=None)]
+        assert 0 < cams.count("back") <= 6
+        assert "helmet helmet helmet helmet" not in " ".join(cams)
+
+    def test_photos_of_one_view_go_far_apart(self):
+        import numpy as np
+        import edit_plan
+        ev = [{"kind": "photo", "name": n, "want": w, "time": t} for n, w, t in
+              (("a", 100.0, 1000), ("b", 101.0, 1010), ("other", 100.0, 5000))]
+        same = np.zeros((3, 3), bool)
+        same[0, 1] = same[1, 0] = True
+        edit_plan.spread_places(ev, same, 10.0, 220.0, {})
+        assert ev[1]["want"] - ev[0]["want"] >= 2 * edit_plan.PLACE_GAP_SEC - 1
+        assert ev[2]["want"] == 100.0 and "within" not in ev[2]
+
+    def test_place_of_the_opening_comes_back_after_a_minute(self):
+        import numpy as np
+        import edit_plan
+        ev = [{"kind": "photo", "name": "a", "want": 20.0, "time": 1000}]
+        edit_plan.spread_places(ev, np.zeros((1, 1), bool), 10.0, 220.0, {0: 5.0})
+        assert ev[0]["want"] >= 5 + edit_plan.PLACE_GAP_SEC
+
+    def test_opening_leaves_out_a_place_with_two_photos(self):
+        import numpy as np
+        import edit_plan
+        clips = [_clip(f"c{i}", "helmet", time=i * 9000.0) for i in range(6)]
+        for i, c in enumerate(clips):
+            c |= {"aes_t": np.full(len(c["q_t"]), 5.0 + (i == 2)), "upright": False, "static": False}
+
+        def first():
+            return edit_plan.choose_opening([4.0], clips, [], set(), set(), 0.4)[0]["clip"]["scene"]
+        assert first() == "c2"
+        clips[2]["crowded"] = True
+        assert first() != "c2"
+
+
+class TestHdr:
+    def info(self, monkeypatch, transfer):
+        import picture
+        monkeypatch.setattr(picture, "picture_info", lambda *a, **k: (320, 180, f"yuv420p10le tv bt2020{transfer}"))
+        return picture.sdr_vf("x.mov")
+
+    def test_only_hdr_is_converted(self, monkeypatch):
+        assert "tonemapx" in self.info(monkeypatch, " hdr") and self.info(monkeypatch, "") == ""
+
+    def test_probe_recognises_hlg_and_pq(self, tmp_path):
+        import subprocess
+        import picture
+        for transfer, hdr in (("arib-std-b67", True), ("smpte2084", True), ("bt709", False)):
+            f = tmp_path / f"{transfer}.mov"
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=64x64:d=0.2", "-vf",
+                 f"format=yuv420p10le,setparams=color_trc={transfer}:color_primaries=bt2020:colorspace=bt2020nc",
+                 "-c:v", "libx264", str(f)], capture_output=True)
+            if r.returncode:
+                pytest.skip("no 10-bit x264 here")
+            assert bool(picture.sdr_vf(str(f))) is hdr
+
+
+@pytest.fixture
+def taste_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_AUTOEDIT_DATA", str(tmp_path))
+    return tmp_path / "taste"
+
+
+def _taste_clip(cid, project="/p", source="s", time=None, q=0.5, camera="helmet"):
+    return {"id": cid, "project": project, "scene": cid, "camera": camera, "source": source,
+            "ss": 0.0, "q": q, "dur": 4.0, "motion": 5.0, "time": time}
+
+
+class TestTasteStore:
+    def pairs(self, home, n=3):
+        import taste
+        for i in range(1, n + 1):
+            taste.append_line(home / "pairs.jsonl", {"id": i, "a": f"a{i}", "b": f"b{i}"})
+
+    def test_rate_undo_and_come_back(self, taste_home):
+        import taste
+        self.pairs(taste_home)
+        taste.rate(1, "a")
+        taste.rate(2, "same")
+        with pytest.raises(ValueError):
+            taste.rate(2, "b")                          # already rated
+        with pytest.raises(ValueError):
+            taste.rate(9, "b")
+        assert taste.undo() == 2 and [p["id"] for p in taste.waiting(taste.ratings())] == [2, 3]
+        taste.rate(2, "b")
+        assert taste.ratings() == {1: "a", 2: "b"}      # read from disk every time
+        assert taste.undo() == 2 and taste.undo() == 1 and taste.undo() is None
+
+    def test_line_cut_off_by_a_restart(self, taste_home):
+        import taste
+        self.pairs(taste_home)
+        taste.rate(1, "a")
+        with open(taste_home / "ratings.jsonl", "a") as f:
+            f.write('{"pair": 2, "cho')
+        taste.rate(3, "b")
+        assert taste.ratings() == {1: "a", 3: "b"}
+
+    def _pool(self, monkeypatch, n=60, projects=4):
+        import taste
+        pool = object.__new__(taste.Pool)
+        pool.marked, pool._info = {}, {}
+        pool.clips = {Path(f"/p{p}"): [
+            {"project": f"/p{p}", "scene": f"p{p}c{i}", "path": "", "camera": "ab"[i % 2], "source": f"s{i}",
+             "duration": 8.0, "ss": 0.0, "q": 0.5, "better": i % 4 < 2, "mark": None, "offset": 0.0}
+            for i in range(n)] for p in range(projects)}
+        monkeypatch.setattr(taste.Pool, "info", lambda s, p: {
+            "times": {f"s{i}": 1e6 + i * 1000.0 for i in range(n)}, "looks": {}, "config": None})
+        serial = iter(range(10 ** 6))
+        monkeypatch.setattr(taste, "_cut", lambda c, info, film=True: _taste_clip(
+            f"{next(serial):016x}", c["project"], c["source"], c["time"], c["q"]) | {"scene": c["scene"]})
+        return pool
+
+    def test_drawing_pairs(self, taste_home, monkeypatch):
+        import collections
+        import taste
+        taste.prepare(self._pool(monkeypatch), 100, weak=False)
+        pairs = taste.read_lines(taste_home / "pairs.jsonl")
+        clips = {c["id"]: c for c in taste.read_lines(taste_home / "clips.jsonl")}
+        assert [p["id"] for p in pairs] == list(range(1, 101))
+        again = [p for p in pairs if "repeats" in p]
+        assert [p["id"] for p in again] == [20, 40, 60, 80, 100]
+        for p in again:
+            first = pairs[p["repeats"] - 1]
+            assert (p["a"], p["b"]) == (first["b"], first["a"]) and 6 < p["id"] - first["id"] < 20
+        shown = collections.Counter((clips[p[k]]["project"], clips[p[k]]["scene"]) for p in pairs for k in "ab")
+        assert max(shown.values()) <= 3
+        new = [(clips[p["a"]], clips[p["b"]]) for p in pairs if "repeats" not in p]
+        assert 0.4 < sum(a["project"] == b["project"] for a, b in new) / len(new) < 0.8
+        assert not any(taste.neighbours(a, b) for a, b in new)
+        assert not any(set(p) - {"id", "a", "b", "repeats"} for p in pairs)
+
+    def test_preparing_stops_when_asked(self, taste_home, monkeypatch):
+        import taste
+        asked = iter([False, False, True])
+        taste.prepare(self._pool(monkeypatch), 50, stop=lambda: next(asked), weak=False)
+        assert len(taste.read_lines(taste_home / "pairs.jsonl")) == 2
+
+    def test_which_clips(self, tmp_path):
+        import json
+        import taste
+        root = tmp_path / "2026" / "day"
+        auto = root / "_autoframe"
+        (auto / "autocut").mkdir(parents=True)
+        (root / "inner" / "_autoframe").mkdir(parents=True)
+        rows = {"A-clip-001": 100, "A-clip-002": 100, "A-clip-003": 5, "A-clip-004": 100, "P-photo-001": 100,
+                "highlight-scene-001": 100, "A-clip-005": 100}
+        for s in rows:
+            (auto / "autocut" / f"{s}.mp4").write_bytes(b"x")
+        (auto / "scene_scores.csv").write_text("scene,score,aesthetic_score,avg_brightness,offset_sec\n" + "".join(
+            f"{s},0.2,5,{b},0\n" for s, b in rows.items()))
+        (auto / "camera_sources.csv").write_text("source,camera\nA,helmet\n")
+        (auto / "duration_cache.json").write_text(json.dumps(
+            {f"{s}.mp4": 2.0 if s == "A-clip-004" else 8.0 for s in rows}))
+        (auto / "manual_overrides.json").write_text('{"A-clip-002": "ban"}')
+        assert taste.projects(tmp_path) == [root]
+        assert {c["scene"]: c["mark"] for c in taste.project_clips(root)} == {
+            "A-clip-001": None, "A-clip-002": "ban", "A-clip-005": None}
+
+
+class TestTasteEndpoints:
+    def test_answers_and_pause(self, taste_home, monkeypatch):
+        import json
+        from fastapi import HTTPException
+        from webapp.routers import taste as rt
+        monkeypatch.setattr(rt, "_wake", lambda: None)
+        TestTasteStore().pairs(taste_home, 6)
+        assert rt.taste_rate({"pair": 1, "choice": "b"})["rated"] == 1
+        with pytest.raises(HTTPException):
+            rt.taste_rate({"pair": 1, "choice": "b"})
+        state = rt.taste_undo()
+        assert state["rated"] == 0 and [p["id"] for p in state["next"]] == [1, 2, 3, 4, 5]
+        assert set(state["next"][0]) == {"id", "a", "b"}            # nothing to be swayed by
+        assert "/data" not in json.dumps(state)
+        job = type("J", (), {"status": "running", "shorts_running": False})()
+        monkeypatch.setitem(rt.jobs, "t", job)
+        assert rt._busy() and rt.taste_state()["paused"]
+        job.status = "done"
+        job.shorts_running = True
+        assert rt._busy()
+        assert not rt.taste_settings({"enabled": False})["enabled"]
+        for bad in ("../../etc", "a" * 16, "x"):
+            with pytest.raises(HTTPException):
+                rt.taste_clip(bad)
+
+    def test_training_needs_ratings(self, taste_home):
+        import asyncio
+        from fastapi import HTTPException
+        from webapp.routers import taste as rt
+        with pytest.raises(HTTPException):
+            asyncio.run(rt.taste_train())
+
+
+class TestTasteModel:
+    def rated(self, n, taste_of, seed=0, dim=24):
+        import numpy as np
+        rnd = np.random.default_rng(seed)
+        w = rnd.normal(size=dim)
+        clips, scored, pairs, done = {}, {}, [], {}
+        for i in range(1, n + 1):
+            for k in "ab":
+                cid = f"{k}{i}"
+                clips[cid] = _taste_clip(cid, time=len(clips) * 1000.0, q=float(rnd.random()))
+                e = rnd.normal(size=dim)
+                scored[cid] = {"emb": np.stack([e, e]), "clip": [0.1, 0.1], "aes": [5.0, 5.0], "sharp": [9.0, 9.0]}
+            pairs.append({"id": i, "a": f"a{i}", "b": f"b{i}"})
+            d = (scored[f"a{i}"]["emb"][0] - scored[f"b{i}"]["emb"][0]) @ w
+            done[i] = str(rnd.choice(["a", "b"])) if taste_of == "random" else "a" if d + rnd.logistic() > 0 else "b"
+        return clips, scored, done, pairs
+
+    def test_learns_a_known_taste_and_rejects_noise(self, monkeypatch):
+        import taste_model as m
+        monkeypatch.setattr(m, "_ROUNDS", 1)
+        model, r = m.train(*self.rated(150, "known"), [], report=lambda s: None)
+        assert r["accepted"] and r["model"] > 0.75 > r["present"]
+        _, r = m.train(*self.rated(150, "random"), [], report=lambda s: None)
+        assert not r["accepted"] and 0.3 < r["model"] < 0.65
+
+    def test_neighbours_of_tested_clips_are_not_trained_on(self):
+        import numpy as np
+        import taste_model as m
+        clips, scored, done, pairs = self.rated(12, "known")
+        clips["a2"]["time"] = clips["b7"]["time"] + 60                 # same place
+        both = {c: {**clips[c], **scored[c]} for c in clips}
+        data = m.Data(both, [(p["a"], p["b"], 1.0, False) for p in pairs] + [("b3", "a3", 0.0, True)], [("a4", "b9")])
+        rows = np.arange(14)
+        assert 6 not in data.train_on(rows, np.array([1]))              # neighbour of a2
+        assert 12 not in data.train_on(rows, np.array([2]))             # the repeat
+        assert 13 not in data.train_on(rows, np.array([3]))             # weak pair with the same clip
+        assert 5 in data.train_on(rows, np.array([1]))
+
+    def test_rating_frames_matches_the_fit(self):
+        import numpy as np
+        import taste_model as m
+        clips, scored, done, pairs = self.rated(60, "known")
+        both = {c: {**clips[c], **scored[c]} for c in clips}
+        data = m.Data(both, [(p["a"], p["b"], float(done[p["id"]] == "a"), False) for p in pairs], [])
+        w_emb, w_raw, how = m.final(data)
+        model = {"w_emb": w_emb, "w_raw": w_raw, "emb_mean": data.emb_mean, "emb_size": data.emb_size,
+                 "raw_mean": data.raw_mean, "raw_size": data.raw_size}
+        diff = [m.rate_with(model, both[p["a"]]).mean() - m.rate_with(model, both[p["b"]]).mean() for p in pairs]
+        assert np.allclose(diff, data.predict(np.arange(60), np.arange(60), how), atol=0.02)
+
+    def test_when_it_is_used(self, taste_home):
+        import numpy as np
+        import taste
+        import taste_model as m
+        assert m.in_use("x") == (None, "no model yet")
+        taste_home.mkdir(parents=True)
+
+        def save(accepted):
+            np.savez(taste_home / "model.npz", accepted=accepted, backbone="x")
+        save(False)
+        assert m.in_use("x")[0] is None and "not clearly better" in m.in_use("x")[1]
+        save(True)
+        assert m.in_use("x")[0] is not None
+        assert m.in_use(None)[0] is None and m.in_use("other")[0] is None
+        taste.write_json(taste_home / "settings.json", {"enabled": False})
+        assert m.in_use("x")[0] is None
+
+    def test_share_in_the_quality(self):
+        import numpy as np
+        import edit_plan
+
+        def rate(liked=None, share=0.0):
+            clips = [_clip(f"c{i}", "helmet") | {"score": 0.1 * i, "aesthetic": 5.0 + i} for i in range(4)]
+            frames = {c["scene"]: {"t": [1.0, 3.0], "clip": [0.1 * i, 0.1 * i + 0.05], "aes": [5.0 + i] * 2,
+                                   "sharp": [9.0, 9.0]} for i, c in enumerate(clips)}
+            edit_plan.rate_frames(clips, frames, set(), 0.5, liked, share)
+            return clips
+        plain = np.array([c["q"] for c in rate()])
+        assert (plain == [c["q"] for c in rate({}, 0.5)]).all()
+        liked = {"c0": np.array([1.0, 0.0])}
+        mixed = np.array([c["q"] for c in rate(liked, 0.5)])
+        assert np.allclose(mixed[0], 0.5 * plain[0] + 0.5 * liked["c0"]) and (mixed[1:] == plain[1:]).all()
+        clips = rate(liked, 0.5)
+        photos = [{"scene": "p-photo-001", "aes": 6.0}]
+        edit_plan.rate_opening(clips, photos, {**liked, "p-photo-001": np.array([1.0])}, 0.5)
+        assert clips[0]["open_t"][0] > clips[0]["open_t"][1] and 0.5 < photos[0]["open"] <= 1
+
+    def test_frame_embeddings_round_trip(self, tmp_path):
+        import numpy as np
+        import frame_store
+        assert frame_store.backbone(tmp_path) is None and frame_store.load(tmp_path) == {}
+        frame_store.save(tmp_path, {"b": np.ones((2, 3)), "a": np.zeros((1, 3))}, "m|x")
+        got = frame_store.load(tmp_path, "m|x")
+        assert {k: v.shape for k, v in got.items()} == {"a": (1, 3), "b": (2, 3)} and got["b"].all()
+        assert frame_store.load(tmp_path, "other") == {} and frame_store.backbone(tmp_path) == "m|x"
