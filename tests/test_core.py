@@ -811,6 +811,14 @@ class TestManualInclude:
     def test_lowest_quality(self, tmp_path, monkeypatch, dry):
         self._check(_Project(tmp_path, monkeypatch), dry)
 
+    def test_dark_means_below_25(self, tmp_path, monkeypatch, dry):
+        p = _Project(tmp_path, monkeypatch, n=60)
+        for i, r in enumerate(p.rows.values()):
+            r["avg_brightness"] = 26 if i % 2 else 24
+        p.run(dry_run=dry)
+        assert {int(s["scene"][-3:]) % 2 for s in p.run(dry_run=dry)} == {1}
+
+    @pytest.mark.parametrize("dry", [True, False])
     def test_brightness(self, tmp_path, monkeypatch, dry):
         p = _Project(tmp_path, monkeypatch)
         p.rows[self.X].update(score=0.9, avg_brightness=5)
@@ -1431,7 +1439,8 @@ def _clip(name, camera="helmet", time=None, q=0.5, dur=10.0, **kw):
     return {"scene": name, "camera": camera, "source": name, "duration": dur, "time": time,
             "end": None if time is None else time + dur, "q_t": t, "q": np.full(len(t), float(q)),
             "emb": None, "static": False, "action_n": 0.5, "scenic_n": 0.5, "motion_n": 0.5,
-            "gps_n": 0.0, **kw}
+            "gps_n": 0.0, "scenic_score": 0.2, "upright": False,
+            "aes_t": np.full(len(t), kw.pop("aes", 5.0)), **kw}
 
 
 class TestSchedule:
@@ -1548,25 +1557,27 @@ class TestPlanFilm:
         return [_clip(f"c{i:03d}", cams[i % len(cams)], time=i * 300.0, q=rnd.random(), **kw)
                 for i in range(n)]
 
-    def test_opening_is_the_best_of_the_day_and_the_rest_in_order(self):
+    def test_opening_stays_and_the_rest_is_in_order(self):
         clips = self.day()
-        film = self.plan(self.slots(24), clips)
-        q = [c["q"][0] for c in film]
-        top = sorted((c["q"][0] for c in clips), reverse=True)
-        assert min(q[:4]) >= top[12]
-        assert {c["camera"] for c in film[:4]} == {"helmet", "back"}
-        opening = sorted(c["time"] for c in film[:4])
-        assert min(b - a for a, b in zip(opening, opening[1:])) >= 300
+        slots = self.slots(24)
+        for i, k in enumerate((90, 3, 60, 31)):
+            slots[i]["fixed"], clips[k]["reserved"] = k, True
+        film = self.plan(slots, clips, n_open=4)
+        assert [c["scene"] for c in film[:4]] == ["c090", "c003", "c060", "c031"]
         times = [c["time"] for c in film[4:]]
         back = [a - b for a, b in zip(times, times[1:])]
         assert max(back[:-3]) <= 1800 and max(back) <= 3600 + 600
-        assert times[-1] - times[0] > 0.6 * 120 * 300
+        assert times[0] < 0.2 * 120 * 300 and times[-1] - times[0] > 0.6 * 120 * 300
 
     def test_loudest_and_last_shots_get_the_best(self):
         levels = ["mid"] * 6 + ["loud"] * 6 + ["mid"] * 12
-        film = self.plan(self.slots(24, levels), self.day())
+        # A finale out of the last quarter of the day needs something to choose from.
+        clips = self.day(200, seed=1)
+        for c in clips:
+            c["q"] = c["q"] ** 3                        # few very good ones
+        film = self.plan(self.slots(24, levels), clips)
         q = [float(c["q"][0]) for c in film]
-        mid = q[4:6] + q[12:21]
+        mid = q[:6] + q[12:21]
         assert sum(q[6:12]) / 6 > sum(mid) / len(mid)
         assert sum(q[-3:]) / 3 > sum(mid) / len(mid)
 
@@ -1645,6 +1656,300 @@ class TestPlanFilm:
         assert [c["scene"] for c in first] == [c["scene"] for c in self.plan(slots, clips, rounds=1500)]
 
 
+class TestOpening:
+    """The first shots: the most beautiful ones of all sources."""
+
+    def choose(self, clips, photos=(), phone=(), included=(), n=4):
+        import edit_plan
+        return edit_plan.choose_opening([4.0] * n, clips, list(photos), set(phone), set(included), 0.4)
+
+    @staticmethod
+    def names(got):
+        return {(o.get("clip") or o["photo"]).get("scene") or o["photo"]["name"] for o in got}
+
+    def day(self, **kw):
+        return [_clip(f"{cam}{i}", cam, time=i * 1800.0 + d, aes=4.0 + 0.01 * i, scenic_score=0.1 + 0.001 * i, **kw)
+                for i in range(20) for cam, d in (("helmet", 0.0), ("back", 60.0), ("phone", 120.0))]
+
+    @staticmethod
+    def photo(name, time, aes, upright=False):
+        return {"name": name, "path": f"/{name}", "time": time, "aes": aes, "upright": upright}
+
+    def test_most_beautiful_of_all_sources_from_different_places(self):
+        clips = self.day()
+        by = {c["scene"]: c for c in clips}
+        for n, v in (("helmet3", 6.0), ("back3", 5.9), ("back9", 5.5), ("phone14", 5.8)):
+            by[n]["aes_t"][:] = v                       # back3 shows the place of helmet3
+        by["helmet3"]["scenic_score"] = 0.9
+        got = self.choose(clips, [self.photo("a.jpg", 17 * 1800.0, 5.7), self.photo("b.jpg", 6 * 1800.0, 5.6)],
+                          phone=["phone"])
+        assert self.names(got) == {"helmet3", "phone14", "a.jpg", "back9"}
+        assert got[0]["value"] == max(o["value"] for o in got)
+
+    def test_nothing_upright_static_or_too_short(self):
+        clips = self.day()
+        for c, kw in zip(clips, ({"upright": True}, {"static": True}, {"duration": 3.5})):
+            c.update(kw)
+            c["aes_t"][:] = 9.0
+        got = self.choose(clips, [self.photo("a.jpg", 0.0, 9.0, upright=True)])
+        assert len(got) == 4 and max(o["value"] for o in got) < 5
+        assert "helmet0" not in self.names(got) and "back0" in self.names(self.choose(clips, included=["back0"]))
+
+    def test_one_wide_view_even_when_it_is_not_the_most_beautiful(self):
+        clips = self.day()
+        for c in clips:
+            c["scenic_score"] = 0.1
+        view = next(c for c in clips if c["scene"] == "helmet2")
+        view["scenic_score"], view["aes_t"][:] = 0.9, 3.0
+        assert "helmet2" in self.names(self.choose(clips))
+
+    def test_camera_with_similar_shots_gets_one_place(self):
+        import numpy as np
+        import edit_plan
+        rnd = np.random.default_rng(1)
+        clips = self.day()
+        for c in clips:
+            v = np.eye(64)[0] * (6 if c["camera"] == "back" else 1) + rnd.normal(size=64) * 0.3
+            c["emb"] = v / np.linalg.norm(v)
+            c["aes_t"] += c["camera"] == "back"
+        assert edit_plan.uniform_cameras(clips, {"phone"}) == {"back"}
+        assert sum(o["cam"] == "back" for o in self.choose(clips, phone=["phone"])) == 1
+        assert not edit_plan.uniform_cameras([c for c in clips if c["camera"] == "back"], set())
+
+    def test_short_day_gets_closer_places(self):
+        got = self.choose([_clip(f"c{i}", time=i * 240.0) for i in range(8)])
+        times = sorted(o["time"] for o in got)
+        assert len(got) == 4 and min(b - a for a, b in zip(times, times[1:])) >= 180
+
+    def test_without_aesthetics_goes_by_quality(self):
+        clips = [_clip(f"c{i}", time=i * 3600.0, aes=float("nan"), q=i / 10) for i in range(8)]
+        assert self.names(self.choose(clips)) == {"c4", "c5", "c6", "c7"}
+
+    def test_in_the_film(self, tmp_path, monkeypatch):
+        p = _Project(tmp_path, monkeypatch, n=130)
+        p.cams = {f"S{i}": "helmet" for i in range(10)}
+        p.times = {f"S{i}": 1.8e9 + i * 7200 for i in range(10)}
+        best = {"S2-clip-002", "S4-clip-014", "S7-clip-027", "S9-clip-039"}
+        p.frames = {s: {"t": [2.0, 5.0, 8.0], "clip": [0.1] * 3, "sharp": [100.0] * 3,
+                        "aes": [4.0, 7.0, 7.0] if s in best else [4.0, 4.1, 4.2]} for s in p.rows}
+        seq = p.run()                                   # 14 slots, a quarter of them opens
+        assert {s["scene"] for s in seq[:3]} < best
+        assert all(s["clip_ss"] > 2.0 for s in seq[:3])
+        _check_film(seq)
+        assert [s["scene"] for s in p.run(dry_run=False)] == [s["scene"] for s in seq]
+
+
+class TestPhoneStops:
+    def pick(self, clips, taken=(), room=9):
+        import edit_plan
+        return [c["scene"] for c in edit_plan.pick_phone_clips(clips, list(taken), room)]
+
+    @staticmethod
+    def clips():
+        import numpy as np
+        rnd = np.random.default_rng(2)
+        out = []
+        for i, (t, q) in enumerate([(0, .9), (120, .8), (300, .7), (4000, .6), (4500, .5),
+                                    *((9000 + 3600 * k, .4 - .01 * k) for k in range(5))]):
+            v = rnd.normal(size=32) + 1.5
+            out.append(_clip(f"p{i}", "phone", time=float(t), q=q, emb=v / np.linalg.norm(v)))
+        out[1]["emb"] = out[0]["emb"]                   # the same waterfall twice
+        out[4]["emb"] = out[3]["emb"]
+        return out
+
+    def test_one_per_stop(self):
+        clips = self.clips()
+        clips[2]["emb"] = clips[0]["emb"]
+        assert self.pick(clips) == ["p0", "p3", *(f"p{i}" for i in range(5, 10))]
+        assert self.pick(clips, room=3) == ["p0", "p3", "p5"]
+
+    def test_second_one_when_it_shows_something_else(self):
+        clips = self.clips()
+        clips[2]["emb"] = -clips[0]["emb"]
+        clips[4]["emb"], clips[4]["time"] = -clips[3]["emb"], 4000 + 601.0
+        got = self.pick(clips)
+        assert got[:2] == ["p0", "p2"] and "p1" not in got and "p4" in got
+
+    def test_include_or_opening_counts_for_its_stop(self):
+        clips = self.clips()
+        assert "p0" not in self.pick([clips[0], *clips[2:]], taken=[clips[1]])
+
+    def test_two_recordings_only_without_a_clock(self):
+        clips = [_clip("a", "phone"), {**_clip("b", "phone"), "source": "a"}, _clip("c", "phone")]
+        assert self.pick(clips) == ["a", "c"]
+
+
+# ── The picture: one look per camera, the frame filled ───────────────────────
+
+def _still(path, rgb, size=(320, 180), sky=None):
+    import numpy as np
+    from PIL import Image
+    a = np.zeros((size[1], size[0], 3), np.uint8)
+    a[:] = rgb
+    a[:size[1] // 3] = rgb if sky is None else sky
+    Image.fromarray(a).save(path)
+    return path
+
+
+def _pixels(path, vf):
+    import numpy as np
+    import subprocess
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf",
+                          f"{vf},scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24",
+                          "-frames:v", "1", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.uint8).astype(int)
+
+
+class TestCameraLook:
+    @staticmethod
+    def frames(road, green, n=20):
+        import numpy as np
+        f = {"road": np.array(road) / 255, "green": np.tile(np.array(green) / 255, (50, 1)),
+             "all": np.tile(np.array(road) / 255, (50, 1))}
+        return [f] * n
+
+    def test_cameras_meet(self):
+        import numpy as np
+        import picture
+        src = {"helmet": self.frames([135, 132, 141], [90, 105, 60]), "back": self.frames([96, 97, 94], [50, 60, 36])}
+        looks = picture.match_cameras(src)
+        road = {c: picture._apply(src[c][0]["road"], looks[c]) * 255 for c in src}
+        assert np.ptp(road["helmet"]) < 3 < np.ptp([135, 132, 141])
+        assert abs(road["helmet"].mean() - road["back"].mean()) < 6 < 135 - 96
+        sat = {c: picture._saturation(picture._apply(src[c][0]["green"], looks[c])) for c in src}
+        assert abs(sat["helmet"] - sat["back"]) < 0.05
+        assert looks["back"]["gamma"] > 1.3 and looks["back"]["vibrance"] > 0
+
+    def test_limits(self):
+        import picture
+        looks = picture.match_cameras({"a": self.frames([250, 200, 120], [90, 120, 40]),
+                                       "b": self.frames([20, 22, 40], [30, 31, 29])})
+        for k in looks.values():
+            assert 0.92 <= k["gamma"] <= 1.5 and -0.25 <= k["vibrance"] <= 0.5
+            assert all(0.85 < g < 1.15 for g in k["gain"])
+        assert picture._curve(0.0, 1.5) == 0 and picture._curve(0.02, 1.5) < 0.04      # black stays
+
+    def test_good_pictures_stay(self):
+        import picture
+        looks = picture.match_cameras({c: self.frames([128, 128, 128], [80, 100, 64]) for c in "ab"})
+        for k in looks.values():
+            assert k["gamma"] == pytest.approx(1, abs=0.02) and abs(k["vibrance"]) <= 0.05
+            assert k["gain"] == pytest.approx([1, 1, 1], abs=0.01)
+
+    def test_one_camera_or_too_little_daylight(self):
+        import picture
+        f = self.frames([96, 97, 94], [50, 56, 40])
+        assert picture.match_cameras({"a": f}) == {} == picture.match_cameras({"a": f, "b": f[:5]})
+
+    def test_night_and_tunnel_are_not_measured(self, tmp_path):
+        import picture
+        assert picture._measure(_still(tmp_path / "n.png", (15, 15, 20))) is None
+        assert picture._measure(_still(tmp_path / "d.png", (128, 128, 128))) is not None
+
+    def project(self, tmp_path, cams, config=""):
+        auto = tmp_path / "_autoframe"
+        (auto / "frames").mkdir(parents=True)
+        (tmp_path / "config.ini").write_text(config)
+        rows = []
+        for cam, rgb in cams.items():
+            for i in range(15):
+                rows.append(f"{cam}-clip-{i:03d}")
+                _still(auto / "frames" / f"{rows[-1]}_f1.jpg", rgb, sky=(200, 200, 200))
+        (auto / "scene_scores.csv").write_text("scene,score\n" + "".join(f"{r},0.5\n" for r in rows))
+        (auto / "camera_sources.csv").write_text("source,camera\n" + "".join(f"{c},{c}\n" for c in cams))
+        return tmp_path
+
+    def test_project(self, tmp_path, monkeypatch):
+        import picture
+        w = self.project(tmp_path, {"helmet": (135, 130, 142), "back": (95, 95, 95), "phone": (60, 60, 60)})
+        log = []
+        looks = picture.camera_looks(w, log.append)
+        assert set(looks) == {"helmet", "back"} and looks["back"]["gamma"] > 1.2
+        assert len(log) == 2 and all("gamma" in x and "white balance" in x and "vibrance" in x for x in log)
+        monkeypatch.setattr(picture, "match_cameras", lambda f: pytest.fail("measured again"))
+        assert picture.camera_looks(w) == looks
+        (w / "config.ini").write_text("[color_correct]\nmatch_cameras = false\n")
+        assert picture.camera_looks(w) == {}
+
+    def test_one_riding_camera_is_left_alone(self, tmp_path):
+        import picture
+        assert picture.camera_looks(self.project(tmp_path, {"helmet": (95,) * 3, "phone": (140,) * 3})) == {}
+
+    def test_ffmpeg_does_what_was_measured(self, tmp_path):
+        import numpy as np
+        import picture
+        look = {"gain": [0.97, 1.01, 1.03], "gamma": 1.4, "vibrance": 0.3}
+        for rgb in ((100, 105, 90), (40, 60, 30), (90, 130, 200), (0, 0, 0), (250, 250, 250)):
+            f = _still(tmp_path / "x.png", rgb)
+            got = _pixels(f, picture.shot_vf(str(f), 320, 180, look=look))[:3]
+            assert got == pytest.approx(picture._apply(np.array(rgb) / 255, look) * 255, abs=5), rgb
+
+
+class TestShotFrame:
+    def test_upright_picture_gets_a_darker_copy_behind(self, tmp_path):
+        import picture
+        f = _still(tmp_path / "up.png", (200, 120, 60), (180, 320))
+        img = _pixels(f, picture.shot_vf(str(f), 320, 180)).reshape(180, 320, 3)
+        assert img[90, 160] == pytest.approx([200, 120, 60], abs=4)
+        for side in (img[90, 10], img[90, 310]):
+            assert 60 < side.mean() < 126.7 - 10
+        inside = abs(img[90] - [200, 120, 60]).max(-1) < 8
+        assert 99 <= inside.sum() <= 105                    # the whole picture, not cut
+
+    def test_crop_goes_first(self, tmp_path):
+        import picture
+        f = _still(tmp_path / "43.png", (200, 120, 60), (320, 240))
+        vf = picture.shot_vf(str(f), 320, 180, crop=True)
+        assert "gblur" not in vf and "gblur" in picture.shot_vf(str(f), 320, 180)
+        assert abs(_pixels(f, vf).reshape(-1, 3) - [200, 120, 60]).max() < 5
+
+    def test_full_frame_is_only_scaled(self, tmp_path):
+        import picture
+        assert "gblur" not in picture.shot_vf(str(_still(tmp_path / "a.png", (9, 9, 9))), 640, 360)
+
+    def test_sliders_go_on_top(self, tmp_path):
+        import picture
+        vf = picture.shot_vf(str(_still(tmp_path / "a.png", (9, 9, 9))), 640, 360, sliders="eq=brightness=0.1",
+                             look={"gain": [1, 1, 1], "gamma": 1.2, "vibrance": 0})
+        assert vf.index("curves") < vf.index("scale") < vf.index("eq=brightness=0.1")
+
+    def test_film_has_one_colour_description(self, tmp_path):
+        import subprocess
+        import music_driven
+        edit = []
+        for i, args in enumerate((["-pix_fmt", "yuvj420p", "-color_range", "pc"],
+                                  ["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"])):
+            src = tmp_path / f"c{i}.mp4"
+            _ff("-f", "lavfi", "-i", "color=c=0xC87840:s=320x180:r=30:d=2", "-f", "lavfi", "-i", "anullsrc",
+                "-shortest", *args, src)
+            edit.append({"scene": src.stem, "clip_path": str(src), "clip_ss": 0.0, "duration": 0.5})
+        photo = _still(tmp_path / "p.jpg", (200, 120, 64))
+        edit.append({"type": "photo", "path": str(photo), "duration": 1.0})
+        out = tmp_path / "film.mp4"
+        music_driven.render(edit, tmp_path / "none", 0.0, out, "ffmpeg", nvenc=False, resolution="320:180")
+        info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "frame=color_range,color_space",
+                               "-select_streams", "v", "-of", "csv=p=0", str(out)],
+                              capture_output=True, text=True).stdout.split()
+        assert {x.strip(",") for x in info} == {"tv,bt709"}
+
+    def test_preview_and_film_share_the_filters(self, tmp_path, monkeypatch):
+        import picture
+        from webapp.routers import jobs
+        look = {"gain": [1, 1, 1], "gamma": 1.3, "vibrance": 0.2}
+        monkeypatch.setattr(picture, "camera_looks", lambda *a, **k: {"back": look})
+        auto = tmp_path / "_autoframe"
+        auto.mkdir()
+        (auto / "camera_sources.csv").write_text("source,camera\nDJI,back\nVID,helmet\n")
+        (tmp_path / "config.ini").write_text("[color_correct]\nbrightness = 0.1\n")
+        job = type("Job", (), {"params": {"work_dir": str(tmp_path)}})()
+        f = jobs._preview_filter(job)
+        for name, has in (("DJI-clip-001", True), ("VID-clip-001", False)):
+            clip = _still(tmp_path / f"{name}.png", (9, 9, 9))
+            vf = f({}, str(clip), 30)
+            assert (picture.look_vf(look) in vf) == has and "eq=" in vf and "end_frame=30" in vf
+        assert "eq=" not in f({"type": "photo"}, str(clip), 30)
+
+
 class TestPlaces:
     """Photos, phone clips and short includes."""
     BEATS = [i * 0.5 for i in range(401)]           # 200 s
@@ -1660,6 +1965,12 @@ class TestPlaces:
         lo, ideal, hi = (3.0, 3.5, 4.5) if kind == "photo" else (3.0, 4.0, 5.0)
         return {"kind": kind, "name": name or f"{kind}{want}", "want": want, "radius": radius,
                 "calm": 1.0, "lo": lo, "ideal": ideal, "hi": hi, "score": score}
+
+    def test_none_in_the_opening(self):
+        import edit_plan
+        loud = edit_plan.Loudness(self.BEATS, [0.5] * len(self.BEATS))
+        got, _ = edit_plan.place_events([self.event("photo", 5.0)], self.BEATS, loud, 3.0, 18.5)
+        assert got[0]["start"] >= 21.5
 
     def check(self, got, gap):
         assert got[0]["start"] >= 15 and got[-1]["end"] <= 190
@@ -1838,8 +2149,12 @@ class TestFrameScores:
             seen.clear()
             clip_scan._score_clip_frames()
             return json.loads((tmp_path / "frame_scores.json").read_text())["clips"]
+        (tmp_path / "frames").mkdir()
+        for n in ("P-photo-001", "A-clip-000"):
+            (tmp_path / "frames" / f"{n}_f0.jpg").write_bytes(b"1")
         got = run()
-        assert set(got) == {"A-clip-000", "B-clip-000"} and len(seen) == 8
+        assert set(got) == {"A-clip-000", "B-clip-000", "P-photo-001"} and len(seen) == 9
+        assert got["P-photo-001"]["aes"] == [5.0]
         assert got["A-clip-000"]["t"] == [0.75, 2.25, 3.75, 5.25] and got["A-clip-000"]["dur"] == 6.0
         assert run() == got and not seen
         (cut / "B-clip-000.mp4").write_bytes(b"22")
@@ -1847,7 +2162,7 @@ class TestFrameScores:
         assert len(seen) == 4
         monkeypatch.setattr(clip_scan, "PROMPTS_HASH", "other")
         run()
-        assert len(seen) == 8
+        assert len(seen) == 9
 
 
 # ── Chronology ───────────────────────────────────────────────────────────────
