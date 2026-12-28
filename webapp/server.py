@@ -23,7 +23,7 @@ from webapp.state import (
     _prom_ok,
 )
 
-from webapp.routers import auth, config, music, s3, youtube, instagram, files
+from webapp.routers import auth, config, music, s3, youtube, instagram, files, taste
 from webapp.routers import jobs as jobs_router
 
 app = FastAPI(title="autoframe")
@@ -221,3 +221,4 @@ app.include_router(youtube.router)
 app.include_router(instagram.router)
 app.include_router(jobs_router.router)
 app.include_router(files.router)
+app.include_router(taste.router)

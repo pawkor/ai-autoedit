@@ -31,7 +31,7 @@ Environment variables:
   CLIP_SCAN_MIN_GAP_SEC    minimum seconds between clips (default 30)
   CLIP_SCAN_SMOOTH         rolling-average window in frames (default 3)
   CLIP_SCAN_THRESHOLD      minimum score to consider as a peak (default 0.0)
-  CLIP_SCAN_PHASE          all | reselect | reextract | frames (default: all)
+  CLIP_SCAN_PHASE          all | reselect | reextract | frames | taste (default: all)
                            frames: only score several frames of every clip in
                            autocut/ → frame_scores.json (cached per clip)
 """
@@ -63,6 +63,8 @@ import open_clip
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
 from media_probe import expr_sum, keyframe_times, nearest_keyframes, sampled_frame_ts
+from picture import sdr_vf
+import frame_store
 
 # ── Config ────────────────────────────────────────────────────────────────────
 _script_dir = Path(__file__).resolve().parent
@@ -90,7 +92,7 @@ MIN_GAP_SEC   = float(_e("CLIP_SCAN_MIN_GAP_SEC",  "30"))
 SMOOTH_WIN    = int(_e("CLIP_SCAN_SMOOTH", "3"))
 SCORE_FLOOR   = float(_e("CLIP_SCAN_THRESHOLD", "0.0"))
 NEG_WEIGHT    = _cfg.getfloat("clip_scoring", "neg_weight", fallback=0.5)
-CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract | frames
+CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract | frames | taste
 GPS_PEAK_WEIGHT  = float(_cfg.get("scene_selection", "gps_weight",               fallback="0.0") or "0.0")
 GPS_ALT_THRESH_M = float(_cfg.get("scene_selection", "gps_altitude_threshold_m", fallback="400.0") or "400.0")
 
@@ -206,8 +208,9 @@ def _release_gpu_cache() -> None:
           f"{torch.cuda.memory_reserved() >> 20} MiB")
 
 
-def _score_frames(frame_paths: list[Path]) -> list[float]:
-    """Score a list of frame paths. Returns float list same length."""
+def _score_frames(frame_paths: list[Path], keep: dict[str, np.ndarray] | None = None) -> list[float]:
+    """Score a list of frame paths. Returns float list same length.
+    keep: receives the normalised embedding of every readable frame."""
     _ensure_model()
     import platform as _plat
     _nw = 0 if _plat.system() == "Darwin" else NUM_WORKERS
@@ -230,6 +233,8 @@ def _score_frames(frame_paths: list[Path]) -> list[float]:
             s = (f @ pf.T).mean(1) - (f @ nf.T).mean(1) * NEG_WEIGHT
         for path, sc in zip(vp, s.float().cpu().tolist()):
             scores_map[path] = sc
+        if keep is not None:
+            keep.update(zip(vp, f.float().cpu().numpy().astype(np.float16)))
     return [scores_map.get(str(p), 0.0) for p in frame_paths]
 
 
@@ -435,6 +440,11 @@ def _hw(src: Path) -> list[str]:
     return ["-hwaccel", "cuda"] if _video_codec(src) == "hevc" else []
 
 
+def _frame_vf(src: Path, vf: str) -> str:
+    """Filters of a frame to score: in the colours the film shows."""
+    return ",".join(p for p in (vf, sdr_vf(str(src), FFPROBE)) if p)
+
+
 def _extract_keyframes_to_dir(src: Path, out_dir: Path, interval: float,
                               dur: float) -> tuple[list[Path], list[float]] | None:
     """One keyframe per interval, decoding nothing else. None when keyframes are
@@ -445,7 +455,7 @@ def _extract_keyframes_to_dir(src: Path, out_dir: Path, interval: float,
     wanted = expr_sum([f"between(t,{t - 0.002:.4f},{t + 0.002:.4f})" for t in times])
     out_dir.mkdir(parents=True, exist_ok=True)
     script = out_dir / "select.txt"
-    script.write_text(f"select='{wanted}',scale=trunc(iw/4)*2:trunc(ih/4)*2")
+    script.write_text(_frame_vf(src, f"select='{wanted}',scale=trunc(iw/4)*2:trunc(ih/4)*2"))
     r = subprocess.run([
         FFMPEG, "-y", "-discard", "nokey", "-skip_frame", "nokey", *_hw(src), "-i", str(src),
         "-filter_script:v", str(script), "-fps_mode", "passthrough",
@@ -473,7 +483,7 @@ def _extract_frames_to_dir(src: Path, out_dir: Path, interval: float,
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         FFMPEG, "-y", *_hw(src), "-i", str(src),
-        "-vf", f"fps=1/{interval},scale=trunc(iw/4)*2:trunc(ih/4)*2",
+        "-vf", _frame_vf(src, f"fps=1/{interval},scale=trunc(iw/4)*2:trunc(ih/4)*2"),
         "-q:v", "5", str(out_dir / "%06d.jpg"),
     ]
     r = subprocess.run(cmd, capture_output=True)
@@ -495,7 +505,7 @@ def _extract_single_frame(src: Path, ts: float, out: Path, file_dur: float) -> b
     cmd = [
         FFMPEG, "-y", *_hw(src),
         "-ss", f"{ts:.3f}", "-i", str(src),
-        "-vframes", "1", "-q:v", "5", str(out), "-loglevel", "error",
+        "-vframes", "1", "-vf", _frame_vf(src, "null"), "-q:v", "5", str(out), "-loglevel", "error",
     ]
     r = subprocess.run(cmd, capture_output=True)
     ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
@@ -601,7 +611,8 @@ def _sharpness(path: Path) -> float:
 
 def _score_clip_frames() -> None:
     """frame_scores.json: CLIP, aesthetics and sharpness every FRAME_STEP_SEC of
-    each clip in autocut/, and of every photo. Only new and changed ones are scored."""
+    each clip in autocut/, and of every photo; frame_embeddings.npz: the embeddings
+    of the same frames. Only new and changed clips are scored."""
     from concurrent.futures import ThreadPoolExecutor
     from media_probe import motion_cache_fingerprint
     from scene_id import is_photo
@@ -612,6 +623,7 @@ def _score_clip_frames() -> None:
         known = old["clips"] if old["key"] == key else {}
     except (OSError, ValueError, KeyError, TypeError):
         known = {}
+    embeddings = frame_store.load(AUTO_DIR) if known else {}
     clips, todo = {}, []
     names = {f: f.stem for f in sorted((AUTO_DIR / "autocut").glob("*.mp4")) if not is_photo(f.stem)}
     names |= {f: f.stem.removesuffix("_f0") for f in sorted((AUTO_DIR / "frames").glob("*-photo-*_f0.jpg"))}
@@ -619,7 +631,8 @@ def _score_clip_frames() -> None:
         if not (fp := motion_cache_fingerprint(f)):
             continue
         entry = known.get(name)
-        if entry and (entry["mtime"], entry["size"]) == fp:
+        if (entry and (entry["mtime"], entry["size"]) == fp
+                and len(embeddings.get(name, ())) == len(entry["t"])):
             clips[name] = entry
         else:
             todo.append((f, {"mtime": fp[0], "size": fp[1]}))
@@ -635,7 +648,7 @@ def _score_clip_frames() -> None:
             d.mkdir()
             entry["dur"] = round(_probe_duration(f), 3)
             subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-threads", "2", "-i", str(f),
-                            "-vf", f"fps=1/{FRAME_STEP_SEC},scale=960:-2", "-q:v", "4",
+                            "-vf", _frame_vf(f, f"fps=1/{FRAME_STEP_SEC},scale=960:-2"), "-q:v", "4",
                             str(d / "%05d.jpg")], capture_output=True)
             frames = sorted(d.glob("*.jpg"))
             entry["t"] = [round(sampled_frame_ts(i, FRAME_STEP_SEC, entry["dur"]), 3)
@@ -650,7 +663,9 @@ def _score_clip_frames() -> None:
         print(f"  {len(flat)} frames extracted in {time.time() - t0:.0f}s")
         if flat:
             t0 = time.time()
-            clip_vals = iter(_score_frames(flat))
+            seen: dict[str, np.ndarray] = {}
+            clip_vals = iter(_score_frames(flat, seen))
+            blank = np.zeros_like(next(iter(seen.values()), np.zeros(1, np.float16)))
             _release_model()
             try:
                 aes_vals = iter(_aesthetic_scores(flat))
@@ -662,9 +677,12 @@ def _score_clip_frames() -> None:
                 entry["aes"] = [round(next(aes_vals), 4) for _ in ps]
                 if ps:
                     clips[names[f]] = entry
+                    embeddings[names[f]] = np.stack([seen.get(str(p), blank) for p in ps])
             print(f"  scored in {time.time() - t0:.0f}s")
     if _active_scan_model != _SCAN_MODEL:
         key = "fallback model"          # score again once the right one loads
+    frame_store.save(AUTO_DIR, {n: embeddings[n] for n in clips},
+                     f"{_active_scan_model}|{_active_scan_pretrained}")
     part = out.with_suffix(".tmp")
     part.write_text(_json.dumps({"key": key, "clips": clips}, separators=(",", ":")))
     part.replace(out)
@@ -673,8 +691,53 @@ def _score_clip_frames() -> None:
                             [{"scene": s, "dur": e["dur"]} for s, e in clips.items() if not is_photo(s)], FFMPEG)
 
 
-if CLIP_SCAN_PHASE == "frames":
-    _score_clip_frames()
+def _score_taste_clips() -> None:
+    """features.npz of taste_model.py: what frame_scores.json and frame_embeddings.npz
+    hold, for the clips in to_score.json, each with the prompts of its project."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = _json.loads((AUTO_DIR / "to_score.json").read_text())
+    flat = [Path(f) for c in todo["clips"] for f in c["frames"]]
+    print(f"Taste: scoring {len(flat)} frames of {len(todo['clips'])} clips", flush=True)
+    seen: dict[str, np.ndarray] = {}
+    _score_frames(flat, seen)
+    if _active_scan_model != _SCAN_MODEL:
+        sys.exit("ERROR: the scan model did not load")
+    texts = {}
+    with torch.no_grad():
+        for project, both in todo["prompts"].items():
+            f = [_model.encode_text(_tokenizer(_parse_prompts(p)).to(DEVICE)) for p in both]
+            texts[project] = [(x / x.norm(dim=-1, keepdim=True)).float().cpu().numpy() for x in f]
+    _release_model()
+    aes = dict(zip(map(str, flat), _aesthetic_scores(flat)))
+    with ThreadPoolExecutor(8) as pool:
+        sharp = dict(zip(map(str, flat), pool.map(_sharpness, flat)))
+    out, backbone = AUTO_DIR / "features.npz", f"{_active_scan_model}|{_active_scan_pretrained}"
+    new: dict[str, list] = {k: [] for k in ("names", "counts", "emb", "clip", "aes", "sharp")}
+    for c in todo["clips"]:
+        frames = [f for f in c["frames"] if f in seen]
+        if not frames:
+            continue
+        emb = np.stack([seen[f] for f in frames])
+        pos, neg = texts[c["project"]]
+        new["names"].append([c["id"]])
+        new["counts"].append([len(frames)])
+        new["emb"].append(emb)
+        new["clip"].append((emb @ pos.T).mean(1) - (emb @ neg.T).mean(1) * NEG_WEIGHT)
+        new["aes"].append([aes[f] for f in frames])
+        new["sharp"].append([sharp[f] for f in frames])
+    try:
+        with np.load(out) as z:
+            if str(z["backbone"]) == backbone:
+                new = {k: [z[k], *v] for k, v in new.items()}
+    except (OSError, KeyError, ValueError):
+        pass
+    with open(part := out.with_suffix(".tmp"), "wb") as f:
+        np.savez(f, backbone=backbone, **{k: np.concatenate(v) for k, v in new.items() if v})
+    part.replace(out)
+
+
+if CLIP_SCAN_PHASE in ("frames", "taste"):
+    _score_clip_frames() if CLIP_SCAN_PHASE == "frames" else _score_taste_clips()
     sys.exit(0)
 
 

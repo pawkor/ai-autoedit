@@ -19,6 +19,7 @@ ai-autoedit-env/
 
 # Runtime state
 webapp/jobs/
+webapp/taste/
 **/manual_overrides.json
 
 # OAuth tokens — never commit

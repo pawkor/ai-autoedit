@@ -20,6 +20,9 @@
         <button class="m-btn m-btn-ghost m-btn-sm" onclick="openAppSettingsModal()"
                 data-i18n-title="m.title_global_settings" title="Global settings"
                 style="padding:1px 6px;font-size:12px">⚙</button>
+        <button class="m-btn m-btn-ghost m-btn-sm" onclick="openTasteModal()"
+                data-i18n-title="m.title_taste" title="Taste: teach the app which shots you like"
+                style="padding:1px 6px;font-size:12px">♥</button>
         <button id="m-sort-btn" class="m-btn m-btn-ghost m-btn-sm"
                 onclick="toggleProjectSort()"
                 data-i18n-title="m.title_sort_order" title="Sort order"
@@ -826,6 +829,48 @@
   </div>
 
   <!-- App Settings modal -->
+  <div id="m-taste-modal" class="m-modal-overlay" style="display:none"
+       onclick="if(event.target===this)closeTasteModal()">
+    <div class="m-modal">
+      <div class="m-modal-hd">
+        <span class="m-modal-title" data-i18n="m.taste_title">Taste</span>
+        <span id="m-taste-count"></span>
+        <button class="m-btn m-btn-ghost m-btn-sm" onclick="closeTasteModal()"
+                data-i18n-title="m.title_close" title="Close">×</button>
+      </div>
+      <div class="m-modal-body">
+        <div class="m-taste-hint" data-i18n="m.taste_question">Which one would you rather see in the film?</div>
+        <div id="m-taste-pair">
+          <div class="m-taste-side">
+            <div id="m-taste-a" class="m-taste-slot" onclick="tasteChoose('a')"></div>
+            <button class="m-btn m-btn-ghost m-taste-choice" onclick="tasteChoose('a')">
+              <kbd>←</kbd><span data-i18n="m.taste_this">This one</span></button>
+          </div>
+          <div class="m-taste-side">
+            <div id="m-taste-b" class="m-taste-slot" onclick="tasteChoose('b')"></div>
+            <button class="m-btn m-btn-ghost m-taste-choice" onclick="tasteChoose('b')">
+              <span data-i18n="m.taste_this">This one</span><kbd>→</kbd></button>
+          </div>
+        </div>
+        <div id="m-taste-wait"></div>
+        <div class="m-taste-row">
+          <button class="m-btn m-btn-ghost m-taste-choice" onclick="tasteChoose('same')">
+            <kbd>↓</kbd><span data-i18n="m.taste_same">No difference</span></button>
+          <button id="m-taste-undo" class="m-btn m-btn-ghost" onclick="tasteUndo()">
+            <kbd>⌫</kbd><span data-i18n="m.taste_undo">Undo</span></button>
+        </div>
+        <div id="m-taste-status"></div>
+        <div id="m-taste-report" style="display:none"></div>
+      </div>
+      <div class="m-modal-footer">
+        <label class="m-taste-switch" data-i18n-title="m.title_taste_enabled" title="">
+          <input type="checkbox" id="m-taste-enabled" onchange="tasteEnable(this.checked)">
+          <span data-i18n="m.taste_enabled">Use in films</span></label>
+        <button id="m-taste-train" class="m-btn m-btn-accent" onclick="tasteTrain()"></button>
+      </div>
+    </div>
+  </div>
+
   <div id="m-appsettings-modal" class="m-modal-overlay" style="display:none"
        onclick="if(event.target===this)closeAppSettingsModal()">
     <div class="m-modal" style="max-width:1040px;width:100%;min-height:60vh">
@@ -1057,6 +1102,7 @@
   <script src="/js/appsettings.js"></script>
   <script src="/js/photos.js"></script>
   <script src="/js/mobile.js"></script>
+  <script src="/js/taste.js"></script>
   <script src="/js/studio-alternative.js"></script>
 </body>
 </html>

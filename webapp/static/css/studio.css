@@ -32,7 +32,7 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
              background: var(--bg1); border-right: 1px solid var(--border);
              display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; }
 .m-sidebar-header { padding: 8px 10px 6px; font-size: 10px; font-weight: 600;
-                    text-transform: uppercase; letter-spacing: .06em; color: var(--sub);
+                    text-transform: uppercase; letter-spacing: .06em; color: var(--sub); gap: 4px;
                     display: flex; align-items: center; justify-content: space-between;
                     position: sticky; top: 0; z-index: 1; background: var(--bg1); }
 .m-proj-item { position: relative; }
@@ -240,6 +240,7 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 .m-btn:disabled { opacity: .4; cursor: default; }
 .m-btn-blue  { background: var(--blue);  color: #fff; }
 .m-btn-green { background: #16a34a; color: #fff; }
+.m-btn-accent { background: var(--accent); color: #fff; }
 .m-btn-ghost { background: var(--bg2); color: var(--text); border: 1px solid var(--border); }
 .m-btn-sm    { padding: 3px 9px; font-size: 10px; }
 .m-btn-full  { width: 100%; }
@@ -622,3 +623,36 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
   z-index: 9999;
 }
 [data-tip]:hover::after { opacity: 1; }
+
+/* ── Taste window ──────────────────────────────────────────────────────────── */
+#m-taste-modal .m-modal { width: 1120px; }
+#m-taste-modal .m-modal-hd { gap: 16px; }
+#m-taste-count { margin-left: auto; font-size: 12px; color: var(--sub); font-variant-numeric: tabular-nums; }
+#m-taste-modal .m-modal-body { display: flex; flex-direction: column; gap: 8px; padding-bottom: 16px; }
+.m-taste-hint { font-size: 12px; color: var(--sub); text-align: center; }
+#m-taste-pair { display: flex; gap: 16px; }
+.m-taste-side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.m-taste-slot { aspect-ratio: 16 / 9; background: var(--bg0); border: 1px solid var(--border);
+                border-radius: 8px; overflow: hidden; cursor: pointer; }
+.m-taste-slot:hover { border-color: var(--accent); }
+.m-taste-video { width: 100%; height: 100%; object-fit: contain; display: block; }
+#m-taste-modal .m-btn { min-height: 32px; }
+#m-taste-modal .m-modal-hd .m-btn { min-height: 0; }
+#m-taste-modal kbd { font: inherit; color: var(--sub); margin: 0 8px; }
+.m-taste-row { display: flex; justify-content: center; gap: 8px; }
+#m-taste-wait { display: none; align-items: center; justify-content: center; min-height: 240px;
+                font-size: 13px; color: var(--sub); text-align: center; }
+#m-taste-status { font-size: 11px; color: var(--sub); text-align: center; min-height: 16px; }
+#m-taste-report { font-size: 13px; line-height: 1.6; color: var(--text); background: var(--bg2);
+                  border: 1px solid var(--border); border-radius: 8px; padding: 8px 16px; }
+#m-taste-modal .m-modal-footer { justify-content: space-between; gap: 16px; padding: 8px 14px; }
+.m-taste-switch { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
+@media (max-width: 768px) {
+  #m-taste-pair { flex-direction: column; gap: 8px; }
+  .m-taste-side { gap: 4px; align-items: center; }
+  .m-taste-side .m-btn { width: 100%; }
+  .m-taste-slot { width: min(100%, calc(27dvh * 16 / 9)); }
+  #m-taste-modal kbd { display: none; }
+  #m-taste-modal .m-btn { min-height: 40px; }
+  .m-taste-row .m-btn { flex: 1; }
+}
