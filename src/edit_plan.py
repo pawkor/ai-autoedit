@@ -32,6 +32,15 @@ _ALONE_SEC = 30 * 60             # no other camera ran this close: nothing to al
 _CAM_RUN = 5.0                    # each shot over the same-camera limit
 _FINALE_SLACK_SEC = 40 * 60       # and the last shots by this much more
 _LATE_PART = 0.75                 # of the day: where the last shots come from
+_PLACE_M = 250.0                  # recorded this close together: one place
+_PLACE_SEC = 60.0                 # the same without GPS
+_VIEW_M, _VIEW_SEC = 5000.0, 30 * 60    # one view may be seen from this far apart,
+_VIEW = 0.6                       # if the pictures are this alike (centred embeddings)
+PLACE_SHOTS = 2                   # of one place in the whole film
+PLACE_GAP_SEC = 60.0              # of film between them
+_PLACE_COST = 20.0
+_UNIFORM_SHARE = 0.25             # of the film for a camera whose shots all look the same
+_BACKGROUND = 0.45                # its shots have to differ more than this in what is behind
 _ROUNDS = 3000                    # about 10 s for 60 shots and 700 clips
 
 
@@ -134,7 +143,8 @@ def _own_costs(ev: dict, t: np.ndarray, loud: Loudness, first: float,
                last: float) -> tuple[np.ndarray, np.ndarray]:
     """Cost of starting an event at each point, and the point where it would end."""
     cost, stop = np.full(len(t), np.inf), np.zeros(len(t), int)
-    for i in np.flatnonzero(t >= first - 1e-6):
+    lo, hi = ev.get("within", (first, last))
+    for i in np.flatnonzero((t >= max(first, lo) - 1e-6) & (t <= hi + 1e-6)):
         a = np.searchsorted(t, t[i] + ev["lo"] - 1e-6)
         b = np.searchsorted(t, min(t[i] + ev["hi"], last) + 1e-6)
         if a >= b:
@@ -171,6 +181,50 @@ def _place(costs: list[tuple[np.ndarray, np.ndarray]], t: np.ndarray,
     return out[::-1]
 
 
+def spread_places(events: list[dict], same: np.ndarray, first: float, last: float,
+                  opened: dict[int, float]) -> None:
+    """
+    Keep events of one place PLACE_GAP_SEC apart, those of one minute twice as far:
+    moves their "want" as little as that takes and limits them to "within".
+    same: same_place() of the events; opened: {event: when the opening showed its place}.
+    """
+    left = set(range(len(events)))
+    while left:
+        group, todo = [], [left.pop()]
+        while todo:
+            i = todo.pop()
+            group.append(i)
+            near = {j for j in left if same[i, j]}
+            left -= near
+            todo += near
+        after = max([opened[i] + PLACE_GAP_SEC for i in group if i in opened], default=first)
+        if len(group) == 1 and after <= first:
+            continue
+        group.sort(key=lambda i: (events[i]["want"], events[i].get("time") or 0))
+        times = [events[i].get("time") for i in group]
+        gaps = [PLACE_GAP_SEC * (2 if a and b and abs(a - b) <= 60 else 1.25) for a, b in zip(times, times[1:])]
+        fit = min(1.0, (last - after) / max(sum(gaps), 1e-6))
+        at = np.concatenate([[0.0], np.cumsum(gaps)]) * fit
+        wants = np.array([events[i]["want"] for i in group])
+        if len(group) > 1 and (np.diff(wants) >= np.diff(at)).all() and wants[0] >= after:
+            at = wants                                   # far enough apart as they are
+        else:
+            at = at + np.clip(np.mean(wants) - at.mean(), after, last - at[-1])
+        room = np.maximum(np.diff(at) - PLACE_GAP_SEC, 0)
+        # Several places end up at an end of the film, so those may move inwards more
+        share = 0.75 if at[-1] >= last - 1 else 0.25 if at[0] <= after + 1 else 0.5
+        for i, w, back, on in zip(group, at, [np.inf, *room * share], [*room * (1 - share), np.inf]):
+            events[i]["moved"] = abs(events[i]["want"] - w) > 10
+            events[i]["want"] = float(w)
+            events[i]["within"] = (max(after, w - back), w + on)
+
+
+def event_range(start: float, end: float, min_shot: float, opening_end: float) -> tuple[float, float]:
+    """First and last moment of the film where a photo or phone clip may start."""
+    return (max(start + EVENT_LEAD_SEC, opening_end + min_shot),
+            end - _EVENT_TAIL_SEC - max(PHOTO_SEC[1], min_shot + 1))
+
+
 def place_events(events: list[dict], points: list[float], loud: Loudness,
                  min_shot: float, opening_end: float = 0.0) -> tuple[list[dict], list[str]]:
     """
@@ -178,12 +232,13 @@ def place_events(events: list[dict], points: list[float], loud: Loudness,
     event: kind (photo | phone | include), name, want (where in the music it
     belongs), radius (seconds it may move for free), calm (weight of a quiet
     place), lo/ideal/hi (length), score (phone). None starts in the opening.
-    The space between them shrinks before anything is left out; then the
+    within (optional): the only part of the film where it may start.
+    The space between them shrinks, then "within" is given up, before anything is left out; then the
     lowest-scored phone clip goes first, then the most crowded photo.
     Returns (events with start and end, log lines).
     """
     events, log = sorted(events, key=lambda e: (e["want"], e.get("time") or 0)), []
-    first, last = max(points[0] + EVENT_LEAD_SEC, opening_end + min_shot), points[-1] - _EVENT_TAIL_SEC
+    first, last = event_range(points[0], points[-1], min_shot, opening_end)[0], points[-1] - _EVENT_TAIL_SEC
     widest, tightest = _EVENT_GAP_SEC
     t = np.asarray(points, float)
     costs = {id(e): _own_costs(e, t, loud, first, last) for e in events}
@@ -197,6 +252,17 @@ def place_events(events: list[dict], points: list[float], loud: Loudness,
                                   f"{widest:.0f}s to {gap:g}s to fit {len(events)}")
                 return [{**e, "start": a, "end": b} for e, (a, b) in zip(events, spans)], log
             gap -= 0.5
+        twice = [e for e in events if e["kind"] == "phone" and "within" in e]
+        if twice:
+            out = min(twice, key=lambda e: e["score"])
+            events = [e for e in events if e is not out]
+            log.append(f"  Phone clip left out: {out['name']} — its place is shown by another shot too close to it")
+            continue
+        if any("within" in e for e in events):
+            log.append("  ! Photos and phone clips of one place could not all be kept apart")
+            events = [{k: v for k, v in e.items() if k != "within"} for e in events]
+            costs = {id(e): _own_costs(e, t, loud, first, last) for e in events}
+            continue
         phones = [e for e in events if e["kind"] == "phone"]
         photos = [e for e in events if e["kind"] == "photo"]
         if phones:
@@ -224,14 +290,17 @@ def _scale(x: np.ndarray) -> np.ndarray:
     return np.clip((x - lo) / (hi - lo), 0, 1)
 
 
-def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str],
-                aesthetic_share: float) -> int:
+def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str], aesthetic_share: float,
+                liked: dict[str, np.ndarray] | None = None, taste_share: float = 0.0) -> int:
     """
     Set clip["q_t"], clip["q"]: times and 0-1 quality of the scored frames, and
     clip["aes_t"]: their aesthetics on the one scale all cameras share.
     CLIP and aesthetics are scaled per camera; clips without frame scores use
     the single old score and are scaled among themselves. The prompts describe
     riding, so clips of phone cameras go by aesthetics alone.
+    liked: {scene: value of each frame} from the taste model, mixed in by
+    taste_share on one scale for all cameras; also sets clip["open_t"], what
+    choose_opening() goes by then.
     Returns the number of clips without frame scores.
     """
     groups: dict[tuple, list[dict]] = {}
@@ -246,6 +315,9 @@ def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str],
         sharp = np.concatenate([np.asarray(r["sharp"], float) for r in rows])
         share = 1.0 if cam in phone else aesthetic_share
         q = np.where(np.isfinite(aes), (1 - share) * clip + share * np.nan_to_num(aes), clip)
+        if liked:
+            q = np.concatenate([(1 - taste_share) * part + taste_share * liked.get(c["scene"], part)
+                                for c, part in zip(group, np.split(q, np.cumsum([len(r["t"]) for r in rows])[:-1]))])
         if np.isfinite(sharp).any():
             blur = np.clip(1 - sharp / (0.5 * np.nanmedian(sharp) + 1e-9), 0, 1)
             q = q - 0.3 * np.nan_to_num(blur)
@@ -255,6 +327,20 @@ def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str],
             c["aes_t"] = np.asarray(r["aes"], float)
             at += len(r["t"])
     return sum(len(g) for (_, scored), g in groups.items() if not scored)
+
+
+def rate_opening(clips: list[dict], photos: list[dict], liked: dict[str, np.ndarray], taste_share: float) -> None:
+    """Set clip["open_t"] and photo["open"]: aesthetics and taste on one scale.
+    Photos are in liked by their "scene"."""
+    def mixed(aes: np.ndarray, scene: str) -> np.ndarray:
+        return (1 - taste_share) * aes + taste_share * liked.get(scene, aes)
+
+    shots = [np.atleast_1d(np.asarray(v, float)) for v in [*(c["aes_t"] for c in clips), *(p["aes"] for p in photos)]]
+    parts = np.split(_scale(np.concatenate(shots)), np.cumsum([len(s) for s in shots])[:-1])
+    for c, part in zip(clips, parts):
+        c["open_t"] = mixed(part, c["scene"])
+    for p, part in zip(photos, parts[len(clips):]):
+        p["open"] = float(mixed(part, p["scene"])[0])
 
 
 def window_value(t: np.ndarray, q: np.ndarray, ss: float, dur: float, worst_share: float) -> float:
@@ -279,6 +365,59 @@ def best_window(clip: dict, dur: float, worst_share: float, by: str = "q") -> tu
         value = window_value(t, q, ss, dur, worst_share)
         best = max(best, (round(value, 4), -abs(float(ss) - room / 2), float(ss)))
     return best[0], round(best[2], 3)
+
+
+# ── Places ────────────────────────────────────────────────────────────────────
+
+def set_views(shots: list[dict], phone: set[str]) -> None:
+    """Set shot["view"]: what tells a shot from the others of its camera, i.e. its
+    embedding ("look") without what they all have in common; None without one.
+    Photos and phone clips count as one camera: there are few of them."""
+    groups: dict[str, list[dict]] = {}
+    for s in shots:
+        s["view"] = None
+        if s.get("look") is not None:
+            cam = s["camera"]
+            groups.setdefault("" if cam is None or cam in phone else cam, []).append(s)
+    for group in groups.values():
+        if len(group) < 8:
+            continue
+        middle = np.mean([s["look"] for s in group], 0)
+        for s in group:
+            v = s["look"] - middle
+            s["view"] = v / (np.linalg.norm(v) + 1e-9)
+
+
+def _likeness(shots: list[dict]) -> np.ndarray:
+    """Similarity of the views of every two shots, 0 where unknown."""
+    size = next((len(s["view"]) for s in shots if s.get("view") is not None), 1)
+    v = np.stack([s["view"] if s.get("view") is not None else np.zeros(size) for s in shots])
+    return v @ v.T
+
+
+def same_place(shots: list[dict], phone: set[str]) -> np.ndarray:
+    """
+    Which shots show one place or view: recorded within _PLACE_M of each other, or
+    alike and not far apart. shots: {"camera" (None = photo), "time", "pos" (lat,
+    lon), "view"}. Where a position is missing, time decides: a minute, or one stop
+    for photos and phone clips.
+    """
+    if not shots:
+        return np.zeros((0, 0), bool)
+    time = np.array([np.nan if s["time"] is None else s["time"] for s in shots], float)
+    pos = np.array([s.get("pos") or (np.nan, np.nan) for s in shots], float)
+    on_foot = np.array([s["camera"] is None or s["camera"] in phone for s in shots])
+    with np.errstate(invalid="ignore"):
+        apart = np.abs(time[:, None] - time[None])
+        north = (pos[:, None, 0] - pos[None, :, 0]) * 111_320
+        east = (pos[:, None, 1] - pos[None, :, 1]) * 111_320 * np.cos(np.radians(pos[:, 0]))[:, None]
+        far = np.hypot(north, east)
+        by_time = apart < np.where(on_foot[:, None] & on_foot, _STOP_SEC, _PLACE_SEC)
+        known = np.isfinite(far)
+        same = np.where(known, far < _PLACE_M, by_time)
+        same |= (_likeness(shots) > _VIEW) & np.where(known, far < _VIEW_M, apart < _VIEW_SEC)
+    np.fill_diagonal(same, False)
+    return same
 
 
 # ── Opening and phone clips ───────────────────────────────────────────────────
@@ -311,6 +450,7 @@ def choose_opening(durations: list[float], clips: list[dict], photos: list[dict]
     cameras and photos, compared by plain aesthetics. Different places, at most one
     photo and one shot of each uniform camera, nothing upright, at least one wide view.
     photos: {"name", "time", "aes", "upright"}; clips need "upright" as well.
+    Clips with "crowded" set are from a place that enough photos show already.
     Returns {"clip" or "photo", "clip_ss", "value"} per slot; the limits are only
     loosened when they leave nothing to choose from.
     """
@@ -319,17 +459,17 @@ def choose_opening(durations: list[float], clips: list[dict], photos: list[dict]
     views = [c["scenic_score"] for c in clips if np.isfinite(c["scenic_score"])]
     wide = np.percentile(views, _WIDE_PART) if views else np.inf
     rated = [c for c in clips if np.isfinite(c["aes_t"]).all()]
-    by = "aes_t" if rated else "q"
+    by = "q" if not rated else "open_t" if "open_t" in rated[0] else "aes_t"
     found = []
     for c in rated or clips:
-        if (c["upright"] or c["duration"] < longest or
+        if (c["upright"] or c.get("crowded") or c["duration"] < longest or
                 (c["static"] and c["camera"] not in phone and c["scene"] not in included)):
             continue
         found.append({"value": best_window(c, longest, worst_share, by)[0], "clip": c, "time": c["time"],
                       "group": c["camera"] if c["camera"] in uniform else None, "cam": c["camera"],
                       "place": c["source"], "wide": c["scenic_score"] > wide})
     if rated:
-        found += [{"value": p["aes"], "photo": p, "time": p["time"], "group": "a photo", "cam": None,
+        found += [{"value": p.get("open", p["aes"]), "photo": p, "time": p["time"], "group": "a photo", "cam": None,
                    "place": p["name"], "wide": False}
                   for p in photos if not p["upright"] and np.isfinite(p["aes"])]
     found.sort(key=lambda f: (-f["value"], f["place"]))
@@ -429,7 +569,8 @@ def _fit_mood(clip: dict, energy: float, gps_weight: float) -> float:
 def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] = frozenset(),
               max_cam_run: int = 2, cam_pattern: list | None = None, same_moment_sec: float = 15.0,
               neighbour_gap_sec: float = 180.0, gps_weight: float = 0.0,
-              rounds: int | None = None, seed: int = 0, n_open: int = 0) -> list[int]:
+              rounds: int | None = None, seed: int = 0, n_open: int = 0,
+              same: np.ndarray | None = None, uniform: set[str] = frozenset()) -> list[int]:
     """
     Choose a clip for every slot, looking at the whole film at once.
     slots: in film order; {"start", "duration", "energy", "level"}, plus "fixed" =
@@ -438,6 +579,9 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     "static", "emb", ...}; camera None = photo. Clips outside "fixed" with
     "reserved" set are not used. The first n_open slots are the opening: decided
     already, and outside the order of the day.
+    same: same_place() of the clips; a place gets PLACE_SHOTS shots, PLACE_GAP_SEC
+    apart. uniform: cameras that get _UNIFORM_SHARE of the film at most, with a
+    different background in every shot; the others may then run one shot longer.
     Returns clip indices, one per slot. Needs at least as many usable clips as
     free slots. Same input, same result.
     """
@@ -501,6 +645,9 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         for x in (order, order_last):
             for part in (np.s_[list(fixed.values())], np.s_[:, list(fixed.values())]):
                 x[part] = np.minimum(x[part], 0.5 * w["w_order"])
+            # One moved away from its time of day says nothing about its neighbours.
+            moved = [k for k in fixed.values() if clips[k].get("moved")]
+            x[moved], x[:, moved] = 0.0, 0.0
         near = np.where(gap < neighbour_gap_sec,
                         1 - np.maximum(gap, 0) / max(neighbour_gap_sec, 1e-6), 0.0)
     src = np.array([c["source"] for c in clips])
@@ -519,6 +666,16 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     beside = w["w_similar"] * look + w["w_neighbour_gap"] * near
     for a in (always, order, order_last, beside):
         np.fill_diagonal(a, 0.0)
+    same = np.zeros((m, m), bool) if same is None else same
+    crowd = same.astype(np.float32)
+    starts = np.array([s["start"] for s in slots])
+    close = np.abs(starts[:, None] - starts[None]) < PLACE_GAP_SEC
+    dull = [np.array([c["camera"] == u for c in clips]) for u in sorted(uniform)]
+    if dull:
+        max_cam_run += 1
+        for own in dull:
+            always += _PLACE_COST / 2 * ((_likeness(clips) > _BACKGROUND) & own & own[:, None])
+        np.fill_diagonal(always, 0.0)
     limit_run = len({cam[k] for k in range(m) if cam[k] >= 0 and not clips[k].get("reserved")}) > 1
 
     seq = np.full(n, -1)
@@ -528,8 +685,17 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     def values(i: int) -> np.ndarray:
         """Worth of every clip in slot i, given the other slots."""
         v = unary[i].copy()
-        used = seq[(seq >= 0) & (np.arange(n) != i)]
+        at_used = np.flatnonzero((seq >= 0) & (np.arange(n) != i))
+        used = seq[at_used]
         v -= always[used].sum(0)
+        nearby = crowd[used]                            # clips of the same place in the film
+        shown = nearby[:, used].sum(1)
+        v -= _PLACE_COST * (np.maximum(nearby.sum(0) - (PLACE_SHOTS - 1), 0)
+                            + nearby[shown >= PLACE_SHOTS - 1].sum(0)
+                            + nearby[close[i][at_used]].sum(0))
+        for own in dull:
+            if own[used].sum() >= int(_UNIFORM_SHARE * n):
+                v -= _PLACE_COST * own
         rest = ~opening & (seq >= 0)
         v -= (order_last if finale[i] else order)[seq[rest & (np.arange(n) < i)]].sum(0)
         after = rest & (np.arange(n) > i)
@@ -556,6 +722,10 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         idx = np.arange(n)
         s = sum(unary[i, seq[i]] for i in free)
         s -= always[np.ix_(seq, seq)].sum() / 2
+        shown = crowd[np.ix_(seq, seq)]
+        s -= _PLACE_COST * (np.maximum(shown.sum(1) - (PLACE_SHOTS - 1), 0).sum()
+                            + (shown * close).sum() / 2
+                            + sum(max(0, own[seq].sum() - int(_UNIFORM_SHARE * n)) for own in dull))
         body, last = seq[~opening & ~finale], seq[finale & ~opening]
         s -= np.triu(order[np.ix_(body, body)], 1).sum() + order_last[np.ix_(body, last)].sum()
         s -= np.triu(order_last[np.ix_(last, last)], 1).sum()

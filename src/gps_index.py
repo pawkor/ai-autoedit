@@ -14,6 +14,7 @@ Pipeline integration:
 """
 from __future__ import annotations
 
+import bisect
 import csv
 import json
 import math
@@ -436,6 +437,25 @@ def build_gps_index(
     log(f"  GPS index: {sum(len(g['track']) for g in index.values())} samples, "
         f"GPS in {len(index)} of {len(files)} files")
     return index
+
+
+def position_at(index: dict[str, dict]):
+    """f(epoch) → (lat, lon) of the ride, from the tracks of build_gps_index();
+    None where it is not known. A break between recordings counts as standing
+    still when the ride goes on from where it stopped."""
+    points = sorted((p["ts"], p["lat"], p["lon"]) for g in index.values() for p in g["track"])
+    times = [p[0] for p in points]
+
+    def at(t: float | None) -> tuple[float, float] | None:
+        i = bisect.bisect_left(times, t) if t is not None else 0
+        if not 0 < i < len(points):
+            return None
+        (t0, *a), (t1, *b) = points[i - 1], points[i]
+        if t1 - t0 > 60 and _haversine_m(*a, *b) > 300:
+            return None
+        part = (t - t0) / max(t1 - t0, 1e-6)
+        return a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part
+    return at
 
 
 # ── Corrected recording times ─────────────────────────────────────────────────

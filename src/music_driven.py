@@ -32,6 +32,8 @@ from pathlib import Path
 import numpy as np
 
 import edit_plan
+import frame_store
+import taste_model
 
 _WORKERS = min(os.cpu_count() or 4, 12)
 
@@ -1003,7 +1005,32 @@ def assemble(
             c["time"] = c["end"] = None
 
     # How good and what kind each clip is
-    _unscored = edit_plan.rate_frames(clips, _frames, _phones, _weights["aesthetic_share"])
+    _by_frame = frame_store.load(auto_dir)
+    _taste_share = min(1.0, max(0.0, _cpfloat("taste_share", 0.5)))
+    _taste, _why_not = taste_model.in_use(frame_store.backbone(auto_dir))
+    if _taste and not _taste_share:
+        _taste, _why_not = None, "taste_share = 0"
+
+    def _liking(scene: str, rated: dict | None, motion: float | None) -> dict[str, np.ndarray]:
+        emb = _by_frame.get(scene)
+        if not _taste or not rated or emb is None or len(emb) != len(rated["t"]):
+            return {}
+        return {scene: taste_model.rate_with(_taste, {**rated, "emb": emb, "motion": motion})}
+
+    _liked: dict[str, np.ndarray] = {}
+    for c in clips:
+        _liked |= _liking(c["scene"], _frames.get(c["scene"]), c["motion_level"])
+    if _taste and not _liked:
+        _taste, _why_not = None, "no clip has frame embeddings, run Analyze"
+    print(f"  Taste: used, share {_taste_share:.0%}, {len(_liked)} of {len(clips)} clips rated" if _taste
+          else f"  Taste: not used — {_why_not}")
+    if _liked:
+        for n, r in _fcache.items():
+            if is_photo(n):
+                _liked |= _liking(n, r, None)
+        _ends = np.cumsum([len(v) for v in _liked.values()])[:-1]
+        _liked = dict(zip(_liked, np.split(edit_plan._scale(np.concatenate(list(_liked.values()))), _ends)))
+    _unscored = edit_plan.rate_frames(clips, _frames, _phones, _weights["aesthetic_share"], _liked, _taste_share)
     if _unscored:
         print(f"  ! {_unscored} of {len(clips)} clips have one score for the whole clip — "
               f"run Analyze to rate them along their length")
@@ -1106,7 +1133,7 @@ def assemble(
     for p in _photo_paths:
         _w, _h, _ = picture_info(p)
         _rated = motion_cache_lookup(_fcache, f"{Path(p).stem}-photo-001", Path(p))
-        _photos.append({"name": Path(p).name, "path": p, "time": photo_epoch(Path(p)), "upright": _h > _w,
+        _photos.append({"name": Path(p).name, "scene": f"{Path(p).stem}-photo-001", "path": p, "time": photo_epoch(Path(p)), "upright": _h > _w,
                         "aes": _rated["aes"][0] if _rated else float("nan")})
     _by_file: dict[str, bool] = {}      # clips of one recording share the shape
     for c in clips:
@@ -1114,6 +1141,32 @@ def assemble(
             _w, _h, _ = picture_info(str(c["path"]), ffprobe)
             _by_file[c["source"]] = _h > _w
         c["upright"] = _by_file[c["source"]]
+
+    # Where each of them was taken and what it shows
+    from gps_index import build_gps_index, position_at
+    _pos_at = position_at(build_gps_index(work_dir, ffprobe=ffprobe, read_new=False, log=lambda line: None))
+    _seen_in = {k: np.mean(v.astype(np.float32), 0) for k, v in _by_frame.items()}
+    if not _seen_in:
+        print("  ! No frame embeddings — run Analyze; places are told apart by one frame per clip")
+    for c in clips:
+        c["look"] = _seen_in.get(c["scene"]) if _seen_in else c["emb"]
+        c["pos"] = _pos_at(c["time"] + c["duration"] / 2) if c["time"] is not None else None
+    for p in _photos:
+        p["camera"], p["pos"] = None, _pos_at(p["time"])
+        p["look"] = _seen_in.get(f"{Path(p['path']).stem}-photo-001")
+    edit_plan.set_views([*clips, *_photos], _phones)
+    _uniform = edit_plan.uniform_cameras(clips, _phones)
+    _all_photos = list(_photos)
+
+    def _photos_there(shots: list[dict]) -> np.ndarray:
+        """How many photos are from the place of each shot."""
+        return edit_plan.same_place([*shots, *_all_photos], _phones)[:len(shots), len(shots):].sum(1)
+
+    for c, n in zip(clips, _photos_there(clips)):
+        c["crowded"] = n >= edit_plan.PLACE_SHOTS
+
+    if _liked:
+        edit_plan.rate_opening(clips, _photos, _liked, _taste_share)
 
     # Its slots are those of the whole film cut in one go, before anything has a place
     _longest = float(np.percentile([c["duration"] for c in _riding or clips], 40))
@@ -1135,7 +1188,7 @@ def assemble(
     for i, p in enumerate(_photos):
         t = p["time"]
         part = (_last_shot - _body) / len(_photos)
-        events.append({"kind": "photo", **p, "calm": 1.0,
+        events.append({"kind": "photo", **p, "photo": p, "calm": 1.0,
                        "want": _where(t) if t else _body + (i + 0.5) * part,
                        "radius": 15.0 if t else part / 2,
                        "lo": _min_shot, "ideal": max(_ideal, _min_shot), "hi": max(_hi, _min_shot + 1)})
@@ -1159,8 +1212,18 @@ def assemble(
                 events.append(_own_place(c, "include"))
             if c["camera"] in _phones and (_forced or _rough(c) > 0):   # blurred ones only fill the quota
                 (_taken if _forced else _on_phone).append(c)
+    # Photos and what is in the film anyway come first in every place
+    _given = [*_all_photos, *(x for x in _seen if x["camera"]),
+              *(e["clip"] for e in events if e["kind"] == "include")]
+    _full = edit_plan.same_place([*_on_phone, *_given], _phones)[:len(_on_phone), len(_on_phone):]
+    _on_phone = [c for c, n in zip(_on_phone, _full.sum(1)) if n < edit_plan.PLACE_SHOTS]
     events += [_own_place(c, "phone") for c in
                edit_plan.pick_phone_clips(_on_phone, _taken, round(_film_sec / 35))]
+    _shown = edit_plan.same_place([e.get("clip") or e["photo"] for e in events] + _seen, _phones)
+    edit_plan.spread_places(events, _shown[:len(events), :len(events)],
+                            *edit_plan.event_range(_start, _last_shot, _min_shot, _body),
+                            {i: _first[int(np.flatnonzero(row)[-1])]["start"]
+                             for i, row in enumerate(_shown[:len(events), len(events):]) if row.any()})
     events, _event_log = edit_plan.place_events(events, [t for t, _ in _points], _loud, _min_shot, _body)
 
     # 3. Everything between them is cut into shots, none longer than most clips
@@ -1210,12 +1273,13 @@ def assemble(
         own = s.get("event") or s.get("opening")
         if own and "clip" in own:
             s["fixed"] = next(i for i, c in enumerate(pool) if c is own["clip"])
+            own["clip"]["moved"] = own.get("moved")
         elif own:
             ph = own.get("photo") or own
             s["fixed"] = len(pool)
             pool.append({"scene": ph["name"], "camera": None, "source": ph["name"], "duration": 1e9,
                          "time": ph["time"], "end": ph["time"], "reserved": True, "emb": None,
-                         "path": ph["path"]})
+                         "path": ph["path"], "pos": ph["pos"], "view": ph["view"], "moved": own.get("moved")})
     _ride_cams = [c for c in (_cam_order or sorted(set(_src_cam_map.values())))
                   if any(x["camera"] == c for x in _usable)]
     _pattern = _parse_cam_pattern(_cam_pattern, _cam_order or _ride_cams)
@@ -1235,14 +1299,15 @@ def assemble(
         slots, pool, _weights, included=_manual_included,
         max_cam_run=int(_cpfloat("max_consecutive_cam", 2)), cam_pattern=_pattern,
         same_moment_sec=_cpfloat("temporal_exclusion_sec", 15), neighbour_gap_sec=_adjacent_gap,
-        gps_weight=_gps_weight, n_open=len(_first))
+        gps_weight=_gps_weight, n_open=len(_first),
+        same=edit_plan.same_place(pool, _phones), uniform=_uniform)
 
     _t_known = [c["time"] for c in clips if c["time"] is not None]
     _t_lo, _t_span = (min(_t_known), max(_t_known) - min(_t_known)) if _t_known else (0, 0)
     edit: list[dict] = []
     for i, (s, k) in enumerate(zip(slots, plan)):
         c = pool[k]
-        entry = {"duration": s["duration"], "energy": s["energy"], "level": s["level"],
+        entry = {"duration": s["duration"], "energy": s["energy"], "level": s["level"], "clip": c,
                  "shot_at": c["time"], "opening": "opening" in s}
         if c["camera"] is None:
             edit.append({**entry, "type": "photo", "path": c["path"],
@@ -1269,12 +1334,20 @@ def assemble(
           + "  ".join(f"{k}={v}" for k, v in sorted(_cams.items())))
     print("  Quality (0-1): " + "  ".join(f"{k}={v:.2f}" for k, v in edit_plan.summary(edit).items()))
     print("  Opening: " + "  ".join(
-        f"{o['place']} ({o['cam'] or 'photo'}, aesthetics {o['value']:.2f}{', wide' if o['wide'] else ''})"
+        f"{o['place']} ({o['cam'] or 'photo'}, {"taste + " if _liked else ""}aesthetics {o['value']:.2f}{', wide' if o['wide'] else ''})"
         for o in _opening))
     _clock = [f"{datetime.fromtimestamp(e['shot_at']):%H:%M}" if e["shot_at"] else "--:--" for e in edit]
     for i in range(0, len(edit), 10):
         print("  " + ("Shot at: " if i == 0 else "         ") + "  ".join(
             f"{t} {(e.get('camera') or 'photo')[:6]}" for t, e in zip(_clock[i:i + 10], edit[i:i + 10])))
+    _same = edit_plan.same_place([e["clip"] for e in edit], _phones)
+    _again = [" + ".join(f"{_clock[j]} {edit[j].get('camera') or 'photo'} (at {edit[j]['music_start']:.0f}s)"
+                         for j in [i, *np.flatnonzero(_same[i]).tolist()])
+              for i in range(len(edit)) if _same[i].any() and np.flatnonzero(_same[i])[0] > i]
+    print(f"  Places shown more than once: {len(_again)}" + "".join(f"\n    {a}" for a in _again))
+    for _cam in sorted(_uniform):
+        print(f"  {_cam}: all shots look alike, {_cams.get(_cam, 0)} of {len(edit)} in the film "
+              f"({_cams.get(_cam, 0) / len(edit):.0%}, limit {edit_plan._UNIFORM_SHARE:.0%})")
     if _photo_paths:
         print(f"  Photos: {_cams.get('photo', 0)} of {len(_photo_paths)} placed: " + ", ".join(
             f"{e['music_start']:.0f}s" for e in edit if e.get("type") == "photo"), flush=True)

@@ -166,6 +166,12 @@ src/edit_plan.py     choose_opening()   → first 4 shots
 
 **Telefon i zdjęcia**: mają własne miejsca tam, gdzie wypadają w ciągu dnia, zdjęcia w najspokojniejszym fragmencie w pobliżu. Zdjęcie bez czasu ze strefą w EXIF dostaje miejsce w swojej równej części filmu. Między nimi jest co najmniej 10 s; przy braku miejsca odstęp maleje do 4 s, potem odpada najsłabszy film z telefonu. Z jednego postoju (do 10 min) wchodzi jeden film, drugi tylko wtedy, gdy pokazuje coś wyraźnie innego.
 
+**Places**: one place or view is shown at most twice, at least 60 s apart, counting every camera, the photos and the opening. A place is known by GPS (250 m), by likeness of the picture up to 5 km away, or by time without GPS. Photos were picked by hand, so they go first. A camera whose shots all look alike gets at most 25% of the film, with another background every time.
+
+**HDR**: phone clips in HLG or PQ are converted to ordinary BT.709 in one place (`picture.sdr_vf()`), for films, previews, shorts and the frames that are rated.
+
+**Taste** (`src/taste.py`, `src/taste_model.py`): the Taste window shows pairs of clips cut from many projects; every 20th pair is an earlier one the other way round. Learning fits a regularised linear model on SigLIP2 embeddings, CLIP, aesthetics, sharpness and movement, and checks it on pairs whose clips and neighbours it has not seen. It is used only when it clearly beats the present quality, with the share `taste_share`. Everything is kept in `webapp/taste/`; projects are only read. `ratings.jsonl` is the file worth backing up.
+
 **Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes. One stop (up to 10 min) gives one clip, a second only when it shows something clearly different.
 
 **Obraz** (`src/picture.py`): każda kamera dostaje jedną stałą korektę na projekt, liczoną z klatek dziennych nagranych w tej samej chwili (asfalt i zieleń; tunele i noc pominięte), z ograniczoną siłą. Wartości są w logu i w `camera_looks.json`. Zdjęcia i telefon zostają bez zmian, tak samo projekt z jedną kamerą. Co nie wypełnia 16:9, dostaje w tle własną kopię, powiększoną, rozmytą i przyciemnioną. Film, podglądy i shorty używają tych samych filtrów.

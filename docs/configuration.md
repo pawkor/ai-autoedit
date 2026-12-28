@@ -77,6 +77,7 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 | `chron_weight`, `w_order` | `0.20`, `3.0` | Trzymanie się godziny dnia; kara za cofnięcie się w czasie. |
 | `w_similar`, `w_neighbour_gap`, `repeat_penalty` | `0.4`, `0.15`, `0.08` | Kary: podobne sąsiednie ujęcia, sąsiednie z tej samej chwili, kolejne z tego samego nagrania. |
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Udział estetyki w jakości klatki; udział najsłabszej klatki w jakości ujęcia. |
+| `taste_share` | `0.5` | Udział modelu gustu (okno Gust w Studio) w jakości klatki i w wyborze otwarcia. `0` = nigdy. Działa tylko, gdy model okazał się wyraźnie lepszy od obecnej oceny. |
 | `min_motion_score` | `5.0` | Klipy z mniejszym ruchem grają tylko, gdy nie ma nic innego. `0` = wyłączone. |
 | `cam_pattern` | *(puste)* | Wzorzec kolejności kamer — np. `aabaab`. Litera `a` = Cam A, `b` = Cam B. Puste = score-driven alternation. |
 
@@ -220,6 +221,7 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 | `chron_weight`, `w_order` | `0.20`, `3.0` | Keeping to the time of day; penalty for going back in time. |
 | `w_similar`, `w_neighbour_gap`, `repeat_penalty` | `0.4`, `0.15`, `0.08` | Penalties: neighbours that look alike, neighbours from one moment, more shots from one recording. |
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Aesthetics in the quality of a frame; the worst frame in the quality of a shot. |
+| `taste_share` | `0.5` | Share of the taste model (Taste window in Studio) in the quality of a frame and in the choice of the opening. `0` = never. Only counts when the model proved clearly better than the present quality. |
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
 | `cam_pattern` | *(empty)* | Camera order pattern — e.g. `aabaab`. Letter `a` = Cam A, `b` = Cam B from Settings. Empty = score-driven alternation. |
 
