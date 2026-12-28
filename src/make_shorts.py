@@ -39,6 +39,8 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="librosa")
 
 from PIL import Image, ImageDraw, ImageFont
 
+from picture import camera_looks, to_standard
+
 USE_NVENC = os.environ.get("USE_NVENC", "0") == "1"
 
 # ── Fixed intro words (first 2 shots) ─────────────────────────────────────────
@@ -153,7 +155,7 @@ def make_clip(src: Path, ss: float, shot_dur: float,
               width: int, height: int,
               tmp: Path, idx: int, use_text: bool,
               xfade_dur: float = XFADE_DUR,
-              x_shift: int = 0) -> Path | None:
+              x_shift: int = 0, look: dict | None = None) -> Path | None:
     """
     Crop + scale source clip, overlay animated text image.
     Two-pass: (1) crop/scale, (2) overlay text.
@@ -165,11 +167,12 @@ def make_clip(src: Path, ss: float, shot_dur: float,
     _enc_crop = (["-c:v", "h264_nvenc", "-rc", "constqp", "-qp", "18", "-preset", "p4"]
                  if USE_NVENC else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"])
     _fg_h = (int(height * 0.52) >> 1) << 1  # 52% of portrait height, even
-    _fc = (
+    _graded = f"[0:v]{to_standard(look)},split[a][b];" if look else ""
+    _fc = _graded + (
         # bg: center-crop to 9:16 first (no stretch), then scale + blur
-        f"[0:v]crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale={width}:{height}:flags=lanczos,boxblur=25:5[bg];"
+        f"{'[a]' if look else '[0:v]'}crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale={width}:{height}:flags=lanczos,boxblur=25:5[bg];"
         # fg: scale to target height keeping AR, then center-crop to target width
-        f"[0:v]scale=-2:{_fg_h}:flags=lanczos[fg_s];"
+        f"{'[b]' if look else '[0:v]'}scale=-2:{_fg_h}:flags=lanczos[fg_s];"
         f"[fg_s]crop={width}:{_fg_h}:(iw-{width})/2:0[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2[out]"
     )
@@ -803,6 +806,7 @@ def main():
     tr_pool = TRANSITIONS.copy()
     random.shuffle(tr_pool)
 
+    looks = camera_looks(work_dir, print)
     with tempfile.TemporaryDirectory() as _tmp:
         tmp = Path(_tmp)
 
@@ -837,7 +841,7 @@ def main():
 
             clip = make_clip(src, ss, shot_dur, word, angle, direction,
                              args.width, args.height, tmp, i, args.text,
-                             xfade_dur, x_shift)
+                             xfade_dur, x_shift, looks.get(cam_name))
             if clip:
                 clips.append((clip, probe_duration(clip)))
                 print(f"  [{i+1:2d}/{len(candidates)}] score={score:.3f}  ss={ss:.1f}s  "

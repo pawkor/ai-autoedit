@@ -24,6 +24,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
+import picture
+from scene_id import source_of
+
 def _ts() -> str:
     return datetime.now().strftime("[%H:%M:%S]")
 
@@ -345,6 +348,13 @@ def _next_version(path: Path) -> Path:
 
 # ── Post-processing (intro/outro + rename + preview) ─────────────────────────
 
+def _card_picture(work_dir: Path, scene: str | None, frame: Path, w, h, crop: bool = False) -> str:
+    """Filters that show a frame of a scene as the shots of its camera look."""
+    camera = picture.camera_map(work_dir).get(source_of(scene or ""))
+    return picture.shot_vf(str(frame), int(w), int(h), crop=crop,
+                           look=picture.camera_looks(work_dir).get(camera))
+
+
 async def apply_postprocess(
     work_dir:  Path,
     highlight: Path,
@@ -480,13 +490,8 @@ async def apply_postprocess(
             _use_intro_crop = bool(_crop_map) and all(
                 v.strip() in ("1", "true", "yes") for v in _crop_map.values()
             )
-            _scale_intro = (
-                f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
-                if _use_intro_crop else
-                f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-            )
             vf_intro = (
-                f"{_scale_intro},"
+                f"{_card_picture(work_dir, _best_scene, best_frame, w, h, _use_intro_crop)},"
                 f"drawtext=text='{line1}':fontfile={font}:fontsize={fsize_title}:"
                 f"fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2-80:"
                 f"shadowcolor=black:shadowx=4:shadowy=4,"
@@ -512,7 +517,7 @@ async def apply_postprocess(
             vf_outro = (
                 f"drawtext=text='{outro_text}':fontfile={font}:fontsize={fsize_outro}:"
                 f"fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2:"
-                f"shadowcolor=gray:shadowx=2:shadowy=2,"
+                f"shadowcolor=gray:shadowx=2:shadowy=2,{picture.STANDARD},"
                 f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={fade_out_st:.3f}:d={fade_dur}"
             )
             _ret, _out = await _run([
@@ -2117,11 +2122,7 @@ async def run(params: dict, work_dir: Path,
                 import shutil as _sh
                 _sh.copy2(str(ph), str(_frame_out))
             if not _clip_out.exists():
-                _vf = (
-                    f"scale={_res_w}:{_res_h}:flags=bilinear"
-                    f":force_original_aspect_ratio=decrease,"
-                    f"pad={_res_w}:{_res_h}:(ow-iw)/2:(oh-ih)/2:color=black"
-                )
+                _vf = picture.shot_vf(str(ph), int(_res_w), int(_res_h))
                 async with _ph_sem:
                     _ph_proc = await asyncio.create_subprocess_exec(
                         ffmpeg, "-y",
@@ -2552,8 +2553,7 @@ async def run(params: dict, work_dir: Path,
         yield "  intro/outro [1/3] intro card..."
         # Intro card
         vf_intro = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
+            f"{_card_picture(work_dir, _best_scene, best_frame, width, height)},"
             f"drawtext=text='{line1}':fontfile={font}:fontsize={fsize_title}:"
             f"fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2-80:"
             f"shadowcolor=black:shadowx=4:shadowy=4,"
@@ -2580,7 +2580,7 @@ async def run(params: dict, work_dir: Path,
         vf_outro = (
             f"drawtext=text='{outro_text}':fontfile={font}:fontsize={fsize_outro}:"
             f"fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2:"
-            f"shadowcolor=gray:shadowx=2:shadowy=2,"
+            f"shadowcolor=gray:shadowx=2:shadowy=2,{picture.STANDARD},"
             f"fade=t=in:st=0:d={fade_dur},fade=t=out:st={fade_out_st:.3f}:d={fade_dur}"
         )
         _ret, _out = await _run([

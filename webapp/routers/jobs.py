@@ -1664,6 +1664,48 @@ def _preview_music_start(job, data: dict) -> float:
     return start + title_card_sec(cp)
 
 
+def _frame_filter(work_dir: Path):
+    """f(frame of Analyze, sliders): filters that show it as in the film, '' for none."""
+    from picture import camera_looks, camera_map, picture_info, shot_vf
+    from scene_id import source_of
+    looks, cameras = camera_looks(work_dir), camera_map(work_dir)
+
+    def frame_filter(frame: Path, sliders: str) -> str:
+        look = looks.get(cameras.get(source_of(re.sub(r"_f\d+$", "", frame.stem))))
+        w, h, _ = picture_info(str(frame))
+        return shot_vf(str(frame), w, h, look=look, sliders=sliders) if w and (look or sliders) else ""
+    return frame_filter
+
+
+_PREVIEW_SIZE = (1280, 720)
+
+
+def _preview_filter(job):
+    """f(slot, file, frames, tag): the filters render() uses, at the preview size."""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from color_correct import chain_from_cp
+    from media_probe import exact_frames
+    from picture import camera_looks, camera_map, shot_vf
+    from scene_id import source_of
+    work_dir = Path(job.params.get("work_dir", ""))
+    cp = configparser.ConfigParser()
+    cp.read([str(APP_DIR / "config.ini"), str(work_dir / "config.ini")])
+    sliders, looks, cameras = chain_from_cp(cp), camera_looks(work_dir), camera_map(work_dir)
+    crops = job.params.get("cam_crop_16x9") or {}
+    only_crop = len(crops) == 1 and next(iter(crops.values()))
+
+    def shot_filter(slot: dict, path: str, frames: int, tag: str = "") -> str:
+        exact = exact_frames(_PREVIEW_FPS, frames)
+        if slot.get("type") == "photo":
+            return shot_vf(path, *_PREVIEW_SIZE, exact=exact, tag=tag)
+        source = source_of(Path(path).stem)
+        camera = cameras.get(source, source)
+        return shot_vf(path, *_PREVIEW_SIZE, look=looks.get(camera), sliders=sliders, exact=exact,
+                       crop=bool(crops.get(camera, only_crop)), tag=tag)
+    return shot_filter
+
+
 def _build_preview_inputs(job, max_clips: int = 0) -> dict:
     """Build ffmpeg inputs/filter for preview endpoints. Returns dict with all needed parts."""
     import platform as _plat
@@ -1712,59 +1754,21 @@ def _build_preview_inputs(job, max_clips: int = 0) -> dict:
     if max_clips > 0:
         valid_slots = valid_slots[:max_clips]
 
-    _local_cp = configparser.ConfigParser()
-    _local_cp.read([str(APP_DIR / "config.ini"),
-                    str(Path(job.params.get("work_dir", "")) / "config.ini")])
-    if str(SCRIPT_DIR) not in sys.path:
-        sys.path.insert(0, str(SCRIPT_DIR))
-    from color_correct import chain_from_cp as _cc_chain
-    from media_probe import exact_frames, snap_frames
-    cc_chain = _cc_chain(_local_cp)
+    shot_filter = _preview_filter(job)
+    from media_probe import snap_frames
 
     has_music = bool(music_path_str and Path(music_path_str).exists())
-    _norm_pad  = ("scale=1280:720:force_original_aspect_ratio=decrease,"
-                  "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1")
-    _norm_crop = ("scale=1280:720:force_original_aspect_ratio=increase,"
-                  "crop=1280:720,setsar=1")
-    cam_crop = job.params.get("cam_crop_16x9") or {}
-
-    import re as _re_cam
-    _single_cam_crop = len(cam_crop) == 1 and next(iter(cam_crop.values()), False)
-    # source stem → camera name (audit #27): cam_crop is keyed by CAMERA
-    # names, while the stripped clip stem is the recording's filename —
-    # "VID_…" matched no key and the configured crop was silently lost.
-    _src2cam: dict[str, str] = {}
-    _cs_csv = Path(job.params.get("work_dir", "")) / "_autoframe" / "camera_sources.csv"
-    if _cs_csv.exists():
-        try:
-            for _ln in _cs_csv.read_text().splitlines()[1:]:
-                _s, _, _c = _ln.partition(",")
-                if _s and _c:
-                    _src2cam[_s.strip()] = _c.strip()
-        except OSError:
-            pass
-
-    def _per_cam_filter(clip_path: str) -> str:
-        from scene_id import source_of
-        src = source_of(Path(clip_path).stem)
-        cam = _src2cam.get(src, src)
-        use_crop = cam_crop.get(cam) if cam in cam_crop else (_single_cam_crop if cam_crop else False)
-        base = _norm_crop if use_crop else _norm_pad
-        return (base + "," + cc_chain) if cc_chain else base
-
     inputs: list[str] = []
     filter_parts: list[str] = []
     frames = snap_frames([item[-1] for item in valid_slots], _PREVIEW_FPS)
     for i, item in enumerate(valid_slots):
         if item[0] == "photo":
-            _, _s, path, dur = item
-            inputs += ["-loop", "1", "-framerate", "30", "-t", f"{dur:.4f}", "-i", path]
-            vf = (_norm_pad + "," + cc_chain) if cc_chain else _norm_pad
+            _, slot, path, _ = item
+            inputs += ["-i", path]              # one frame, held by exact_frames()
         else:
-            _, _s, clip_path, ss, dur = item
-            inputs += ["-ss", f"{ss:.4f}", "-t", f"{dur + 0.1:.4f}", "-i", clip_path]
-            vf = _per_cam_filter(clip_path)
-        filter_parts.append(f"[{i}:v]{exact_frames(_PREVIEW_FPS, frames[i])},{vf}[v{i}]")
+            _, slot, path, ss, dur = item
+            inputs += ["-ss", f"{ss:.4f}", "-t", f"{dur + 0.1:.4f}", "-i", path]
+        filter_parts.append(f"[{i}:v]{shot_filter(slot, path, frames[i], str(i))}[v{i}]")
     n = len(valid_slots)
     filter_parts.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[out]")
 
@@ -1806,7 +1810,7 @@ async def start_preview_hls(job_id: str):
 
         # Limit preview clips to avoid OOM; filter_complex is smoother than concat demuxer
         MAX_PREVIEW_CLIPS = 40
-        p = _build_preview_inputs(job, max_clips=MAX_PREVIEW_CLIPS)
+        p = await asyncio.to_thread(_build_preview_inputs, job, max_clips=MAX_PREVIEW_CLIPS)
 
         # Platform codec comes from _build_preview_inputs (videotoolbox on macOS).
         hls_vcodec = p["vcodec"]
@@ -1913,40 +1917,9 @@ async def preview_stream(job_id: str):
     music_ss = _preview_music_start(job, data)
     has_music = bool(music_path_str and Path(music_path_str).exists())
 
-    # If any camera has 4:3→16:9 crop enabled, force 16:9 output with center crop.
-    # crop=iw:min(ih,iw*9/16) is a no-op for 16:9 sources and crops 4:3 to 16:9.
-    crop_map = job.params.get("cam_crop_16x9") or {}
-    need_crop = any(v for v in crop_map.values())
-
-    W, H = 1280, 720
-    if not need_crop:
-        # Probe first valid clip to preserve native aspect ratio
-        for slot in sequence:
-            cp = slot.get("clip_path", "")
-            if cp and Path(cp).exists():
-                _p = await asyncio.create_subprocess_exec(
-                    ffprobe_bin, "-v", "quiet", "-select_streams", "v:0",
-                    "-show_entries", "stream=width,height", "-of", "csv=p=0", cp,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                )
-                _out, _ = await _p.communicate()
-                _parts = _out.decode().strip().split(",")
-                if len(_parts) == 2:
-                    sw, sh = int(_parts[0]), int(_parts[1])
-                    H = (sh * W // sw) & ~1
-                break
-
-    dec_vf = (
-        f"crop=iw:min(ih\\,iw*9/16),scale={W}:{H}:flags=fast_bilinear"
-        if need_crop else
-        f"scale={W}:{H}:flags=fast_bilinear"
-    )
-    photo_vf = (
-        f"scale={W}:{H}:flags=fast_bilinear:force_original_aspect_ratio=decrease,"
-        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black"
-    )
-
-    from media_probe import exact_frames, snap_frames
+    W, H = _PREVIEW_SIZE
+    shot_filter = await asyncio.to_thread(_preview_filter, job)
+    from media_probe import snap_frames
     enc_cmd = [
         ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{W}x{H}", "-r", str(_PREVIEW_FPS),
@@ -1988,26 +1961,25 @@ async def preview_stream(job_id: str):
 
         async def _start_dec(slot, frames):
             dur = float(slot.get("duration", 3.0))
-            exact = exact_frames(_PREVIEW_FPS, frames)
+            path = slot.get("frame_url" if slot.get("type") == "photo" else "clip_path", "")
+            vf = await asyncio.to_thread(shot_filter, slot, path, frames)
             if slot.get("type") == "photo":
-                photo_path = slot.get("frame_url", "")
                 proc = await asyncio.create_subprocess_exec(
                     ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                    "-loop", "1", "-i", photo_path,
-                    "-vf", f"{photo_vf},{exact}",
+                    "-i", path,
+                    "-vf", vf,
                     "-pix_fmt", "yuv420p",
                     "-f", "rawvideo", "pipe:1",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
             else:
-                cp  = slot["clip_path"]
                 ss  = float(slot.get("clip_ss", 0))
                 proc = await asyncio.create_subprocess_exec(
                     ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                     "-hwaccel", "cuda",
-                    "-ss", f"{ss:.4f}", "-t", f"{dur + 0.1:.4f}", "-i", cp,
-                    "-vf", f"{dec_vf},{exact}", "-pix_fmt", "yuv420p",
+                    "-ss", f"{ss:.4f}", "-t", f"{dur + 0.1:.4f}", "-i", path,
+                    "-vf", vf, "-pix_fmt", "yuv420p",
                     "-f", "rawvideo", "pipe:1",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -2601,7 +2573,8 @@ async def picture_preview(
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     from color_correct import build_vf_chain
-    vf = build_vf_chain(brightness=b, gamma=g, contrast=c, saturation=s, temperature=t)
+    vf = await asyncio.to_thread(_frame_filter(job.work_dir()), src_frame,
+                                 build_vf_chain(brightness=b, gamma=g, contrast=c, saturation=s, temperature=t))
 
     from fastapi.responses import Response, FileResponse
     headers = {"X-Scene-Count": str(scene_count)}
@@ -2645,7 +2618,7 @@ async def regenerate_thumbs(job_id: str, data: dict = Body(default={})):
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     from color_correct import build_vf_chain
-    vf = build_vf_chain(
+    sliders = build_vf_chain(
         brightness  = float(job.params.get("cc_brightness",  0)),
         gamma       = float(job.params.get("cc_gamma",       1)),
         contrast    = float(job.params.get("cc_contrast",    1)),
@@ -2654,14 +2627,16 @@ async def regenerate_thumbs(job_id: str, data: dict = Body(default={})):
     )
 
     import shutil
+    from picture import camera_looks
+    looks = await asyncio.to_thread(camera_looks, job.work_dir())
     # No correction → wipe cc dir, frames endpoint falls back to frames/
-    if not vf:
+    if not sliders and not looks:
         if frames_cc.exists():
             shutil.rmtree(frames_cc)
         return {"regenerated": 0, "total": 0, "skipped": True}
 
     import hashlib
-    params_hash = hashlib.sha256(vf.encode()).hexdigest()[:16]
+    params_hash = hashlib.sha256((sliders + json.dumps(looks, sort_keys=True)).encode()).hexdigest()[:16]
     hash_file = frames_cc / ".params_hash"
     if hash_file.exists() and hash_file.read_text().strip() == params_hash:
         return {"regenerated": 0, "total": 0, "cached": True}
@@ -2679,7 +2654,12 @@ async def regenerate_thumbs(job_id: str, data: dict = Body(default={})):
     _gcfg.read(str(APP_DIR / "config.ini"))
     ffmpeg = _gcfg.get("paths", "ffmpeg", fallback="ffmpeg")
 
+    frame_filter = await asyncio.to_thread(_frame_filter, job.work_dir())
+
     def _process(src: Path) -> bool:
+        vf = frame_filter(src, sliders)
+        if not vf:
+            return True
         dst = frames_cc / src.name
         proc = subprocess.run(
             [ffmpeg, "-y", "-i", str(src), "-vf", vf, "-q:v", "3", str(dst)],

@@ -4,9 +4,12 @@ import subprocess
 import sys
 import os
 import configparser
+import hashlib
 import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from picture import camera_looks, picture_info, shot_vf
 
 _cfg = configparser.ConfigParser()
 _script_dir = Path(__file__).resolve().parent
@@ -171,7 +174,7 @@ if not DRY_RUN:
         pass
 
 # Auto-exclude very dark frames (black screen, no-light, night with no illumination)
-BRIGHTNESS_BAN = 50.0
+BRIGHTNESS_BAN = float(_cfg.get("music_driven", "brightness_ban", fallback="").strip() or 25)
 if 'avg_brightness' not in df.columns:
     import cv2 as _cv2
     _frames_dir = Path(SCORES_CSV).parent / "frames"
@@ -616,10 +619,25 @@ def _cached_matches_target(out: str) -> bool:
     return w == tgt_w and h == tgt_h and abs(fps - tgt_fps) <= 0.1
 
 
+def _shot_filter(path: str, camera: str) -> str:
+    """Filters of a clip that has to change to match the others, else ''."""
+    if not TARGET_RESOLUTION:
+        return ""
+    w, h = map(int, TARGET_RESOLUTION.split(":"))
+    look = LOOKS.get(camera)
+    if not look and picture_info(path) == (w, h, "bt709 tv"):
+        return ""
+    crop = _cfg.get("cam_crop_16x9", camera or "-", fallback="").strip() in ("1", "true", "yes")
+    return shot_vf(path, w, h, look=look, crop=crop)
+
+
 def prepare_clip(scene, scene_file, duration, take, camera):
     needs_trim = duration > take
+    vf = _shot_filter(scene_file, camera)
 
     suffix = f"_t{take:.1f}" if needs_trim else "_enc"
+    if vf:       # another look or frame is another file
+        suffix += "_" + hashlib.sha1(vf.encode()).hexdigest()[:8]
     out = f"{TRIMMED_DIR}{scene}{suffix}.mp4"
 
     if os.path.exists(out):
@@ -650,30 +668,15 @@ def prepare_clip(scene, scene_file, duration, take, camera):
     op = "trim" if needs_trim else "enc"
     print(f"  [{n}/{_prep_total}] {scene} ({op})", flush=True)
 
-    # Detect if clip needs resolution/fps normalization
-    vf_parts = []
     r_arg = []
     if TARGET_RESOLUTION and TARGET_FRAMERATE:
         fmt = _probe_video_format(scene_file)
-        if fmt is not None:
-            src_w, src_h, src_fps = fmt
-            try:
-                tgt_w, tgt_h = (int(x) for x in TARGET_RESOLUTION.split(":"))
-                tgt_fps = float(TARGET_FRAMERATE)
-            except Exception:
-                tgt_w = tgt_h = tgt_fps = None
-            if tgt_w and tgt_h and (src_w != tgt_w or src_h != tgt_h):
-                vf_parts.append(
-                    f"scale={tgt_w}:{tgt_h}:flags=lanczos"
-                    f":force_original_aspect_ratio=decrease,"
-                    f"pad={tgt_w}:{tgt_h}:(ow-iw)/2:(oh-ih)/2:color=black"
-                )
-            if tgt_fps and abs(src_fps - tgt_fps) > 0.1:
-                r_arg = ["-r", str(int(tgt_fps) if tgt_fps == int(tgt_fps) else tgt_fps)]
+        tgt_fps = float(TARGET_FRAMERATE)
+        if fmt is not None and abs(fmt[2] - tgt_fps) > 0.1:
+            r_arg = ["-r", f"{tgt_fps:g}"]
 
     cmd = ["ffmpeg"]
-    use_nvenc_here = USE_NVENC and not vf_parts
-    if use_nvenc_here:
+    if USE_NVENC and not vf:
         cmd += ["-hwaccel", "cuda"]
     if needs_trim:
         start = duration / 2 - take / 2
@@ -681,7 +684,7 @@ def prepare_clip(scene, scene_file, duration, take, camera):
     cmd += ["-i", scene_file]
     if needs_trim:
         cmd += ["-t", f"{take:.3f}"]
-    if use_nvenc_here:
+    if USE_NVENC:
         cmd += ["-c:v", "h264_nvenc", "-rc", "constqp", "-qp", X264_CRF,
                 "-preset", "p4", "-bf", "0", "-pix_fmt", "yuv420p",
                 "-video_track_timescale", "15360",
@@ -692,12 +695,12 @@ def prepare_clip(scene, scene_file, duration, take, camera):
                 "-bf", "0",
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
                 "-vsync", "cfr"]
-    if vf_parts:
-        cmd += ["-vf", ",".join(vf_parts)]
+    if vf:
+        cmd += ["-vf", vf]
     cmd += r_arg
 
     cmd += ["-avoid_negative_ts", "make_zero", out, "-y", "-loglevel", "error"]
-    if use_nvenc_here:
+    if USE_NVENC:
         with _nvenc_sem:
             result = subprocess.run(cmd, capture_output=True, text=True)
     else:
@@ -736,6 +739,7 @@ if DRY_RUN:
     sys.exit(0)
 
 # ── Prepare clips in parallel, preserve order ─────────────────────────────────
+LOOKS = camera_looks(Path.cwd(), print)
 _prep_total = len(selected)
 with ThreadPoolExecutor(max_workers=WORKERS) as ex:
     clip_futures = [
