@@ -622,6 +622,8 @@ async def _run_job(job: Job, analyze_only: bool = False, selected_track: Optiona
             phase = "analyze" if analyze_only else "render"
             _prom_jobs_total.labels(phase=phase, status=job.status).inc()
             _prom_job_duration.labels(phase=phase).observe(job.ended_at - job.started_at)
+        # Left by a run that failed after it had renamed the 360 clips
+        scene_marks.rename_marks(job.params, job.auto_dir())
         job.save()
         await job.broadcast({"type": "status", "status": job.status, "phase": job.phase})
         if _cancelled:

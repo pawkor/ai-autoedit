@@ -6,12 +6,13 @@ Pipeline (per project with a 360/ subdir of Insta360 X-series recordings):
               --interval s → SigLIP2 scores with [clip_prompts]  (GPU)
   B. select   per file: top windows (score peaks, min time gap), best yaw
   C. stitch   MediaSDKTest: ONE invocation per VID _00_/_10_ pair exporting
-              the frames of ALL selected windows as jpg (FlowState +
-              DirectionLock, optflow, 3840x1920). The SDK seeks — cost
+              the frames of ALL selected windows as jpg (FlowState,
+              optflow, 3840x1920). The SDK seeks — cost
               scales with window count, not file length.
-  D. assemble ffmpeg per window: jpg sequence → v360 flat(yaw) → 1920x1080
-              NVENC clip + AAC audio from the source .insv; creation_time
-              metadata = source start + window offset.
+  D. assemble per window: the picked direction found again in the stitched
+              frames (heading_shift), tracking, flat view → 1920x1080 NVENC clip
+              + AAC audio from the source .insv; creation_time metadata
+              = source start + window offset.
   E. merge    scene_scores_allcam.csv, camera_sources.csv (camera="360"),
               duration_cache.json, frames/{scene}.jpg.
 
@@ -29,8 +30,11 @@ Usage:
 import argparse
 import configparser
 import csv
+import functools
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import shutil
@@ -38,8 +42,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+
+import frame_store
+from cameras import CAMERA_360, SUFFIX_360, source_name
+from media_probe import (INSV_EXT, creation_epoch, motion_cache_fingerprint,
+                         parse_creation_time)
+from scene_id import source_of
+from scene_marks import POSITIONS_FILE, RENAMED_FILE, rename_slots
 
 MODEL = "ViT-SO400M-16-SigLIP2-384"
 PRETRAINED = "webli"
@@ -47,6 +60,7 @@ VIEW_W, VIEW_H = 480, 270
 H_FOV, V_FOV = 100, 62
 LRV_ROLL = 90            # sideways bike mount; SDK output is gyro-levelled,
                          # the roll only matters for the cheap LRV scan
+LRV_EQUIRECT = f"v360=input=dfisheye:output=e:ih_fov=190:iv_fov=190:roll={LRV_ROLL}"
 STITCH_SIZE = "3840x1920"
 BATCH = 64
 EXTRA_NEG = [
@@ -130,7 +144,7 @@ def discover(dir360: Path) -> list[dict]:
         if not p10.exists():
             log(f"  ! {f.name}: missing _10_ counterpart — skipped")
             continue
-        pairs.append({"stem": f.stem, "vid00": f, "vid10": p10,
+        pairs.append({"stem": source_name(f), "vid00": f, "vid10": p10,
                       "lrv": lrv if lrv.exists() else None})
     return pairs
 
@@ -160,23 +174,30 @@ def probe_fps_dur_ct(ffprobe: str, path: Path) -> tuple[float, float, float | No
 
 # ── phase A: scan ────────────────────────────────────────────────────────────
 
-def scan_lrv(lrv: Path, cache: Path, interval: float, yaws: list[int],
+def cached_views(cache: Path, interval: float, phash: str) -> dict[int, list[tuple]]:
+    """{yaw: [(ts, yaw, score)]} of every view already scored with these settings."""
+    d = _read_json(cache, {})
+    if d.get("interval") != interval or d.get("prompts_hash") != phash:
+        return {}
+    views: dict[int, list[tuple]] = {y: [] for y in d.get("yaws", [])}
+    for row in d["rows"]:
+        views[row[1]].append(tuple(row))
+    return views
+
+
+def scan_lrv(lrv: Path, cache: Path, interval: float, wanted: list[int],
              phash: str, ffmpeg: str, scorer, dur: float) -> list[tuple]:
-    """[(ts, yaw, score)] — cached per LRV."""
+    """[(ts, yaw, score)] of the wanted views; only those not in the cache are made."""
     from media_probe import sampled_frame_ts
-    if cache.exists():
-        try:
-            d = json.loads(cache.read_text())
-            if (d.get("interval") == interval and d.get("yaws") == yaws
-                    and d.get("prompts_hash") == phash):
-                return [tuple(r) for r in d["rows"]]
-        except Exception:
-            pass
+    views = cached_views(cache, interval, phash)
+    yaws = [y for y in wanted if y not in views]
+    if not yaws:
+        return [row for y in wanted for row in views[y]]
     log(f"    extracting {len(yaws)} yaw views every {interval:g}s …")
     with tempfile.TemporaryDirectory(prefix="i360scan_") as _td:
         td = Path(_td)
         parts = [f"[0:v]fps=1/{interval},"
-                 f"v360=input=dfisheye:output=e:ih_fov=190:iv_fov=190:roll={LRV_ROLL},"
+                 f"{LRV_EQUIRECT},"
                  f"split={len(yaws)}" + "".join(f"[e{i}]" for i in range(len(yaws)))]
         maps = []
         for i, yaw in enumerate(yaws):
@@ -186,10 +207,14 @@ def scan_lrv(lrv: Path, cache: Path, interval: float, yaws: list[int],
             parts.append(f"[e{i}]v360=e:flat:h_fov={H_FOV}:v_fov={V_FOV}:"
                          f"yaw={syaw}:w={VIEW_W}:h={VIEW_H}[v{i}]")
             maps += ["-map", f"[v{i}]", "-q:v", "4", str(d / "%05d.jpg")]
-        r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                            "-i", str(lrv), "-filter_complex", ";".join(parts),
-                            *maps], capture_output=True)
-        if r.returncode != 0:
+        # Decoding takes nearly all the time: on the GPU, or on the CPU without one
+        for decoder in (["-hwaccel", "cuda"], []):
+            r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *decoder,
+                                "-i", str(lrv), "-filter_complex", ";".join(parts),
+                                *maps], capture_output=True)
+            if r.returncode == 0:
+                break
+        else:
             log(f"  ! scan extract failed for {lrv.name}: "
                 f"{r.stderr.decode()[-200:]}")
             return []
@@ -198,10 +223,12 @@ def scan_lrv(lrv: Path, cache: Path, interval: float, yaws: list[int],
             for p in sorted((td / f"y{yaw:03d}").glob("*.jpg")):
                 items.append((p, sampled_frame_ts(int(p.stem) - 1, interval, dur), yaw))
         rows = scorer(items)
+    for y in yaws:
+        views[y] = [tuple(r) for r in rows if r[1] == y]
     cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps({"interval": interval, "yaws": yaws,
-                                 "prompts_hash": phash, "rows": rows}))
-    return [tuple(r) for r in rows]
+    _rewrite(cache, json.dumps({"interval": interval, "yaws": sorted(views), "prompts_hash": phash,
+                                "rows": [row for y in sorted(views) for row in views[y]]}))
+    return [row for y in wanted for row in views[y]]
 
 
 def make_scorer(pos: list[str], neg: list[str], neg_w: float):
@@ -287,11 +314,7 @@ def select_windows(rows, dur_limit: float, clip_dur: float,
     coverage the helmet cam doesn't already give us."""
     if dur_limit < clip_dur:
         return []
-    total = len(rows)
     rows = [r for r in rows if not _is_forward(r[1], forward_yaw)]
-    dropped = total - len(rows)
-    if dropped:
-        log(f"    {dropped}/{total} candidate view(s) excluded (forward hemisphere)")
     picked: list[dict] = []
     for ts, yaw, sc in sorted(rows, key=lambda r: -r[2]):
         if any(abs(ts - p["_center"]) < min_gap for p in picked):
@@ -338,11 +361,9 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
                "-export_frame_index", "-".join(map(str, all_idx)),
                "-stitch_type", stitch_type,
                "-output_size", stitch_size,
-               # FlowState only, NO DirectionLock: direction lock keeps the
-               # file's INITIAL heading, while the LRV scan picks yaw
-               # relative to the camera's current heading — after a turn the
-               # two frames would diverge. FlowState levels the horizon and
-               # follows the camera, matching the scan's yaw space.
+               # FlowState only, no DirectionLock. It levels the horizon, but its
+               # yaw 0 is a heading of its own, not the camera's: heading_shift()
+               # translates the directions the scan picked.
                "-enable_flowstate",
                "-image_processing_accel", _accel,
                "-model_root_dir", str(sdk.parent / "models") + "/"]
@@ -417,6 +438,7 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
 
 TRACK_W, TRACK_H = 960, 540
 MAX_DEG_PER_SEC = 40.0
+READ_AHEAD = 5                    # 22 MB each
 PITCH_LIMIT = 25.0
 TRACK_OK_RATIO = 0.9
 
@@ -428,29 +450,145 @@ def _make_ray_grid(w: int, h: int, h_fov: float, v_fov: float):
     gx, gy = np.meshgrid(xs, ys)
     gz = np.ones_like(gx)
     n = np.sqrt(gx * gx + gy * gy + 1.0)
-    return gx / n, gy / n, gz / n
+    return tuple((g / n).astype(np.float32) for g in (gx, gy, gz))
 
 
-def _remap_view(eq_bgr, rays, yaw_deg: float, pitch_deg: float):
-    """Gnomonic view from an equirect frame. Centre pixel looks at lon=yaw
-    (matches ffmpeg v360 yaw), y axis points down."""
-    import numpy as np
-    import cv2
+def _view_map(rays, yaw_deg: float, pitch_deg: float, w: int, h: int, lib):
+    """Where in a w x h equirect frame each pixel of a gnomonic view comes from.
+    Centre pixel looks at lon=yaw (matches ffmpeg v360 yaw), y axis points down.
+    lib: numpy or torch, whichever the rays are of."""
     gx, gy, gz = rays
-    p, y_ = np.radians(pitch_deg), np.radians(yaw_deg)
-    cp, sp = np.cos(p), np.sin(p)
+    p, y_ = math.radians(pitch_deg), math.radians(yaw_deg)
+    cp, sp, cw, sw = math.cos(p), math.sin(p), math.cos(y_), math.sin(y_)
     ry = gy * cp - gz * sp
     rz1 = gy * sp + gz * cp
-    cw, sw = np.cos(y_), np.sin(y_)
-    rx = gx * cw + rz1 * sw
-    rz = -gx * sw + rz1 * cw
-    H, W = eq_bgr.shape[:2]
-    lon = np.arctan2(rx, rz)
-    lat = np.arcsin(np.clip(ry, -1.0, 1.0))
-    mx = (((lon / (2 * np.pi)) + 0.5) % 1.0).astype(np.float32) * W
-    my = ((lat / np.pi + 0.5) * H).astype(np.float32)
-    return cv2.remap(eq_bgr, mx, my, cv2.INTER_LINEAR,
-                     borderMode=cv2.BORDER_WRAP)
+    lon = lib.arctan2(gx * cw + rz1 * sw, rz1 * cw - gx * sw)
+    lat = lib.arcsin(lib.clip(ry, -1.0, 1.0))
+    return ((lon / (2 * math.pi) + 0.5) % 1.0) * w, (lat / math.pi + 0.5) * h
+
+
+@functools.cache
+def _reframe_on_gpu() -> bool:
+    try:
+        from device_policy import select_torch_device
+        return select_torch_device("insta360 reframing") == "cuda"
+    except (ImportError, OSError, RuntimeError) as e:
+        log(f"  Reframing on the CPU: {e}")
+        return False
+
+
+class Reframer:
+    """Flat views out of stitched equirect frames: on the GPU, or with OpenCV when
+    there is no CUDA or its memory is taken."""
+
+    def __init__(self, w: int, h: int, gpu: bool = True):
+        self.rays, self.on_gpu = _make_ray_grid(w, h, H_FOV, V_FOV), None
+        if gpu and _reframe_on_gpu():
+            import torch
+            try:
+                self.on_gpu = [torch.from_numpy(r).cuda() for r in self.rays]
+            except RuntimeError as e:
+                self._cpu(e)
+
+    def _cpu(self, reason: Exception) -> None:
+        log(f"  Reframing goes on on the CPU: {str(reason)[:120]}")
+        self.on_gpu = None
+
+    def views(self, paths: list[Path], angles):
+        """BGR uint8 picture of every frame, None once for a missing or broken one.
+        angles(i) gives (yaw, pitch) of frame i when its turn comes. Reading the JPEGs
+        takes longest, so a few are read ahead."""
+        import cv2
+        with ThreadPoolExecutor(READ_AHEAD) as pool:
+            ahead: deque = deque()
+            for i in range(len(paths)):
+                while len(ahead) < READ_AHEAD + 1 and i + len(ahead) < len(paths):
+                    ahead.append(pool.submit(cv2.imread, str(paths[i + len(ahead)])))
+                frame = ahead.popleft().result()
+                if frame is None:
+                    yield None
+                    return
+                yield self.view(frame, *angles(i))
+
+    def view(self, frame, yaw: float, pitch: float):
+        import cv2
+        import numpy as np
+        h, w = frame.shape[:2]
+        if self.on_gpu:
+            import torch
+            try:
+                eq = torch.from_numpy(frame).cuda().permute(2, 0, 1)
+                # One more column, the first again: views may cross the seam
+                eq = torch.cat([eq, eq[:, :, :1]], 2)[None].float()
+                mx, my = _view_map(self.on_gpu, yaw, pitch, w, h, torch)
+                grid = torch.stack([mx * 2 / w - 1, my * 2 / (h - 1) - 1], -1)[None]
+                out = torch.nn.functional.grid_sample(eq, grid, mode="bilinear",
+                                                      padding_mode="border", align_corners=True)
+                return out[0].permute(1, 2, 0).round().byte().cpu().numpy()
+            except RuntimeError as e:
+                self._cpu(e)
+        mx, my = _view_map(self.rays, yaw, pitch, w, h, np)
+        return cv2.remap(frame, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_WRAP)
+
+
+def heading_shift(ffmpeg: str, lrv: Path, jpg_dir: Path, idxs: list, fps: float) -> list[float] | None:
+    """
+    Per frame: degrees to add to a direction in the LRV (where the scan picks yaws, fixed
+    to the camera) to get the same direction in the stitched frame, which FlowState turns.
+    Found by matching both panoramas at a few moments; None when none of them match.
+    """
+    import cv2
+    import numpy as np
+    w, h = 1536, 768
+
+    def features(img):
+        band = np.zeros((h, w), np.uint8)
+        band[h // 4:h * 2 // 3] = 255                  # no sky above, no bike below
+        return cv2.SIFT_create(4000).detectAndCompute(img, band)
+
+    def measure(k: int) -> float | None:
+        stitched = cv2.imread(str(jpg_dir / f"{idxs[k]}.jpg"), cv2.IMREAD_GRAYSCALE)
+        raw = subprocess.run(
+            [ffmpeg, "-v", "error", "-ss", f"{idxs[k] / fps:.3f}", "-i", str(lrv), "-frames:v", "1", "-vf",
+             f"{LRV_EQUIRECT}:w={w}:h={h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True).stdout
+        if stitched is None or len(raw) != w * h:
+            return None
+        kp, desc = features(cv2.resize(stitched, (w, h), interpolation=cv2.INTER_AREA))
+        kp_lrv, desc_lrv = features(np.frombuffer(raw, np.uint8).reshape(h, w))
+        if desc is None or desc_lrv is None or len(kp_lrv) < 2:
+            return None
+        pairs = cv2.BFMatcher().knnMatch(desc, desc_lrv, k=2)
+        turn = np.array([(kp[a.queryIdx].pt[0] - kp_lrv[a.trainIdx].pt[0]) / w * 360
+                         for a, b in pairs if a.distance < 0.75 * b.distance])
+        if len(turn) < 20:
+            return None
+        off = np.abs((turn[None] - np.arange(0, 360, 2)[:, None] + 180) % 360 - 180) < 6
+        best = int(off.sum(1).argmax())
+        if off[best].sum() < len(turn) / 2:
+            return None
+        return float(best * 2 + np.median((turn[off[best]] - best * 2 + 180) % 360 - 180))
+
+    at = sorted({round(x) for x in np.linspace(0, len(idxs) - 1, 7)})
+    with ThreadPoolExecutor(READ_AHEAD) as pool:
+        found = [(k, v) for k, v in zip(at, pool.map(measure, at)) if v is not None]
+    if not found:
+        return None
+    k, v = zip(*found)
+    return np.interp(range(len(idxs)), k, np.unwrap(v, period=360)).tolist()
+
+
+def behind_bike(yaw0: float, forward_yaw: float, shift: list[float]) -> list[float]:
+    """Per frame: the direction opposite to forward in the stitched frame, on the same turn as yaw0."""
+    behind = [forward_yaw + 180 + x for x in shift]
+    turns = 360 * round((yaw0 - behind[len(behind) // 2]) / 360)
+    return [b + turns for b in behind]
+
+
+def off_the_front(yaw: float, behind: float) -> float:
+    """The nearest direction that is not in the hemisphere ahead."""
+    reach = 180 - FORWARD_EXCLUDE_HALF_DEG
+    return max(behind - reach, min(behind + reach, yaw))
 
 
 def _make_tracker():
@@ -463,9 +601,11 @@ def _make_tracker():
     return None
 
 
-def track_window(jpg_dir: Path, idxs: list, fps: float, yaw0: float):
+def track_window(jpg_dir: Path, idxs: list, fps: float, yaw0: float, behind: list[float],
+                 gpu: bool = True):
     """(trajectory [(yaw,pitch)] aligned with idxs) or None when tracking
-    is unavailable/unreliable — caller falls back to a fixed yaw."""
+    is unavailable/unreliable — caller falls back to a fixed yaw.
+    behind: behind_bike(); the view never turns into the hemisphere ahead of it."""
     try:
         import cv2  # noqa: F401
         import numpy as np  # noqa: F401
@@ -473,18 +613,16 @@ def track_window(jpg_dir: Path, idxs: list, fps: float, yaw0: float):
         return None
     if _make_tracker() is None:
         return None
-    import cv2
-    rays = _make_ray_grid(TRACK_W, TRACK_H, H_FOV, V_FOV)
+    reframer = Reframer(TRACK_W, TRACK_H, gpu)
     max_step = MAX_DEG_PER_SEC / fps
 
-    def _run(seq):
+    def _run(order):                  # positions in idxs
         yawp, pitchp = float(yaw0), 0.0
         tracker, out, ok_ct = None, [], 0
-        for i in seq:
-            img = cv2.imread(str(jpg_dir / f"{i}.jpg"))
-            if img is None:
+        views = reframer.views([jpg_dir / f"{idxs[k]}.jpg" for k in order], lambda _: (yawp, pitchp))
+        for k, view in zip(order, views):
+            if view is None:
                 return None, 0
-            view = _remap_view(img, rays, yawp, pitchp)
             if tracker is None:
                 bw, bh = int(TRACK_W * 0.3), int(TRACK_H * 0.3)
                 tracker = _make_tracker()
@@ -503,12 +641,13 @@ def track_window(jpg_dir: Path, idxs: list, fps: float, yaw0: float):
                              min(PITCH_LIMIT,
                                  pitchp + max(-max_step, min(max_step, dpitch))))
                 ok_ct += 1
+            yawp = off_the_front(yawp, behind[k])
             out.append((yawp, pitchp))
         return out, ok_ct
 
     mid = len(idxs) // 2          # window is centred on the scan peak
-    fwd, fwd_ok = _run(idxs[mid:])
-    bwd, bwd_ok = _run(list(reversed(idxs[:mid + 1])))
+    fwd, fwd_ok = _run(range(mid, len(idxs)))
+    bwd, bwd_ok = _run(range(mid, -1, -1))
     if fwd is None or bwd is None:
         return None
     if (fwd_ok + bwd_ok - 2) / max(1, len(idxs)) < TRACK_OK_RATIO:
@@ -526,21 +665,20 @@ def track_window(jpg_dir: Path, idxs: list, fps: float, yaw0: float):
                 / (min(len(vals), i + w // 2 + 1) - max(0, i - w // 2))
                 for i in range(len(vals))]
 
-    return list(zip(_smooth([t[0] for t in traj]),
+    return list(zip(map(off_the_front, _smooth([t[0] for t in traj]), behind),
                     _smooth([t[1] for t in traj])))
 
 
-def assemble_tracked(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
-                     traj: list, out: Path, src: Path, ts: float, dur: float,
-                     ct_epoch, out_w: int, out_h: int) -> bool:
-    """Per-frame animated reframe: numpy remap → rawvideo pipe → NVENC."""
-    import cv2
+def assemble_clip(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
+                     path: list, out: Path, src: Path, ts: float, dur: float,
+                     ct_epoch, out_w: int, out_h: int, gpu: bool = True) -> bool:
+    """path: (yaw, pitch) of every frame → rawvideo pipe → NVENC, sound of the recording."""
     meta = []
     if ct_epoch is not None:
         iso = datetime.fromtimestamp(ct_epoch + ts, tz=timezone.utc)\
             .strftime("%Y-%m-%dT%H:%M:%S.000000Z")
         meta = ["-metadata", f"creation_time={iso}"]
-    rays = _make_ray_grid(out_w, out_h, H_FOV, V_FOV)
+    reframer = Reframer(out_w, out_h, gpu)
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{out_w}x{out_h}",
            "-framerate", f"{fps:.6f}", "-i", "-",
@@ -556,15 +694,14 @@ def assemble_tracked(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
                             stdout=subprocess.DEVNULL,
                             stderr=open(_errf, "w"))
     try:
-        for i, (yw, pt) in zip(idxs, traj):
-            img = cv2.imread(str(jpg_dir / f"{i}.jpg"))
-            if img is None:
-                raise RuntimeError(f"missing stitched frame {i}.jpg")
-            proc.stdin.write(_remap_view(img, rays, yw, pt).tobytes())
+        for view in reframer.views([jpg_dir / f"{i}.jpg" for i in idxs], path.__getitem__):
+            if view is None:
+                raise RuntimeError("a stitched frame is missing")
+            proc.stdin.write(view.tobytes())
         proc.stdin.close()
         proc.wait(timeout=300)
     except Exception as e:
-        log(f"  ! tracked assemble failed for {out.name}: {e}")
+        log(f"  ! assemble failed for {out.name}: {e}")
         try:
             proc.kill()
         except Exception:
@@ -576,38 +713,9 @@ def assemble_tracked(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
             err = _errf.read_text(errors="replace")[-200:]
         except OSError:
             pass
-        log(f"  ! tracked assemble failed for {out.name}: {err}")
+        log(f"  ! assemble failed for {out.name}: {err}")
         return False
     _errf.unlink(missing_ok=True)
-    return True
-
-
-# ── phase D: assemble ────────────────────────────────────────────────────────
-
-def assemble_clip(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
-                  yaw: int, out: Path, src: Path, ts: float, dur: float,
-                  ct_epoch, out_w: int, out_h: int) -> bool:
-    syaw = yaw - 360 if yaw > 180 else yaw
-    meta = []
-    if ct_epoch is not None:
-        iso = datetime.fromtimestamp(ct_epoch + ts, tz=timezone.utc)\
-            .strftime("%Y-%m-%dT%H:%M:%S.000000Z")
-        meta = ["-metadata", f"creation_time={iso}"]
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-           "-framerate", f"{fps:.6f}", "-start_number", str(idxs[0]),
-           "-i", str(jpg_dir / "%d.jpg"),
-           "-ss", f"{ts:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
-           "-frames:v", str(len(idxs)),
-           "-vf", f"v360=e:flat:h_fov={H_FOV}:v_fov={V_FOV}:yaw={syaw}:"
-                  f"w={out_w}:h={out_h}",
-           "-map", "0:v", "-map", "1:a?",
-           "-c:v", "h264_nvenc", "-preset", "p5", "-b:v", "16M",
-           "-c:a", "aac", "-b:a", "128k", "-shortest",
-           *meta, str(out)]
-    r = subprocess.run(cmd, capture_output=True, timeout=300)
-    if r.returncode != 0 or not out.exists():
-        log(f"  ! assemble failed for {out.name}: {r.stderr.decode()[-200:]}")
-        return False
     return True
 
 
@@ -680,6 +788,171 @@ def save_manifest(auto_dir: Path, rows: list[dict], cam_sources: list[str],
     }, indent=1))
 
 
+def _rewrite(path: Path, text: str) -> None:
+    part = path.with_name(path.name + ".tmp")
+    part.write_text(text)
+    part.replace(path)
+
+
+def _is_360_clip(clip: Path, row: dict, duration: float, begun: float | None) -> bool:
+    """Whether a file is still the clip the manifest describes: another camera's scan
+    may have written its own under the same name since."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format=duration:format_tags=creation_time", "-of", "json", str(clip)],
+                       capture_output=True, text=True)
+    try:
+        found = json.loads(r.stdout)["format"]
+        length = float(found["duration"])
+    except (ValueError, KeyError):
+        return False
+    created = parse_creation_time((found.get("tags") or {}).get("creation_time", ""))
+    return (abs(length - duration) < 0.3 and created is not None
+            and (begun is None or abs(created - begun - float(row["offset_sec"])) < 2))
+
+
+def rename_old_clips(work_dir: Path) -> list[str]:
+    """
+    Give 360 clips made before they had source names of their own the names
+    source_name() gives them now: files, caches, scores, marks. Nothing is stitched
+    again. Returns log lines, [] when there is nothing to do. Safe to run again after
+    a break at any point: the manifest is written last.
+    RENAMED_FILE keeps {old: new} for scene_marks.rename_marks().
+    """
+    auto_dir = Path(work_dir) / "_autoframe"
+    try:
+        manifest = json.loads(_manifest_path(auto_dir).read_text())
+    except (OSError, ValueError):
+        return []
+    old_rows = {r["scene"]: r for r in manifest.get("rows", [])
+                if not source_of(r["scene"]).endswith(SUFFIX_360)}
+    if not old_rows:
+        return []
+
+    def renamed(scene: str) -> str:
+        source = source_of(scene)
+        return f"{source}{SUFFIX_360}{scene[len(source):]}"
+
+    autocut, frames = auto_dir / "autocut", auto_dir / "frames"
+    lengths = manifest.get("durations", {})
+    begun = {s: creation_epoch(f) for s in {source_of(x) for x in old_rows}
+             if (f := Path(work_dir) / CAMERA_360 / f"{s}{INSV_EXT}").exists()}
+
+    def ours(scene: str) -> bool:
+        clip = autocut / f"{scene}.mp4"
+        return (autocut / f"{renamed(scene)}.mp4").exists() or clip.exists() and _is_360_clip(
+            clip, old_rows[scene], lengths.get(scene, 6.0), begun.get(source_of(scene)))
+
+    with ThreadPoolExecutor(8) as pool:
+        kept = [s for s, ok in zip(old_rows, pool.map(ours, old_rows)) if ok]
+    names = {s: renamed(s) for s in kept}
+
+    marks = auto_dir / RENAMED_FILE
+    before = _read_json(marks, {})
+    _rewrite(marks, json.dumps({**before, **names}))
+
+    fingerprints = {}
+    for old, new in names.items():
+        if not (autocut / f"{new}.mp4").exists():
+            (autocut / f"{old}.mp4").rename(autocut / f"{new}.mp4")
+        fingerprints[new] = motion_cache_fingerprint(autocut / f"{new}.mp4")
+        for thumbs in (frames, auto_dir / "frames_cc"):
+            if (thumbs / f"{old}.jpg").exists():
+                (thumbs / f"{old}.jpg").replace(thumbs / f"{new}.jpg")
+        for cut in (auto_dir / "trimmed").glob(f"{old}_*"):
+            cut.unlink()
+
+    # Caches: an entry goes along only when it was measured on the renamed file
+    def is_its(entry, new: str) -> bool:
+        return isinstance(entry, dict) and fingerprints[new] == (entry.get("mtime"), entry.get("size"))
+
+    measured: set[str] = set()
+    for name in ("motion_cache.json", "frame_scores.json"):
+        data = _read_json(auto_dir / name, None)
+        if data is None:
+            continue
+        entries = data["clips"] if "clips" in data else data
+        for old, new in names.items():
+            if old in entries and is_its(entries[old], new):
+                entries[new] = entries.pop(old)
+            if name == "frame_scores.json" and new in entries:
+                measured.add(new)
+        _rewrite(auto_dir / name, json.dumps(data))
+    seen = frame_store.load(auto_dir)
+    moved = {new: seen.pop(old) for old, new in names.items() if old in seen and new in measured and new not in seen}
+    if moved:
+        frame_store.save(auto_dir, {**seen, **moved}, frame_store.backbone(auto_dir))
+    lasting = _read_json(auto_dir / "duration_cache.json", None)
+    if lasting is not None:
+        for old, new in names.items():
+            if old in lasting:
+                lasting[new] = lasting.pop(old)
+        _rewrite(auto_dir / "duration_cache.json", json.dumps(lasting, indent=1))
+
+    for name in ("scene_scores_allcam.csv", "scene_scores.csv"):
+        path = auto_dir / name
+        if not path.exists():
+            continue
+        with open(path, newline="") as fh:
+            reader = csv.DictReader(fh)
+            cols, rows = reader.fieldnames, list(reader)
+        for r in rows:
+            own = old_rows.get(r["scene"])
+            if own and r.get("offset_sec") and abs(float(r["offset_sec"]) - float(own["offset_sec"])) < 0.05:
+                r["scene"] = renamed(r["scene"])
+        text = io.StringIO()
+        writer = csv.DictWriter(text, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(r for r in rows if r["scene"] not in map(renamed, old_rows.keys() - names.keys()))
+        _rewrite(path, text.getvalue())
+
+    for name in ("manual_overrides.json", "shorts_best_used.json"):
+        data = _read_json(auto_dir / name, None)
+        if data:
+            _rewrite(auto_dir / name, json.dumps(
+                {names.get(k, k): v for k, v in data.items()} if isinstance(data, dict)
+                else [names.get(k, k) if isinstance(k, str) else k for k in data]))
+    positions = _read_json(auto_dir / POSITIONS_FILE, None)
+    if positions:
+        _rewrite(auto_dir / POSITIONS_FILE, json.dumps({names.get(k, k): v for k, v in positions.items()}))
+    sequence = _read_json(auto_dir / "preview_sequence.json", None)
+    if sequence:
+        rename_slots(sequence.get("sequence", []), names)
+        _rewrite(auto_dir / "preview_sequence.json", json.dumps(sequence, indent=2))
+
+    for marker in (_manifest_path(auto_dir).parent / "done").glob("*.*"):
+        stem, _, sig = marker.name.rpartition(".")
+        if stem in map(source_of, old_rows):
+            marker.replace(marker.with_name(f"{stem}{SUFFIX_360}.{sig}"))
+
+    sources = {source_of(s) for s in old_rows}
+    cams = auto_dir / "camera_sources.csv"
+    if cams.exists():
+        with open(cams, newline="") as fh:
+            lines = [(r["source"], r["camera"]) for r in csv.DictReader(fh)
+                     if not (r["source"].removesuffix(SUFFIX_360) in sources and r["camera"] == CAMERA_360)]
+        text = io.StringIO()
+        csv.writer(text).writerows([("source", "camera"), *lines, *(
+            (f"{s}{SUFFIX_360}", CAMERA_360) for s in sorted(sources))])
+        _rewrite(cams, text.getvalue())
+
+    manifest["rows"] = [r for r in manifest["rows"] if r["scene"] not in old_rows] + [
+        {**old_rows[old], "scene": new} for old, new in names.items()]
+    manifest["durations"] = {names.get(s, s): d for s, d in lengths.items() if s in names or s not in old_rows}
+    manifest["cam_sources"] = sorted({s if s.endswith(SUFFIX_360) else f"{s}{SUFFIX_360}"
+                                      for s in manifest.get("cam_sources", [])})
+    _rewrite(_manifest_path(auto_dir), json.dumps(manifest, indent=1))
+    lost = len(old_rows) - len(names)
+    return [f"  360: {len(names)} clip(s) renamed, so that no other camera shares their names"] + (
+        [f"  ! 360: {lost} clip(s) had been overwritten by another camera, they will be made again"] if lost else [])
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
 def protected_scenes(auto_dir: Path) -> set:
     """Scene names owned by the 360 scan — pipeline cleanup must skip them."""
     p = _manifest_path(auto_dir)
@@ -723,7 +996,7 @@ def _write_motion_cache(auto_dir: Path, scenes: list[str], durations: dict,
     See CLAUDE.md "Wada music-driven"."""
     from media_probe import (motion_profile, motion_cache_fingerprint,
                              load_motion_cache, motion_cache_lookup, save_motion_cache)
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import as_completed
     autocut = auto_dir / "autocut"
     mc_path = auto_dir / "motion_cache.json"
     mcache = load_motion_cache(mc_path)
@@ -784,7 +1057,7 @@ def merge_outputs(auto_dir: Path, new_rows: list[dict],
                     seen.add(row["source"])
     for s in cam_sources:
         if s not in seen:
-            lines.append((s, "360"))
+            lines.append((s, CAMERA_360))
     with open(cs_path, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["source", "camera"])
@@ -866,6 +1139,8 @@ def main() -> int:
     if _lock is None:
         sys.exit("Another 360 scan is already running for this project")
     try:
+        for line in rename_old_clips(work_dir):
+            log(line)
         return _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk,
                             ffmpeg, ffprobe, pos, neg, neg_w, phash,
                             pairs, auto_dir, i360_dir, autocut)
@@ -883,8 +1158,8 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
             if _leftover.is_dir():
                 shutil.rmtree(_leftover, ignore_errors=True)
 
-    yaws = [round(i * 360 / a.yaws) for i in range(a.yaws)]
     forward_yaw = cp.getfloat("insta360", "forward_yaw_deg", fallback=0.0) % 360
+    yaws = [y for i in range(a.yaws) if not _is_forward(y := round(i * 360 / a.yaws), forward_yaw)]
     if forward_yaw:
         log(f"  forward reference: raw yaw {forward_yaw:g}° "
             f"([insta360] forward_yaw_deg)")
@@ -905,16 +1180,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 
         # A: scan (lazy model load — cache hits need no GPU)
         cache = i360_dir / "raw" / f"{pair['lrv'].stem}.json"
-        need_scan = True
-        if cache.exists():
-            try:
-                d = json.loads(cache.read_text())
-                need_scan = not (d.get("interval") == a.interval
-                                 and d.get("yaws") == yaws
-                                 and d.get("prompts_hash") == phash)
-            except Exception:
-                pass
-        if need_scan and scorer is None:
+        if scorer is None and not set(yaws) <= cached_views(cache, a.interval, phash).keys():
             log("  loading SigLIP2 …")
             scorer = make_scorer(pos, neg, neg_w)
         rows = scan_lrv(pair["lrv"], cache, a.interval, yaws, phash,
@@ -956,10 +1222,9 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     enc_sem = threading.Semaphore(2)
     ctx = {"a": a, "ffmpeg": ffmpeg, "sdk": sdk, "auto_dir": auto_dir,
            "autocut": autocut, "i360_dir": i360_dir, "enc_sem": enc_sem,
-           "out_w": out_w, "out_h": out_h}
+           "out_w": out_w, "out_h": out_h, "forward_yaw": forward_yaw}
     if a.jobs > 1 and len(plans) > 1:
         log(f"Stitching {len(plans)} file(s) with {a.jobs} parallel job(s)")
-        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=a.jobs) as ex:
             results = list(ex.map(lambda p: _process_pair(p, ctx), plans))
     else:
@@ -1072,24 +1337,23 @@ def _process_pair_inner(plan: dict, ctx: dict):
     for wi, w in enumerate(wins):
         scene = f"{stem}-clip-{wi + 1:03d}"
         clip = autocut / f"{scene}.mp4"
-        made = False
-        if a.track:
-            traj = track_window(stitch_dir, idx_map[wi], fps, float(w["yaw"]))
-            if traj is not None:
-                with enc_sem:
-                    made = assemble_tracked(
-                        ffmpeg, stitch_dir, idx_map[wi], fps, traj, clip,
-                        pair["vid00"], w["ts"], a.clip_dur, ct, out_w, out_h)
-                if made:
-                    log(f"[{stem}] clip {wi + 1}: tracked "
-                        f"(yaw {traj[0][0]:.0f}→{traj[-1][0]:.0f}°, "
-                        f"pitch {traj[0][1]:+.0f}→{traj[-1][1]:+.0f}°)")
-        if not made:
-            with enc_sem:
-                made = assemble_clip(ffmpeg, stitch_dir, idx_map[wi], fps,
-                                     w["yaw"], clip, pair["vid00"], w["ts"],
-                                     a.clip_dur, ct, out_w, out_h)
+        idxs = idx_map[wi]
+        shift = heading_shift(ffmpeg, pair["lrv"], stitch_dir, idxs, fps)
+        if shift is None:
+            log(f"[{stem}] ! clip {wi + 1}: its direction could not be checked against the preview")
+            shift = [0.0] * len(idxs)
+        yaw0 = w["yaw"] + shift[len(idxs) // 2]
+        behind = behind_bike(yaw0, ctx["forward_yaw"], shift)
+        path = track_window(stitch_dir, idxs, fps, yaw0, behind) if a.track else None
+        how = "tracked" if path else "fixed view"
+        path = path or [(off_the_front(yaw0, b), 0.0) for b in behind]
+        with enc_sem:
+            made = assemble_clip(ffmpeg, stitch_dir, idxs, fps, path, clip,
+                                 pair["vid00"], w["ts"], a.clip_dur, ct, out_w, out_h)
         if made:
+            first, last = ((path[k][0] - shift[k]) % 360 for k in (0, -1))
+            log(f"[{stem}] clip {wi + 1}: {how} (yaw {first:.0f}→{last:.0f}°, "
+                f"pitch {path[0][1]:+.0f}→{path[-1][1]:+.0f}°)")
             extract_pool_frame(ffmpeg, clip, auto_dir / "frames", scene)
             rows.append(_row(scene, w))
             durs[scene] = a.clip_dur

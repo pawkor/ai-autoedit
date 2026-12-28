@@ -944,19 +944,19 @@ if CLIP_SCAN_PHASE == "all":
                             })
                         continue
                     elif _pk:
-                        # Peaks cached but clips/frames missing — re-extract without GPU
-                        print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: re-extracting {len(_pk)} clips from cached peaks")
-                        for _old in autocut_dir.glob(f"{sf.stem}-clip-*.mp4"):
-                            _old.unlink()
+                        # Peaks cached but clips/frames missing — cut only those, without GPU
+                        _gone = [_p for _p in _pk if not (autocut_dir / f"{_p['clip_name']}.mp4").exists()]
+                        print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: cutting {len(_gone)} of {len(_pk)} clips again")
                         _n_failed = 0
                         _file_dur = _probe_duration(sf)
                         for _p in _pk:
-                            _clip_start = _p["clip_start"] = _clip_window_start(_p["ts"], _file_dur)
+                            _clip_start = _p["clip_start"] = _peak_clip_start(_p)
                             _sname = _p["clip_name"]
-                            if not _extract_clip(sf, _clip_start, CLIP_DUR_SEC, autocut_dir / f"{_sname}.mp4"):
+                            if _p in _gone and not _extract_clip(sf, _clip_start, CLIP_DUR_SEC, autocut_dir / f"{_sname}.mp4"):
                                 _n_failed += 1
                                 continue
-                            _extract_single_frame(sf, _p["ts"], frames_dir / f"{_sname}_f0.jpg", _file_dur)
+                            if not (frames_dir / f"{_sname}_f0.jpg").exists():
+                                _extract_single_frame(sf, _p["ts"], frames_dir / f"{_sname}_f0.jpg", _file_dur)
                             all_clips.append({
                                 "scene":      _sname,
                                 "score":      _p["score"],
@@ -967,7 +967,7 @@ if CLIP_SCAN_PHASE == "all":
                             })
                         _cached_peaks_path.write_text(_json.dumps(_cp))
                         _ok_n = len(_pk) - _n_failed
-                        print(f"    → {_ok_n} clips extracted" + (f" ({_n_failed} failed)" if _n_failed else ""))
+                        print(f"    → {_ok_n} clips" + (f" ({_n_failed} failed)" if _n_failed else ""))
                         continue
                     else:
                         print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: peaks empty — reprocessing")

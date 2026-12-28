@@ -307,7 +307,7 @@ if force_include:
 def _scene_timestamp(scene_tuple):
     """Sortable key: (file_prefix, scene_number) from scene name."""
     name = scene_tuple[0]
-    m = _re.search(r'(\d{8}_\d{6}[^-]*)-(?:scene|clip)-(\d+)', name)
+    m = _re.search(r'(\d{8}_\d{6}.*)-(?:scene|clip)-(\d+)$', name)
     if m:
         return (m.group(1), int(m.group(2)))
     return (name, 0)

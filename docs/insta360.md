@@ -2,9 +2,8 @@
 
 AI-reframing of Insta360 X-series 360° recordings: CLIP scans the footage,
 picks the best moments **and the best view direction**, the Insta360 MediaSDK
-stitches only those fragments (FlowState stabilization + Direction Lock), and
-flat 16:9 clips land in the project pool as camera `"360"` — no manual
-keyframing.
+stitches only those fragments (FlowState stabilization), and flat 16:9 clips
+land in the project pool as camera `"360"` — no manual keyframing.
 
 ## Requirements
 
@@ -56,14 +55,16 @@ python3 src/insta360_scan.py <work_dir> \
 
 ## How it works
 
-1. **Scan** — the low-res LRV is projected to equirect (ffmpeg `v360`) and
-   8 yaw views are CLIP-scored every 2 s with your `[clip_prompts]` plus
-   anti-helmet negatives. Cached per file (`_autoframe/insta360/raw/`).
+1. **Scan** — the low-res LRV is decoded on the GPU (or the CPU) and projected to equirect (ffmpeg `v360`) and
+   the views out of 8 directions that do not look ahead (5 of them) are
+   CLIP-scored every 2 s with your `[clip_prompts]` plus anti-helmet
+   negatives. Cached per file (`_autoframe/insta360/raw/`); a change of
+   `forward_yaw_deg` only scores the directions that are missing.
 2. **Select** — top windows per file (score peaks, min gap), each with its
    winning yaw.
 3. **Stitch** — one `MediaSDKTest` call per pair exports the frames of all
    selected windows (the SDK seeks, so cost scales with window count, not
-   file length) at 3840×1920 with FlowState + Direction Lock. The horizon
+   file length) at 3840×1920 with FlowState. The horizon
    stays level regardless of how the camera was mounted — orientation comes
    from the gyro.
 4. **Assemble** — each window becomes a 1920×1080 NVENC clip with audio from
@@ -72,13 +73,28 @@ python3 src/insta360_scan.py <work_dir> \
    **object-lock tracker** (reproject–track–recenter, CSRT/MIL) follows the
    scan-chosen subject through the window — a hill or landmark stays in
    frame while the bike moves — with an angular-velocity clamp (40°/s) and a
-   smoothed trajectory; when tracking is unreliable the clip falls back to a
-   fixed yaw. Disable with `--no-track`.
+   smoothed trajectory. FlowState gives the stitched picture a heading of its
+   own, so the direction the scan picked is first found again by matching it
+   with the preview (`heading_shift()`). The centre of the view never turns into the
+   hemisphere ahead. When tracking is unreliable the clip falls back to a
+   fixed yaw. Disable with `--no-track`. The views are cut out on the GPU,
+   or with OpenCV on the CPU when there is no CUDA.
 5. **Merge** — `scene_scores_allcam.csv`, `camera_sources.csv`
    (camera=`360`), `duration_cache.json` and a pool thumbnail per clip.
 
 Re-runs are incremental: scan results and assembled window sets are cached;
 changing prompts or parameters invalidates exactly the affected phase.
+
+## Names, clock and role in the film
+
+- Clips are called `<recording>-360-clip-NNN` (`source_name()` in
+  `src/cameras.py`), because another camera of the project may have recordings
+  of the same name. Clips from before that are renamed by the next Analyze, not
+  stitched again; bans and stars follow, and clips of the other camera that had
+  been overwritten are cut again from their recordings.
+- 360 stays a camera of its own for colours, quality scale, clock and logs. In
+  the film it counts as the second camera (`b` in the camera pattern) together
+  with `back`; without `back` it is the second camera itself (`film_roles()`).
 
 ## Forward exclusion & mount calibration
 

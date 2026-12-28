@@ -1053,6 +1053,18 @@ async def run(params: dict, work_dir: Path,
     if not source_files:
         raise RuntimeError(f"No MP4 files found in {work_dir}")
 
+    # 360 clips from before they had names of their own, first of all: what comes
+    # next must not take them for clips of the camera they share a name with.
+    import insta360_scan as _i360n
+    _lock360 = _i360n.acquire_lock(auto_dir)
+    if _lock360 is None:
+        raise RuntimeError("A 360 scan is running for this project — analyze it again when it is done")
+    try:
+        for _line in await asyncio.to_thread(_i360n.rename_old_clips, work_dir):
+            yield _line
+    finally:
+        _i360n.release_lock(_lock360)
+
     if cameras:
         cam_csv = auto_dir / "camera_sources.csv"
         with open(cam_csv, "w") as fh:
@@ -1184,6 +1196,18 @@ async def run(params: dict, work_dir: Path,
         _peaks_cover = bool(_src_stems) and _src_stems <= _peaks_stems
         _raw_cover   = bool(_src_stems) and _src_stems <= _raw_stems
 
+        def _clips_missing() -> int:
+            """Clips the last scan chose that are no longer on disk."""
+            names = []
+            for _stem in _src_stems & _peaks_stems:
+                try:
+                    _saved = json.loads((auto_dir / "selected_peaks" / f"{_stem}.json").read_text())
+                    names += [_pk["clip_name"] for _pk in _saved["peaks"]]
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            there = {p.stem for p in _clip_files}
+            return sum(n not in there for n in names)
+
         if _h_model_prev != _h_model_cur:
             # A full scan must really rescore frames: clip_scan's resume logic
             # intentionally reuses per-file raw/peak JSON, so remove those
@@ -1240,7 +1264,8 @@ async def run(params: dict, work_dir: Path,
               # Newly added recordings must trigger a scan — without the
               # coverage check they stayed unscanned forever (audit #6).
               and _raw_cover):
-            _scan_phase = None   # fully cached
+            _missing = _clips_missing()
+            _scan_phase = "repair" if _missing else None   # None: fully cached
         else:
             _scan_phase = "all"  # fallback
 
@@ -1255,6 +1280,7 @@ async def run(params: dict, work_dir: Path,
                 "all":       "full scan",
                 "reselect":  "re-select peaks (min_gap changed)",
                 "reextract": "re-extract clips (clip_dur changed)",
+                "repair":    f"cutting {_missing if _scan_phase == 'repair' else 0} missing clip(s) again",
             }[_scan_phase]
             yield "[2/6] CLIP-first {} (interval={}s, clip={}s, gap={}s)...".format(
                 _phase_label,
@@ -1296,7 +1322,8 @@ async def run(params: dict, work_dir: Path,
                 "CLIP_SCAN_INTERVAL_SEC":_p_interval,
                 "CLIP_SCAN_CLIP_DUR_SEC":_p_dur,
                 "CLIP_SCAN_MIN_GAP_SEC": _p_gap,
-                "CLIP_SCAN_PHASE":       _scan_phase,
+                # Its cache keeps every clip that is there and cuts only the others
+                "CLIP_SCAN_PHASE":       "all" if _scan_phase == "repair" else _scan_phase,
                 **({"CLIP_BATCH_SIZE":  str(params["batch_size"])}  if params.get("batch_size")  else {}),
                 **({"CLIP_NUM_WORKERS": str(params["clip_workers"])} if params.get("clip_workers") else {}),
             }
@@ -1344,7 +1371,7 @@ async def run(params: dict, work_dir: Path,
                 ).hexdigest())
             else:
                 _f_model.write_text(_h_model_cur)
-            if _scan_phase in ("all", "reselect"):
+            if _scan_phase in ("all", "reselect", "repair"):
                 # Write prompts hash — clip_scan.py scored with current prompts
                 (auto_dir / "scores_prompts.hash").write_text(_hashlib.sha256(
                     (params.get("positive", "") + "\n---\n" + params.get("negative", "")).encode()

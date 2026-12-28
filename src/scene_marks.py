@@ -9,9 +9,11 @@ import csv
 import json
 from pathlib import Path
 
+from cameras import CAMERA_360
 from scene_id import is_photo, source_of
 
 POSITIONS_FILE = "scene_positions.json"
+RENAMED_FILE = "renamed_scenes.json"     # {old: new}, left by insta360_scan.rename_old_clips()
 
 MIN_SHARED = 0.5     # of the shorter scene
 _TOLERANCE_S = 0.1   # offset_sec is stored with 1-3 decimals
@@ -143,6 +145,30 @@ def move_marks(marks: dict, old: Positions, new: Positions) -> tuple[dict, list[
     return moved, lines
 
 
+def rename_slots(slots, names: dict[str, str]) -> None:
+    """Point the slots of a timeline at the new names of the same clips."""
+    for slot in slots if isinstance(slots, list) else []:
+        old = slot.get("scene") or ""
+        if old not in names:
+            continue
+        for key in ("scene", "clip_path", "frame_path", "frame_url"):
+            if isinstance(slot.get(key), str):
+                slot[key] = slot[key].replace(old, names[old]).replace(f"{names[old]}_f0.", f"{names[old]}.")
+        if "camera" in slot:
+            slot["camera"] = CAMERA_360
+
+
+def rename_marks(params: dict, auto_dir: Path) -> None:
+    """Bring the marks and the timeline of a job to the new names of 360 clips."""
+    names = _read_json(auto_dir / RENAMED_FILE)
+    if not names:
+        return
+    if params.get("manual_overrides"):
+        params["manual_overrides"] = {names.get(k, k): v for k, v in params["manual_overrides"].items()}
+    rename_slots(params.get("manual_timeline"), names)
+    (auto_dir / RENAMED_FILE).unlink()
+
+
 def _timeline_moved(slots, old: Positions, new: Positions) -> bool:
     for slot in slots if isinstance(slots, list) else []:
         scene = slot.get("scene") or ""
@@ -156,6 +182,7 @@ def _timeline_moved(slots, old: Positions, new: Positions) -> bool:
 def transfer(params: dict, auto_dir: Path, new: Positions) -> tuple[bool, list[str]]:
     """Bring params and the files in auto_dir from the snapshot to the new
     positions, then drop the snapshot. Returns (anything changed, log lines)."""
+    rename_marks(params, auto_dir)
     path = auto_dir / POSITIONS_FILE
     if not path.exists():
         return False, []
