@@ -322,7 +322,8 @@ body { background: var(--bg0); color: var(--text); font-family: var(--font);
 #m-log.m-log-maximized { flex: 1; max-height: none; min-height: 0; }
 #m-log-lines { flex: 1; overflow-y: auto; padding: 4px 10px 6px;
                font-family: monospace; font-size: 10px; color: var(--sub); }
-#m-log-lines .ll { white-space: pre-wrap; word-break: break-all; line-height: 1.5; }
+#m-log-lines .ll { white-space: pre-wrap; word-break: break-all; line-height: 1.5; min-height: 1.5em;
+                   content-visibility: auto; contain-intrinsic-size: auto 1.5em; }
 #m-log-lines .ll.err { color: var(--red); }
 #m-log-toggle { cursor: pointer; user-select: none; }
 

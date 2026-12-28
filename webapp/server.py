@@ -189,21 +189,21 @@ async def job_ws(websocket: WebSocket, job_id: str):
         return
 
     await websocket.accept()
-    # Follow-mode sockets exist to watch NEW output; replaying thousands of
-    # historical lines delays subscription past the live status broadcasts.
-    _hist = job.log[-300:] if websocket.query_params.get("follow") == "1" else job.log
-    for line in _hist:
-        await websocket.send_text(json.dumps({"type": "log", "line": line}))
+    # The whole log in one message. Subscribed first, or lines written while it
+    # is being sent would never arrive.
+    history = json.dumps({"type": "log_history", "lines": list(job.log)})
+    job.subscribers.add(websocket)
+    await websocket.send_text(history)
     await websocket.send_text(json.dumps({"type": "status", "status": job.status, "phase": job.phase}))
     if job.shorts_running:
         await websocket.send_text(json.dumps({"type": "shorts_status", "running": True}))
 
     _follow = websocket.query_params.get("follow") == "1"
     if job.status not in ("running", "queued") and not job.shorts_running and not _follow:
+        job.subscribers.remove(websocket)
         await websocket.close()
         return
 
-    job.subscribers.add(websocket)
     try:
         while True:
             await websocket.receive_text()

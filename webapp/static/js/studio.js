@@ -278,15 +278,6 @@ async function openProject(id) {
   _loadTimeline(job);  // restore from backend params before loadMusicList runs
   const name = trimPath(job.params?.work_dir) || id;
 
-  // Sync timeline method dropdown from config.ini (not stored in job.params)
-  if (_workDir) {
-    const _cfg = await api.get(`/api/job-config?dir=${encodeURIComponent(_workDir)}`);
-    if (_jobId !== id) return;
-    const _tm = _cfg?.ui_timeline_method || 'music-driven';
-    const _tmEl = document.getElementById('m-settings-timeline-method');
-    if (_tmEl) { _tmEl.value = _tm; if (typeof _applyTimelineMethod === 'function') _applyTimelineMethod(_tm); }
-  }
-
   // Pattern input
   const cameras = job.params?.cameras || [];
   const patInput = document.getElementById('m-cam-pattern');
@@ -302,6 +293,8 @@ async function openProject(id) {
     _connectJobProgress(id);
   } else if (job.i360_running) {
     _follow360(id);
+  } else {
+    _loadLog(id);
   }
 
   _resultsVideo = null;
@@ -309,6 +302,7 @@ async function openProject(id) {
   const rBtn = document.getElementById('m-btn-results');
   if (rBtn) rBtn.style.display = 'none';
   await loadPool(id);
+  _updatePatternHint(cameras);
   drawTimeline();
   if (typeof loadMusicList === 'function') await loadMusicList(id);
   loadResults();
@@ -684,14 +678,6 @@ async function rebuildTimeline() {
   // Project switched while the dry-run was running — discard the result;
   // applying it would overwrite the other project's timeline on save.
   if (_jobId !== jobId) return;
-  fetch(`/api/jobs/${jobId}/log`).then(r => r.ok ? r.json() : null).then(d => {
-    if (d?.lines && Array.isArray(d.lines)) {
-      _logLines = d.lines.slice(-200);
-      _logRenderLines();
-      _updateLogBadge();
-    }
-  }).catch(() => {});
-
   if (!data?.sequence) {
     const meta = document.getElementById('m-timeline-meta');
     const msg = _sequenceError(data);
@@ -719,11 +705,25 @@ async function rebuildTimeline() {
 }
 window.rebuildTimeline = rebuildTimeline;
 
+// The pattern letters, as cameras.film_roles() on the server gives them out:
+// a looks ahead, b is back together with 360, the phone comes last.
+function _filmRoles(cameras, has360) {
+  const late = c => ({ phone: 2, back: 1 })[c.toLowerCase()] || 0;
+  const roles = cameras.filter(c => c !== '360').sort((a, b) => late(a) - late(b));
+  if (roles.length < 2 || late(roles[1]) === 2) {
+    if (has360) roles.splice(1, 0, '360');
+  } else if (has360) {
+    roles[1] += '+360';
+  }
+  return roles;
+}
+
 function _updatePatternHint(cameras) {
   const el = document.getElementById('m-pattern-hint');
   if (!el) return;
-  if (!cameras || cameras.length < 2) { el.textContent = ''; return; }
-  el.textContent = cameras.map((c, i) => `${'abcdefghijklmnopqrstuvwxyz'[i]}=${c}`).join('  ');
+  const roles = _filmRoles(cameras || [], _frames.some(f => f.camera === '360'));
+  if (roles.length < 2) { el.textContent = ''; return; }
+  el.textContent = roles.map((c, i) => `${'abcdefghijklmnopqrstuvwxyz'[i]}=${c}`).join('  ');
 }
 
 function saveCamPattern(val) {
@@ -1209,6 +1209,25 @@ function _connectJobProgress(jobId, followDone = false) {
   let currentPhase = _i360Running ? 'analyzing' : 'rendering';
   let followWaiting = followDone;
 
+  const PROGRESS = /\[\s*(\d+)\s*\/\s*(\d+)\s*\](.*)/;
+  const showProgress = line => {
+    const m = line.match(PROGRESS);
+    if (m) {
+      current = parseInt(m[1]);
+      total   = parseInt(m[2]);
+      if (!startTime) startTime = Date.now();
+      const pct = total > 0 ? Math.round(current / total * 100) : null;
+      const desc = m[3].trim().replace(/\.{2,}$/, '').trim();
+      let label = desc ? desc.substring(0, 55) : `${current} / ${total}`;
+      if (current > 0 && total > current) {
+        const elapsed = (Date.now() - startTime) / 1000;
+        const eta = elapsed / current * (total - current);
+        label += `  ETA ${_fmtEta(eta)}`;
+      }
+      _showStatus(_phaseLabel(currentPhase), label, pct, 'running');
+    }
+  };
+
   ws.onmessage = e => {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
@@ -1244,21 +1263,11 @@ function _connectJobProgress(jobId, followDone = false) {
       }
     } else if (msg.type === 'log') {
       _appendLog(msg.line);
-      const m = msg.line.match(/\[\s*(\d+)\s*\/\s*(\d+)\s*\](.*)/);
-      if (m) {
-        current = parseInt(m[1]);
-        total   = parseInt(m[2]);
-        if (!startTime) startTime = Date.now();
-        const pct = total > 0 ? Math.round(current / total * 100) : null;
-        const desc = m[3].trim().replace(/\.{2,}$/, '').trim();
-        let label = desc ? desc.substring(0, 55) : `${current} / ${total}`;
-        if (current > 0 && total > current) {
-          const elapsed = (Date.now() - startTime) / 1000;
-          const eta = elapsed / current * (total - current);
-          label += `  ETA ${_fmtEta(eta)}`;
-        }
-        _showStatus(_phaseLabel(currentPhase), label, pct, 'running');
-      }
+      showProgress(msg.line);
+    } else if (msg.type === 'log_history') {
+      // The whole log so far, once per connection
+      _setLog(msg.lines);
+      if (!followWaiting) showProgress(msg.lines.findLast(l => PROGRESS.test(l)) || '');
     } else if (msg.type === 'i360_status') {
       _i360Running = false;
       _hideStatus();
@@ -1390,26 +1399,69 @@ function _setShortsRenderBusy(busy) {
 
 // ── Log modal ──────────────────────────────────────────────────────────────────
 let _logLines     = [];
+let _logDrawn     = 0;   // lines already in the window
+let _logFrame     = 0;
 let _logModalOpen = false;
 
-function _logRenderLines() {
+function _logRow(line) {
+  const div = document.createElement('div');
+  div.className = 'll' + (/error|fail/i.test(line) ? ' err' : '');
+  div.textContent = line;
+  return div;
+}
+
+// Adds a line to the buffer; a progress line replaces the one before it.
+function _pushLog(line) {
+  const replaces = (line.startsWith('\r') || /\[[█░]+[█░ ]*\]\s+\d+%/.test(line)) && _logLines.length > 0;
+  if (replaces) _logLines.pop();
+  _logLines.push(line.replace(/^\r/, ''));
+  if (replaces) _logDrawn = Math.min(_logDrawn, _logLines.length - 1);
+}
+
+// Lines that are in the window already stay there, and so does the place in it.
+function _setLog(lines) {
+  const before = _logLines, drawn = _logDrawn;
+  _logLines = [];
+  _logDrawn = 0;
+  lines.forEach(_pushLog);
+  while (_logDrawn < drawn && _logDrawn < _logLines.length && _logLines[_logDrawn] === before[_logDrawn]) _logDrawn++;
+  _logChanged();
+}
+
+// At most one DOM update per frame, whatever number of lines came in.
+function _logChanged() {
+  if (_logFrame) return;
+  _logFrame = requestAnimationFrame(() => {
+    _logFrame = 0;
+    const meta = document.getElementById('m-log-meta');
+    if (meta) meta.textContent = _logLines.length ? `${_logLines.length} lines` : '';
+    if (_logModalOpen) _logRenderLines();
+    _updateLogBadge();
+  });
+}
+
+// Draws what is new; follows the end only when the user is already there.
+function _logRenderLines(toEnd = false) {
   const el = document.getElementById('m-log-lines');
   if (!el) return;
-  el.innerHTML = '';
-  _logLines.forEach(line => {
-    const div = document.createElement('div');
-    div.className = 'll' + (/error|fail|Error|Fail/i.test(line) ? ' err' : '');
-    div.textContent = line;
-    el.appendChild(div);
-  });
-  el.scrollTop = el.scrollHeight;
+  const atEnd = toEnd || el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  while (el.children.length > _logDrawn) el.lastChild.remove();
+  const rows = document.createDocumentFragment();
+  for (; _logDrawn < _logLines.length; _logDrawn++) rows.appendChild(_logRow(_logLines[_logDrawn]));
+  el.appendChild(rows);
+  if (atEnd) el.scrollTop = el.scrollHeight;
+}
+
+async function _loadLog(jobId) {
+  const d = await api.get(`/api/jobs/${jobId}/log`).catch(() => null);
+  if (Array.isArray(d?.lines) && _jobId === jobId && !_jobWs) _setLog(d.lines);
 }
 
 function openLogModal() {
   _logModalOpen = true;
   const modal = document.getElementById('m-log-modal');
   if (modal) modal.style.display = '';
-  _logRenderLines();
+  _logRenderLines(true);
   _updateLogBadge();
 }
 
@@ -1426,45 +1478,15 @@ function _updateLogBadge() {
 }
 
 function _appendLog(line) {
-  const isReplace = line.startsWith('\r') || /\[[█░]+[█░ ]*\]\s+\d+%/.test(line);
-  const cleanLine = line.startsWith('\r') ? line.slice(1) : line;
-  if (isReplace && _logLines.length > 0) {
-    _logLines[_logLines.length - 1] = cleanLine;
-  } else {
-    _logLines.push(cleanLine);
-    if (_logLines.length > 200) _logLines.shift();
-  }
-  const meta = document.getElementById('m-log-meta');
-  if (meta) meta.textContent = `${_logLines.length} lines`;
-  if (_logModalOpen) {
-    const el = document.getElementById('m-log-lines');
-    if (el) {
-      if (isReplace && el.lastChild) {
-        el.lastChild.textContent = cleanLine;
-      } else {
-        const div = document.createElement('div');
-        div.className = 'll' + (/error|fail|Error|Fail/i.test(cleanLine) ? ' err' : '');
-        div.textContent = cleanLine;
-        el.appendChild(div);
-        // Mirror the 200-line buffer bound — the DOM grew without limit.
-        while (el.children.length > 200) el.removeChild(el.firstChild);
-      }
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      if (nearBottom) el.scrollTop = el.scrollHeight;
-    }
-  }
-  _updateLogBadge();
+  _pushLog(line);
+  _logChanged();
 }
 
 function clearLog(alsoServer = false) {
   // Local-only by default: openProject calls this while switching, and the
   // server DELETE was erasing the SELECTED project's persisted log history
   // (audit High #1). The server wipe is reserved for the explicit UI action.
-  _logLines = [];
-  const el = document.getElementById('m-log-lines');
-  if (el) el.innerHTML = '';
-  const meta = document.getElementById('m-log-meta');
-  if (meta) meta.textContent = '';
+  _setLog([]);
   if (alsoServer && _jobId) {
     fetch(`/api/jobs/${_jobId}/log`, { method: 'DELETE' }).catch(() => {});
   }
@@ -1574,21 +1596,13 @@ async function renderTimeline() {
     _showStatus('queuing…', '', null, 'running');
     _connectJobProgress(jobId);
 
-    const timelineMethod = document.getElementById('m-settings-timeline-method')?.value || 'music-driven';
-    let resp;
-    if (timelineMethod === 'traditional') {
-      resp = await api.post(`/api/jobs/${jobId}/render`, {
-        selected_track: _pinnedTrack,
-      });
-    } else {
-      const overridesPayload = {};
-      Object.keys(_overrides).filter(s => _isBanned(s))
-        .forEach(s => { overridesPayload[s] = false; });
-      resp = await api.post(`/api/jobs/${jobId}/render-music-driven`, {
-        selected_track: _pinnedTrack,
-        overrides: overridesPayload,
-      });
-    }
+    const overridesPayload = {};
+    Object.keys(_overrides).filter(s => _isBanned(s))
+      .forEach(s => { overridesPayload[s] = false; });
+    const resp = await api.post(`/api/jobs/${jobId}/render-music-driven`, {
+      selected_track: _pinnedTrack,
+      overrides: overridesPayload,
+    });
 
     if (!resp || resp._error) {
       _showStatus('error', '✗ ' + (resp?._error || 'failed to start'), 100, 'error');
