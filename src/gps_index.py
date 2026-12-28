@@ -460,8 +460,9 @@ def position_at(index: dict[str, dict]):
 
 # ── Corrected recording times ─────────────────────────────────────────────────
 
-_SAME_START_S = 10.0     # cameras started together agree within this
-_CHAPTER_GAP_S = 3.0     # a recording split by the camera continues within this
+_SAME_START_S = 20.0     # cameras started together agree within this
+_CHAPTER_GAP_S = 30.0    # a recording split by the camera continues within this
+_MIN_STARTS = 3          # started together, at least
 
 
 def _begun(files: list[tuple[float, float]]) -> list[float]:
@@ -479,27 +480,31 @@ def clock_error(starts: list[float], reference: list[float]) -> tuple[float, int
     """
     Constant error of a camera clock, from recordings started together with a
     camera whose time is known: (clock - truth, number of matching recordings).
-    None unless the match is unambiguous: at least 4 recordings and 60% of them
-    agree on one value, and no other value gets half as many.
+    None unless the match is unambiguous: at least _MIN_STARTS recordings and 60% of
+    those of the camera that was started less often agree on one value, and no
+    other value gets half as many.
     """
-    diffs = sorted((s - r, i) for i, s in enumerate(starts) for r in reference)
+    diffs = sorted((s - r, i, j) for i, s in enumerate(starts) for j, r in enumerate(reference))
 
-    def best(pairs: list[tuple[float, int]]) -> list[tuple[float, int]]:
+    def matches(pairs: list[tuple]) -> int:
+        return min(len({p[1] for p in pairs}), len({p[2] for p in pairs}))
+
+    def best(pairs: list[tuple]) -> list[tuple]:
         top, a = [], 0
         for b in range(len(pairs)):
             while pairs[b][0] - pairs[a][0] > _SAME_START_S:
                 a += 1
-            if len({i for _, i in pairs[a:b + 1]}) > len({i for _, i in top}):
+            if matches(pairs[a:b + 1]) > matches(top):
                 top = pairs[a:b + 1]
         return top
 
     top = best(diffs)
-    n = len({i for _, i in top})
-    if n < 4 or n < 0.6 * len(starts):
+    n = matches(top)
+    if n < _MIN_STARTS or n < 0.6 * min(len(starts), len(reference)):
         return None
-    err = statistics.median(d for d, _ in top)
+    err = statistics.median(p[0] for p in top)
     rival = best([p for p in diffs if abs(p[0] - err) > 2 * _SAME_START_S])
-    if 2 * len({i for _, i in rival}) >= n:
+    if 2 * matches(rival) >= n:
         return None
     return err, n
 
@@ -508,32 +513,38 @@ def recording_times(work_dir: Path, camera_of: dict[str, str] | None = None,
                     cam_offsets: dict[str, float] | None = None, ffprobe: str = "ffprobe",
                     log=print) -> dict[str, float]:
     """
-    When every source recording began: {source_stem: epoch}. The one place that
+    When every source recording began: {source name: epoch}. The one place that
     decides it, for chronology, same-moment exclusion and moving bans.
     A camera with its own (non-zero) offset in cam_offsets: clock + offset.
     Otherwise satellite time where the file has it; other files of that camera
     get the camera's clock error. A camera without GPS is corrected only when its
-    recordings clearly started together with those of a camera that has it.
+    recordings clearly started together with those of a camera that has it, or,
+    when none has, with the first camera of the project.
     """
     from concurrent.futures import ThreadPoolExecutor
-    from media_probe import is_time_source
 
-    files = [f for f in sorted(work_dir.rglob("*"))
-             if is_time_source(f) and "_autoframe" not in f.parts]
+    from cameras import CAMERA_360, project_cameras, recordings
+
+    files = recordings(work_dir)
     with ThreadPoolExecutor(8) as pool:
-        probed = dict(zip(files, pool.map(lambda f: _probe_times(f, ffprobe), files)))
+        probed = dict(zip(files, pool.map(lambda f: _probe_times(f, ffprobe), files.values())))
     cams: dict[str, dict[str, dict]] = {}
-    for f, info in probed.items():
+    for name, info in probed.items():
         if info and info["created"] is not None:
-            cam = (camera_of or {}).get(f.stem) or f.parent.name
-            cams.setdefault(cam, {})[f.stem] = info
+            cam = (camera_of or {}).get(name) or files[name].parent.name
+            cams.setdefault(cam, {})[name] = info
     gps = {stem: g["start"] for stem, g in
            build_gps_index(work_dir, log=log, ffprobe=ffprobe, read_new=False).items()}
     offsets = {k.lower(): v for k, v in (cam_offsets or {}).items() if v}
 
     times: dict[str, float] = {}
-    reference: list[float] = []
-    no_gps: list[str] = []
+    with_gps: list[str] = []
+    unsure: list[str] = []
+
+    def started(names: list[str]) -> list[float]:
+        return [t for c in names for t in
+                _begun([(times[s], r["duration"]) for s, r in cams[c].items()])]
+
     for cam, recs in cams.items():
         errors = [recs[s]["created"] - gps[s] for s in recs if s in gps]
         if cam.lower() in offsets:
@@ -541,23 +552,28 @@ def recording_times(work_dir: Path, camera_of: dict[str, str] | None = None,
         elif errors:
             err = statistics.median(errors)
             times.update({s: gps.get(s, r["created"] - err) for s, r in recs.items()})
-            reference += _begun([(times[s], r["duration"]) for s, r in recs.items()])
+            with_gps.append(cam)
             if abs(err) > _CLOCK_SLACK_S:
                 log(f"  Time: {cam} from GPS, its clock is off by {_hms(err)}")
         else:
             times.update({s: r["created"] for s, r in recs.items()})
-            no_gps.append(cam)
-    if times and not reference:
-        log("  Time: no camera has GPS to compare with, camera clocks are used as they are")
-    for cam in no_gps if reference else []:
+            unsure.append(cam)
+    if with_gps:
+        trusted, why = [with_gps], "a camera that has GPS"
+    else:
+        # Set by hand counts as known too: 360 often shares the clock of such a camera.
+        listed = [c for c in project_cameras(work_dir) if c in cams]
+        unsure = [c for c in unsure if listed and c in {*listed, CAMERA_360} - {listed[0]}]
+        trusted, why = [listed[:1], [c for c in listed if c.lower() in offsets]], "{}, the reference as no camera has GPS"
+    for cam in unsure:
         starts = _begun([(r["created"], r["duration"]) for r in cams[cam].values()])
-        found = clock_error(starts, reference)
+        found, names = next(((e, t) for t in trusted if t and (e := clock_error(starts, started(t)))), (None, []))
         if found is None:
-            log(f"  Time: {cam} has no GPS and no clear match with GPS recordings, "
-                f"its clock is used as it is")
+            log(f"  Time: {cam} has no GPS and no clear match with "
+                f"{' or '.join(dict.fromkeys(c for t in trusted for c in t))}, its clock is used as it is")
         elif abs(found[0]) > _SAME_START_S:
-            log(f"  Time: {cam} corrected by {_hms(-found[0])}: {found[1]} of {len(starts)} "
-                f"recordings started together with a camera that has GPS")
+            log(f"  Time: {cam} corrected by {_hms(-found[0])}: {found[1]} of {len(starts)} recordings "
+                f"started together with {why.format(' + '.join(names))}")
             for s in cams[cam]:
                 times[s] -= found[0]
     return times
