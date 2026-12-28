@@ -40,8 +40,7 @@ pacing vs implied music energy, stops/photos used as breathers, narrative \
 arc of the day, the ending. Score anchors: 5 = competent typical motovlog \
 edit; deduct only for AVOIDABLE flaws (same camera or near-identical \
 composition back-to-back, scenery variety left unused, weak ending when the \
-pool had better). Chronology is a soft weight by design — mild backward \
-jumps are intentional, flag only jarring ones. The METRICS camera counts \
+pool had better). {chronology} The METRICS camera counts \
 and the slot-table cam column are ground truth for which camera each slot \
 uses — do not claim single-camera coverage against them. Be concrete and \
 terse.
@@ -63,6 +62,14 @@ more near-duplicates. Only set a suggestion when confident it would visibly \
 improve THIS edit; otherwise null. Issues: max 6, most important first, \
 each problem ≤ 25 words."""
 
+CHRONOLOGY = {
+    True: "Chronology is a soft weight by design — mild backward jumps are "
+          "intentional, flag only jarring ones.",
+    False: "The user turned chronology OFF: shots, photos and light from any hour "
+           "may follow each other on purpose. Never mention or penalize going "
+           "back in time or a missing arc of the day, and leave chron_weight null.",
+}
+
 _safe = re.compile(r"[^\w\-\.]+")
 
 
@@ -77,7 +84,7 @@ def _fmt(t: float) -> str:
     return f"{int(t // 60)}:{int(t % 60):02d}"
 
 
-def _metrics(slots: list[dict]) -> str:
+def _metrics(slots: list[dict], chronology: bool = True) -> str:
     """Deterministic edit diagnostics — hard numbers beat squinting at JPEGs."""
     def _src(s):
         return re.sub(r"-(?:scene|clip|photo)-\d+$", "", str(s.get("scene", "")))
@@ -98,14 +105,14 @@ def _metrics(slots: list[dict]) -> str:
         f"top sources={[(re.sub(_safe, '_', s)[-20:], c) for s, c in top_src]}",
         f"cameras={dict(Counter(cams))}  adjacent same-camera pairs={same_cam_adj}",
     ]
-    if tn:
+    if tn and chronology:
         lines.append(f"chronology: timed={len(tn)}/{len(slots)}  "
                      f"backward jumps={inversions}  "
                      f"day coverage={min(tn):.2f}..{max(tn):.2f}")
     return "\n".join(lines)
 
 
-def _slot_table(slots: list[dict], idxs: list[int]) -> str:
+def _slot_table(slots: list[dict], idxs: list[int], chronology: bool = True) -> str:
     rows = []
     for i in idxs:
         s = slots[i]
@@ -117,8 +124,8 @@ def _slot_table(slots: list[dict], idxs: list[int]) -> str:
         rows.append(f"{i:3d}  {_fmt(float(s.get('music_start', 0)))}  "
                     f"{_safe.sub('_', str(s.get('scene', '?')))[:60]}  "
                     f"dur={float(s.get('duration', 0)):.1f}s  "
-                    f"cam={_safe.sub('_', str(s.get('camera', '') or '-'))[:12]}  "
-                    f"day={_daytxt}")
+                    f"cam={_safe.sub('_', str(s.get('camera', '') or '-'))[:12]}"
+                    + (f"  day={_daytxt}" if chronology else ""))
     return "\n".join(rows)
 
 
@@ -174,6 +181,7 @@ def main() -> int:
         print("preview_sequence.json not found — run Build Timeline first", file=sys.stderr)
         return 3
     data = json.loads(seq_path.read_text())
+    chronology = data.get("chronology", True)
     slots = [s for s in data.get("sequence", []) if s.get("type") != "photo"]
     if not slots:
         print("empty sequence", file=sys.stderr)
@@ -274,9 +282,9 @@ def main() -> int:
             return 4
 
         client = anthropic.Anthropic()
-        text = (PROMPT_COMMON + "\n\n" + mode_note +
-                "\n\nMETRICS:\n" + _metrics(slots) +
-                "\n\nSlot table (sampled):\n" + _slot_table(slots, idxs))
+        text = (PROMPT_COMMON.replace("{chronology}", CHRONOLOGY[chronology]) + "\n\n" + mode_note +
+                "\n\nMETRICS:\n" + _metrics(slots, chronology) +
+                "\n\nSlot table (sampled):\n" + _slot_table(slots, idxs, chronology))
         msg = client.messages.create(
             model=MODEL,
             max_tokens=4000,
@@ -296,6 +304,8 @@ def main() -> int:
     except json.JSONDecodeError as e:
         print(f"bad JSON from model: {e}\n{out_text[:400]}", file=sys.stderr)
         return 5
+    if not chronology and isinstance(verdict.get("suggestions"), dict):
+        verdict["suggestions"]["chron_weight"] = None
     print(json.dumps(verdict, ensure_ascii=False))
     return 0
 

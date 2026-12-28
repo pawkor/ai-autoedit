@@ -79,7 +79,8 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Udział estetyki w jakości klatki; udział najsłabszej klatki w jakości ujęcia. |
 | `taste_share` | `0.5` | Udział modelu gustu (okno Gust w Studio) w jakości klatki i w wyborze otwarcia. `0` = nigdy. Działa tylko, gdy model okazał się wyraźnie lepszy od obecnej oceny. |
 | `min_motion_score` | `5.0` | Klipy z mniejszym ruchem grają tylko, gdy nie ma nic innego. `0` = wyłączone. |
-| `cam_pattern` | *(puste)* | Wzorzec kolejności kamer — np. `aabaab`. Litera `a` = Cam A, `b` = Cam B. Puste = score-driven alternation. |
+| `cam_pattern` | *(puste)* | Kolejność kamer, np. `ababab`: `a` = kamera do przodu (helmet), `b` = kamera w bok i w tył (back razem z 360). Obowiązuje w każdym zwykłym ujęciu i w otwarciu; zdjęcia i telefon nie zużywają litery. Ważniejsze niż `max_consecutive_cam`. Odstępstwa z powodem są w logu Build Timeline. Puste = automatycznie. |
+| `chronology` | `true` | `true`: film idzie według godzin nagrania, zdjęcia i telefon o swojej porze dnia. `false`: godzina nie ma znaczenia, każde ujęcie wybierane jest z całego dnia pod muzykę. W Studio: Project > Render > Chronology. |
 
 ### `[color_correct]`
 
@@ -223,7 +224,8 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Aesthetics in the quality of a frame; the worst frame in the quality of a shot. |
 | `taste_share` | `0.5` | Share of the taste model (Taste window in Studio) in the quality of a frame and in the choice of the opening. `0` = never. Only counts when the model proved clearly better than the present quality. |
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
-| `cam_pattern` | *(empty)* | Camera order pattern — e.g. `aabaab`. Letter `a` = Cam A, `b` = Cam B from Settings. Empty = score-driven alternation. |
+| `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
+| `chronology` | `true` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
 
 ### `[color_correct]`
 

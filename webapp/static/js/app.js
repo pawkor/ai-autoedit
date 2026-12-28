@@ -233,7 +233,7 @@ const TRANS = {
       'm.tip_interval':'How often to sample a frame for CLIP scoring (seconds). Lower = more detail, slower analysis.',
       'm.tip_min_gap':'Minimum time between extracted clips (seconds). Prevents overlapping clips from the same moment.',
       'm.tip_score_all':'Run CLIP scoring on all cameras. Required for music-driven multicam. Auto-enabled with CLIP-first.',
-      'm.tip_cam_pattern':'Camera cut pattern. ab = strict alternation, aabaab = 2:1 rhythm, aabb = pairs. Empty = automatic.',
+      'm.tip_cam_pattern':'Camera cut pattern. a = helmet, b = back and 360. ab = strict alternation, aabaab = 2:1 rhythm, aabb = pairs. Empty = automatic.',
       'm.lbl_description':'Description',
       'm.ph_description':'Describe the footage (location, activity, mood)…',
       'm.btn_gen_prompts':'✦ Generate prompts',
@@ -247,6 +247,7 @@ const TRANS = {
       'm.ph_title':'2025 · Slovenia · Day 1',
       'm.ph_intro_card':'Subtitle shown below title on intro card…',
       'm.sec_render':'Render',
+      'm.lbl_chronology':'Chronology',
       'm.lbl_cam_pattern':'Cam pattern',
       'm.lbl_adj_gap':'Shot gap',
       'm.panel_critic':'🧠 Critic',
@@ -272,12 +273,16 @@ const TRANS = {
         'Min gap: minimum distance between clips — prevents two clips from the same moment.',
       'm.help.score_all':
         'Scores clips from every camera with the AI model, not just the main one. Required for multicam music-driven renders — allows selecting the best angle for each beat.',
-      'm.help.timeline_method':
-        'Music-driven — assembles clips so cuts land on the beat of the selected music track. Shots last 3-6 s: shorter where the music is loud, longer where it is calm. Select a track in the Music panel first.\n' +
-        'Traditional — picks the highest-scored scenes and concatenates them in chronological order.',
+      'm.help.chronology':
+        'On — the film follows the day from morning to evening, and photos and phone clips play at the hour they were taken.\n' +
+        'Off — the hour does not matter: every shot, photo and phone clip goes where it suits the music best, and the finale picks from the whole day.\n' +
+        'Takes effect at the next Build Timeline.',
       'm.help.cam_pattern':
-        'Controls how cameras alternate in the output. Leave empty for automatic mode (at most 2 shots in a row from one camera). ' +
-        'Examples: ab = strict A/B alternation, aabaab = camera A twice as often, aabb = pairs.',
+        'Which camera plays when. a = the camera looking ahead (helmet), b = back together with 360: the better shot of the two wins. ' +
+        'Examples: ab = strict alternation, aabaab = a twice as often, aabb = pairs. ' +
+        'The pattern holds from the first shot of the film. Photos and phone clips go in between and use no letter. ' +
+        'Another camera plays only when the one from the pattern has no usable clip; each such place is listed in the log of Build Timeline. ' +
+        'Empty = automatic (at most 2 shots in a row from one camera).',
       'm.help.adj_gap':
         'Preferred capture-time jump (seconds) between consecutive shots, so neighbouring cuts do not come from the same moment of the ride. Empty = automatic, 0 = off.',
       'm.help.description':
@@ -577,7 +582,7 @@ const TRANS = {
       'm.tip_interval':'Co ile sekund próbkować klatkę do oceny CLIP. Niższy = więcej detali, wolniejsza analiza.',
       'm.tip_min_gap':'Minimalny odstęp między wycinanymi klipami (sekundy). Zapobiega nakładaniu się klipów z tego samego momentu.',
       'm.tip_score_all':'Ocenia CLIP-em wszystkie kamery. Wymagane dla music-driven multicam. Włącza się automatycznie z CLIP-first.',
-      'm.tip_cam_pattern':'Wzorzec cięcia kamer. ab = ścisłe przeplatanie, aabaab = rytm 2:1, aabb = pary. Puste = automatycznie.',
+      'm.tip_cam_pattern':'Wzorzec cięcia kamer. a = helmet, b = back i 360. ab = ścisłe przeplatanie, aabaab = rytm 2:1, aabb = pary. Puste = automatycznie.',
       'm.lbl_description':'Opis',
       'm.ph_description':'Opisz materiał (lokalizacja, aktywność, nastrój)…',
       'm.btn_gen_prompts':'✦ Generuj prompty',
@@ -591,6 +596,7 @@ const TRANS = {
       'm.ph_title':'2025 · Słowenia · Dzień 1',
       'm.ph_intro_card':'Podtytuł wyświetlany pod tytułem na planszy intro…',
       'm.sec_render':'Renderowanie',
+      'm.lbl_chronology':'Chronologia',
       'm.lbl_cam_pattern':'Wzorzec kamer',
       'm.lbl_adj_gap':'Odstęp ujęć',
       'm.panel_critic':'🧠 Krytyk',
@@ -616,12 +622,16 @@ const TRANS = {
         'Min odstęp: minimalna odległość między klipami — zapobiega duplikatom z tego samego momentu.',
       'm.help.score_all':
         'Ocenia klipy z każdej kamery modelem AI, nie tylko głównej. Wymagane dla multicam music-driven — pozwala wybrać najlepszy kąt dla każdego beatu.',
-      'm.help.timeline_method':
-        'Music-driven — składa klipy tak, żeby cięcia trafiały w beat wybranego utworu. Ujęcia trwają 3-6 s: krócej w głośnych fragmentach, dłużej w spokojnych. Wybierz utwór w panelu Muzyka.\n' +
-        'Traditional — wybiera najlepiej ocenione sceny i łączy je w kolejności chronologicznej.',
+      'm.help.chronology':
+        'Włączona — film idzie przez dzień od rana do wieczora, a zdjęcia i klipy z telefonu są o tej porze, o której powstały.\n' +
+        'Wyłączona — godzina nie ma znaczenia: każde ujęcie, zdjęcie i klip z telefonu trafia tam, gdzie najlepiej pasuje do muzyki, a finał wybiera z całego dnia.\n' +
+        'Działa od następnego Build Timeline.',
       'm.help.cam_pattern':
-        'Kontroluje kolejność kamer w wynikowym filmie. Zostaw puste dla trybu automatycznego (najwyżej 2 ujęcia z rzędu z jednej kamery). ' +
-        'Przykłady: ab = ścisłe przeplatanie A/B, aabaab = kamera A dwa razy częściej, aabb = pary.',
+        'Która kamera gra kiedy. a = kamera patrząca do przodu (helmet), b = back razem z 360: wygrywa lepsze ujęcie z tych dwóch. ' +
+        'Przykłady: ab = ścisłe przeplatanie, aabaab = a dwa razy częściej, aabb = pary. ' +
+        'Wzorzec obowiązuje od pierwszego ujęcia filmu. Zdjęcia i klipy z telefonu wchodzą pomiędzy i nie zużywają litery. ' +
+        'Inna kamera gra tylko wtedy, gdy kamera ze wzorca nie ma użytecznego klipu; każde takie miejsce jest w logu Build Timeline. ' +
+        'Puste = automatycznie (najwyżej 2 ujęcia z rzędu z jednej kamery).',
       'm.help.adj_gap':
         'Pożądany skok czasu nagrania (sekundy) między sąsiednimi ujęciami, żeby kolejne cięcia nie pochodziły z tego samego momentu jazdy. Puste = automatycznie, 0 = wyłączone.',
       'm.help.description':

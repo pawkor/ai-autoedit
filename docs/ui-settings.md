@@ -130,19 +130,25 @@ Scenes with fast cornering get higher priority. Requires `exiftool` in the conta
 
 ### Camera cut pattern *(Music-driven)*
 
-Pole **Camera pattern** (np. `ab`, `aabaab`, `aabb`) steruje kolejnością kamer w music-driven render. Litery `a` i `b` odpowiadają Cam A i Cam B z sekcji Camera configuration powyżej. Puste = automatyczne przeplatanie. Zawsze najwyżej 2 ujęcia z jednej kamery pod rząd.
+Pole **Camera pattern** (np. `ab`, `aabaab`, `aabb`) steruje kolejnością kamer w music-driven render. `a` = kamera do przodu (helmet), `b` = kamera w bok i w tył: back razem z 360, wygrywa lepsze ujęcie. Wzorzec obowiązuje w każdym zwykłym ujęciu i w otwarciu; zdjęcia i telefon wchodzą pomiędzy i nie zużywają litery. Inna kamera gra tylko wtedy, gdy ta ze wzorca nie ma użytecznego klipu z tej pory (przy wyłączonej chronologii: z całego dnia); każde takie miejsce jest w logu Build Timeline. Puste = automatyczne przeplatanie, najwyżej 2 ujęcia z jednej kamery pod rząd.
 
 Przykłady:
 - `ab` — naprzemiennie 1:1
 - `aabaab` — dwa ujęcia Cam A, jedno Cam B, powtarzane
 - `aabb` — pary po dwa
 
-The **Camera pattern** field (e.g. `ab`, `aabaab`, `aabb`) controls camera order in music-driven render. Letters `a` and `b` correspond to Cam A and Cam B from the Camera configuration section above. Empty = automatic. Never more than 2 shots in a row from one camera.
+The **Camera pattern** field (e.g. `ab`, `aabaab`, `aabb`) controls camera order in music-driven render. `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back: back together with 360, the better shot wins. The pattern holds for every ordinary shot and the opening; photos and phone clips go in between and use no letter. Another camera only plays where the one asked for has no usable clip from around that hour (without chronology: from the whole day); every such place is in the Build Timeline log. Empty = automatic, at most 2 shots in a row from one camera.
 
 Examples:
 - `ab` — strict 1:1 alternation
 - `aabaab` — two Cam A shots then one Cam B, repeating
 - `aabb` — pairs of two
+
+### Chronology
+
+**Chronology** (Project > Render) włączone: film idzie według godzin nagrania, zdjęcia i telefon są o swojej porze dnia. Wyłączone: godzina nie ma znaczenia, każde ujęcie, zdjęcie i film z telefonu trafia tam, gdzie pasuje do muzyki. Zapisywane dla projektu jako `[music_driven] chronology`. Zastępuje dawną listę Timeline (Music-driven / Traditional).
+
+**Chronology** (Project > Render) on: the film follows the hours of recording, with photos and phone clips at their time of day. Off: the hour has no say, every shot, photo and phone clip goes where it suits the music. Saved per project as `[music_driven] chronology`. It replaces the Timeline list (Music-driven / Traditional).
 
 ---
 

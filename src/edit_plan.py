@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import random
+from collections import Counter
 
 import numpy as np
 
@@ -41,7 +42,16 @@ PLACE_GAP_SEC = 60.0              # of film between them
 _PLACE_COST = 20.0
 _UNIFORM_SHARE = 0.25             # of the film for a camera whose shots all look the same
 _BACKGROUND = 0.45                # its shots have to differ more than this in what is behind
+_PATTERN_COST = 18.0              # a shot of another camera than the pattern asks for: only one
+                                  # place too often (_PLACE_COST) or one moment twice is worse
+_PATTERN_BACKGROUND = 2.0         # a background seen before, when the pattern sets the cameras
+_TWIN = 0.92                      # photos this alike show the same, where views are not known
 _ROUNDS = 3000                    # about 10 s for 60 shots and 700 clips
+
+
+def role(shot: dict) -> str | None:
+    """The camera a shot counts as in the film (cameras.film_roles); None = photo."""
+    return shot.get("role") or shot["camera"]
 
 
 # ── Shot lengths ──────────────────────────────────────────────────────────────
@@ -214,9 +224,34 @@ def spread_places(events: list[dict], same: np.ndarray, first: float, last: floa
         # Several places end up at an end of the film, so those may move inwards more
         share = 0.75 if at[-1] >= last - 1 else 0.25 if at[0] <= after + 1 else 0.5
         for i, w, back, on in zip(group, at, [np.inf, *room * share], [*room * (1 - share), np.inf]):
-            events[i]["moved"] = abs(events[i]["want"] - w) > 10
             events[i]["want"] = float(w)
             events[i]["within"] = (max(after, w - back), w + on)
+
+
+def drop_twins(shots: list[dict]) -> list[tuple[dict, dict]]:
+    """
+    Photos and phone clips of one stop that show nearly the same: the prettier one
+    stays. shots: {"time", "view", "look", "pretty", "keep" (must stay)}.
+    Returns [(left out, the one that stays)].
+    """
+    def twins(a: dict, b: dict) -> bool:
+        if a["time"] is None or b["time"] is None or abs(a["time"] - b["time"]) > _STOP_SEC:
+            return False
+        if a.get("view") is not None and b.get("view") is not None:
+            return float(np.dot(a["view"], b["view"])) > _VIEW
+        if a.get("look") is None or b.get("look") is None:
+            return False
+        return float(np.dot(a["look"], b["look"]) / (np.linalg.norm(a["look"]) * np.linalg.norm(b["look"]) + 1e-9)) > _TWIN
+
+    stay: list[dict] = []
+    out = []
+    for s in sorted(shots, key=lambda s: (not s["keep"], -np.nan_to_num(s["pretty"], nan=-np.inf))):
+        better = None if s["keep"] else next((o for o in stay if twins(s, o)), None)
+        if better is None:
+            stay.append(s)
+        else:
+            out.append((s, better))
+    return out
 
 
 def event_range(start: float, end: float, min_shot: float, opening_end: float) -> tuple[float, float]:
@@ -427,11 +462,11 @@ def _alike(a: dict, b: dict) -> float:
 
 
 def uniform_cameras(clips: list[dict], phone: set[str]) -> set[str]:
-    """Cameras whose shots all look much the same, such as one that always sees the
-    rider: clearly more alike than those of the most varied camera on the bike."""
+    """Cameras (roles) whose shots all look much the same, such as one that always sees
+    the rider: clearly more alike than those of the most varied camera on the bike."""
     alike = {}
-    for cam in sorted({c["camera"] for c in clips} - phone):
-        own = sorted((c for c in clips if c["camera"] == cam and c["emb"] is not None),
+    for cam in sorted({role(c) for c in clips} - phone):
+        own = sorted((c for c in clips if role(c) == cam and c["emb"] is not None),
                      key=lambda c: c["scene"])
         own = own[::len(own) // 300 + 1]
         if len(own) < 10:
@@ -444,11 +479,13 @@ def uniform_cameras(clips: list[dict], phone: set[str]) -> set[str]:
 
 
 def choose_opening(durations: list[float], clips: list[dict], photos: list[dict], phone: set[str],
-                   included: set[str], worst_share: float) -> list[dict]:
+                   included: set[str], worst_share: float, cam_pattern: list | None = None) -> list[dict]:
     """
     The shots the film opens with, one per duration: the most beautiful ones of all
     cameras and photos, compared by plain aesthetics. Different places, at most one
     photo and one shot of each uniform camera, nothing upright, at least one wide view.
+    cam_pattern: the cameras follow it, photos and phone clips in between without
+    using a letter; uniform cameras then only need a different background in each shot.
     photos: {"name", "time", "aes", "upright"}; clips need "upright" as well.
     Clips with "crowded" set are from a place that enough photos show already.
     Returns {"clip" or "photo", "clip_ss", "value"} per slot; the limits are only
@@ -466,7 +503,8 @@ def choose_opening(durations: list[float], clips: list[dict], photos: list[dict]
                 (c["static"] and c["camera"] not in phone and c["scene"] not in included)):
             continue
         found.append({"value": best_window(c, longest, worst_share, by)[0], "clip": c, "time": c["time"],
-                      "group": c["camera"] if c["camera"] in uniform else None, "cam": c["camera"],
+                      "group": role(c) if role(c) in uniform and not cam_pattern else None,
+                      "cam": role(c), "view": c.get("view") if role(c) in uniform else None,
                       "place": c["source"], "wide": c["scenic_score"] > wide})
     if rated:
         found += [{"value": p.get("open", p["aes"]), "photo": p, "time": p["time"], "group": "a photo", "cam": None,
@@ -477,24 +515,55 @@ def choose_opening(durations: list[float], clips: list[dict], photos: list[dict]
     def goes(a: dict, b: dict, apart: float) -> bool:
         if a["place"] == b["place"] or (a["group"] and a["group"] == b["group"]):
             return False
+        if (a["cam"] == b["cam"] and a.get("view") is not None and b.get("view") is not None
+                and float(np.dot(a["view"], b["view"])) > _BACKGROUND):
+            return False
         return a["time"] is None or b["time"] is None or abs(a["time"] - b["time"]) >= apart
 
-    def search(n: int, apart: float, need_wide: bool) -> list[dict] | None:
+    def lettered(f: dict) -> bool:
+        return bool(cam_pattern) and f["cam"] is not None and f["cam"] not in phone
+
+    top = {cam: max(f["value"] for f in found if f["cam"] == cam) for cam in {f["cam"] for f in found}}
+    unlettered = max((f["value"] for f in found if not lettered(f)), default=-np.inf)
+
+    def search(n: int, apart: float, need_wide: bool, strict: bool) -> list[dict] | None:
         best: tuple[float, list | None] = (-np.inf, None)
+        letters = [cam_pattern[i % len(cam_pattern)] for i in range(n)] if strict else []
+
+        def missing(got: list[dict]) -> list | None:
+            """Letters still to fill, None when got cannot be part of the pattern."""
+            todo = list(letters)
+            for f in filter(lettered, got):
+                at = f["cam"] if f["cam"] in todo else None
+                if at not in todo:
+                    return None
+                todo.remove(at)
+            return todo
+
+        def complete(got: list[dict]) -> bool:
+            have = Counter(f["cam"] for f in got if lettered(f))
+            return not Counter(x for x in letters[:sum(have.values())] if x) - have
         last_wide = max((i for i, f in enumerate(found) if f["wide"]), default=-1)
 
         def add(start: int, got: list[dict], value: float, seen_wide: bool) -> None:
             nonlocal best
             if len(got) == n:
-                if value > best[0] and (seen_wide or not need_wide):
+                if value > best[0] and (seen_wide or not need_wide) and (not strict or complete(got)):
                     best = (value, got)
                 return
             left = n - len(got)
+            todo = missing(got) if strict else []
+            if todo is None:
+                return
+            could = sorted((max(top.get(x, -np.inf) if x else np.inf, unlettered) for x in todo), reverse=True)[:left]
             for i in range(start, len(found)):
                 f = found[i]
-                if value + left * f["value"] <= best[0] or (need_wide and not seen_wide and i > last_wide):
+                most = sum(min(f["value"], x) for x in could) if strict else left * f["value"]
+                if value + most <= best[0] or (need_wide and not seen_wide and i > last_wide):
                     return
                 if left == 1 and need_wide and not seen_wide and not f["wide"]:
+                    continue
+                if strict and lettered(f) and f["cam"] not in todo and None not in todo:
                     continue
                 if all(goes(f, g, apart) for g in got):
                     add(i + 1, [*got, f], value + f["value"], seen_wide or f["wide"])
@@ -503,14 +572,21 @@ def choose_opening(durations: list[float], clips: list[dict], photos: list[dict]
 
     chosen = None
     for n in range(len(durations), 0, -1):
-        for apart in (_OPENING_APART_SEC, _OPENING_APART_SEC / 3, _OPENING_APART_SEC / 10):
-            chosen = chosen or search(n, apart, True)
-        chosen = chosen or search(n, _OPENING_APART_SEC / 10, False)
+        for strict in (True, False) if cam_pattern else (False,):
+            for apart in (_OPENING_APART_SEC, _OPENING_APART_SEC / 3, _OPENING_APART_SEC / 10):
+                chosen = chosen or search(n, apart, True, strict)
+            chosen = chosen or search(n, _OPENING_APART_SEC / 10, False, strict)
     if not chosen:
         return []
-    # The best one first, then no two neighbours from one camera
-    order = min(itertools.permutations(range(len(chosen))), key=lambda o: (
-        sum(chosen[a]["cam"] == chosen[b]["cam"] for a, b in zip(o, o[1:])), o))
+
+    def out_of_step(o: tuple) -> int:
+        cams = [chosen[i]["cam"] for i in o if lettered(chosen[i])]
+        if not cam_pattern:
+            return sum(chosen[a]["cam"] == chosen[b]["cam"] for a, b in zip(o, o[1:]))
+        return sum(want not in (None, cam) for want, cam in zip(itertools.cycle(cam_pattern), cams))
+
+    # The best one first, then the pattern, or no two neighbours from one camera
+    order = min(itertools.permutations(range(len(chosen))), key=lambda o: (out_of_step(o), o))
     out = []
     for i, dur in zip(order, durations):
         f = chosen[i]
@@ -570,7 +646,8 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
               max_cam_run: int = 2, cam_pattern: list | None = None, same_moment_sec: float = 15.0,
               neighbour_gap_sec: float = 180.0, gps_weight: float = 0.0,
               rounds: int | None = None, seed: int = 0, n_open: int = 0,
-              same: np.ndarray | None = None, uniform: set[str] = frozenset()) -> list[int]:
+              same: np.ndarray | None = None, uniform: set[str] = frozenset(),
+              chronology: bool = True, departures: list[dict] | None = None) -> list[int]:
     """
     Choose a clip for every slot, looking at the whole film at once.
     slots: in film order; {"start", "duration", "energy", "level"}, plus "fixed" =
@@ -582,6 +659,12 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     same: same_place() of the clips; a place gets PLACE_SHOTS shots, PLACE_GAP_SEC
     apart. uniform: cameras that get _UNIFORM_SHARE of the film at most, with a
     different background in every shot; the others may then run one shot longer.
+    cam_pattern: roles in a repeating order, None = any. It holds for every shot of a
+    camera on the bike, those of the opening included; photos and phone clips use no
+    letter. It comes before max_cam_run and _UNIFORM_SHARE. Another camera plays only
+    where the one asked for has nothing usable around that hour (without chronology:
+    in the whole day); departures gets {"slot", "want", "why"} of each such shot.
+    chronology: False = the hour of recording has no say in the order.
     Returns clip indices, one per slot. Needs at least as many usable clips as
     free slots. Same input, same result.
     """
@@ -599,9 +682,17 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
                           if not c.get("reserved")])
     pos = np.array([where(t) if k else np.nan for t, k in zip(time, known)])
     t0, t1 = slots[min(n_open, n - 1)]["start"], slots[-1]["start"]
-    riding = np.array([c["camera"] if c["camera"] and not c.get("reserved") else "" for c in clips])
-    alone = np.array([bool(known[k] and riding[k]) and not np.any(
-        (np.abs(time - time[k]) < _ALONE_SEC) & (riding != "") & (riding != riding[k])) for k in range(m)])
+    roles = np.array([role(c) or "" for c in clips])
+    usable = np.array([not c.get("reserved") and bool(c["camera"]) for c in clips])
+    moving = np.array([not c.get("static") or c["scene"] in included for c in clips])
+    with np.errstate(invalid="ignore"):
+        around = np.abs(time[:, None] - time[None]) < _ALONE_SEC if chronology else np.ones((m, m), bool)
+    riding = np.where(usable, roles, "")
+    alone = np.array([bool(chronology and known[k] and riding[k]) and not np.any(
+        around[k] & (riding != "") & (riding != riding[k])) for k in range(m)])
+    asked = {i: x for i, x in _letters(slots, clips, cam_pattern).items()}
+    # Clips recorded when the camera asked for had nothing usable
+    lacking = {x: ~(around & (riding == x) & moving).any(1) for x in set(asked.values()) if x}
     fits: dict[tuple, float] = {}
     unary = np.zeros((n, m))
     for i, s in enumerate(slots):
@@ -609,7 +700,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
             continue
         gain = max(w["w_finale"] if finale[i] else 1.0,
                    w["w_loud"] if s["level"] == "loud" else 1.0)
-        want_cam = cam_pattern[free.index(i) % len(cam_pattern)] if cam_pattern else None
+        want_cam = asked.get(i)
         at = (s["start"] - t0) / (t1 - t0) if t1 > t0 else 0.5
         for k, c in enumerate(clips):
             if c.get("reserved"):
@@ -619,17 +710,17 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
             if key not in fits:
                 fits[key] = best_window(c, s["duration"], w["worst_frame_share"])[0]
             v = gain * fits[key] + w["w_mood"] * _fit_mood(c, s["energy"], gps_weight)
-            if known[k]:
+            if known[k] and chronology:
                 off = abs(pos[k] - at)
                 if finale[i]:      # any of the late ones, or they could not be the best
                     off = 0.2 * off + max(0.0, _LATE_PART - pos[k])
                 v -= w["chron_weight"] * off / 0.1
-            if want_cam and c["camera"] != want_cam and not alone[k]:
-                v -= 1.0
+            if want_cam and roles[k] != want_cam:
+                v -= 1.0 if lacking[want_cam][k] else _PATTERN_COST
             if c["duration"] < s["duration"] - 0.02:
                 v -= _CONFLICT
-            if c.get("static") and c["scene"] not in included:
-                v -= _STATIC
+            if not moving[k]:
+                v -= _STATIC + (_PATTERN_COST if cam_pattern else 0.0)
             unary[i, k] = v
 
     # Clip against clip
@@ -638,21 +729,18 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         gap = np.maximum(time[:, None] - end[None, :], time[None, :] - end[:, None])
         clash = (apart < same_moment_sec) | (gap < 0)
         late = time[:, None] - time[None, :] - _ORDER_SLACK_SEC      # row plays before column
-        order, order_last = (np.where(x > 0, w["w_order"] * (0.5 + x / 3600), 0.0)
+        order, order_last = (np.where((x > 0) & chronology, w["w_order"] * (0.5 + x / 3600), 0.0)
                              for x in (late, late - _FINALE_SLACK_SEC))
         # A photo or phone clip has its place already: without a limit one taken late
         # at night would drag all the shots after it towards the night.
         for x in (order, order_last):
             for part in (np.s_[list(fixed.values())], np.s_[:, list(fixed.values())]):
                 x[part] = np.minimum(x[part], 0.5 * w["w_order"])
-            # One moved away from its time of day says nothing about its neighbours.
-            moved = [k for k in fixed.values() if clips[k].get("moved")]
-            x[moved], x[:, moved] = 0.0, 0.0
         near = np.where(gap < neighbour_gap_sec,
                         1 - np.maximum(gap, 0) / max(neighbour_gap_sec, 1e-6), 0.0)
     src = np.array([c["source"] for c in clips])
-    cam_ids = {c: i for i, c in enumerate(sorted({c["camera"] for c in clips if c["camera"]}))}
-    cam = np.array([cam_ids.get(c["camera"], -1) for c in clips])
+    cam_ids = {c: i for i, c in enumerate(sorted({role(c) for c in clips if c["camera"]}))}
+    cam = np.array([cam_ids.get(role(c), -1) for c in clips])
     same_src = (src[:, None] == src[None, :]) & (cam >= 0)[:, None]
     look = np.zeros((m, m))
     has = np.array([c.get("emb") is not None for c in clips])
@@ -670,13 +758,14 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     crowd = same.astype(np.float32)
     starts = np.array([s["start"] for s in slots])
     close = np.abs(starts[:, None] - starts[None]) < PLACE_GAP_SEC
-    dull = [np.array([c["camera"] == u for c in clips]) for u in sorted(uniform)]
+    dull = [roles == u for u in sorted(uniform)]
+    most_dull = n if cam_pattern else int(_UNIFORM_SHARE * n)
     if dull:
         max_cam_run += 1
         for own in dull:
-            always += _PLACE_COST / 2 * ((_likeness(clips) > _BACKGROUND) & own & own[:, None])
+            always += (_PATTERN_BACKGROUND if cam_pattern else _PLACE_COST / 2) * ((_likeness(clips) > _BACKGROUND) & own & own[:, None])
         np.fill_diagonal(always, 0.0)
-    limit_run = len({cam[k] for k in range(m) if cam[k] >= 0 and not clips[k].get("reserved")}) > 1
+    limit_run = not cam_pattern and len({cam[k] for k in range(m) if cam[k] >= 0 and not clips[k].get("reserved")}) > 1
 
     seq = np.full(n, -1)
     for i, k in fixed.items():
@@ -694,7 +783,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
                             + nearby[shown >= PLACE_SHOTS - 1].sum(0)
                             + nearby[close[i][at_used]].sum(0))
         for own in dull:
-            if own[used].sum() >= int(_UNIFORM_SHARE * n):
+            if own[used].sum() >= most_dull:
                 v -= _PLACE_COST * own
         rest = ~opening & (seq >= 0)
         v -= (order_last if finale[i] else order)[seq[rest & (np.arange(n) < i)]].sum(0)
@@ -725,7 +814,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         shown = crowd[np.ix_(seq, seq)]
         s -= _PLACE_COST * (np.maximum(shown.sum(1) - (PLACE_SHOTS - 1), 0).sum()
                             + (shown * close).sum() / 2
-                            + sum(max(0, own[seq].sum() - int(_UNIFORM_SHARE * n)) for own in dull))
+                            + sum(max(0, own[seq].sum() - most_dull) for own in dull))
         body, last = seq[~opening & ~finale], seq[finale & ~opening]
         s -= np.triu(order[np.ix_(body, body)], 1).sum() + order_last[np.ix_(body, last)].sum()
         s -= np.triu(order_last[np.ix_(last, last)], 1).sum()
@@ -790,7 +879,55 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
             score = new
         else:
             seq[:] = before
+
+    def candidates(i: int) -> np.ndarray:
+        """Clips of the camera asked for in slot i that nothing speaks against."""
+        now = seq[i]
+        others = seq[np.arange(n) != i]
+        crowded = crowd[others].sum(0) >= PLACE_SHOTS
+        crowded |= crowd[others[close[i][np.arange(n) != i]]].any(0)
+        for j in others:
+            if crowd[j][others].sum() >= PLACE_SHOTS - 1:
+                crowded |= crowd[j] > 0
+        near_by = around[now] if known[now] else np.ones(m, bool)
+        long = np.array([c["duration"] >= slots[i]["duration"] - 0.02 for c in clips])
+        return near_by & (riding == asked[i]) & moving & long & ~crowded & ~clash[others].any(0) & ~np.isin(
+            np.arange(m), others)
+
+    for i in (i for i, x in asked.items() if x and roles[seq[i]] != x):
+        fits_in = candidates(i) if i in free and seq[i] not in pinned else np.zeros(m, bool)
+        if fits_in.any():
+            v = np.where(fits_in, values(i), -np.inf)
+            seq[i] = int(np.argmax(v))
+        elif departures is not None:
+            departures.append({"slot": i, "want": asked[i], "why": _why_not(
+                clips, seq[i], (riding == asked[i]) & (around[seq[i]] | ~known[seq[i]]), moving,
+                np.isin(np.arange(m), seq), i in fixed or seq[i] in pinned, chronology)})
     return seq.tolist()
+
+
+def _letters(slots: list[dict], clips: list[dict], pattern: list | None) -> dict[int, str | None]:
+    """{slot: role the pattern asks for}; slots of photos and of cameras that are
+    not in the pattern (phone) use no letter."""
+    if not pattern:
+        return {}
+    on_bike = {x for x in pattern if x}
+    own = [i for i, s in enumerate(slots) if s.get("fixed") is None or role(clips[s["fixed"]]) in on_bike]
+    return dict(zip(own, itertools.cycle(pattern)))
+
+
+def _why_not(clips: list[dict], played: int, there: np.ndarray, moving: np.ndarray, used: np.ndarray,
+             given: bool, chronology: bool) -> str:
+    """Why the camera of the pattern has no shot here; there: its clips around that hour."""
+    if given:
+        return "this shot is starred" if not clips[played].get("reserved") else "this shot was decided before"
+    when = "around that time" if chronology else "in the whole day"
+    if not there.any():
+        return f"it has no clip {when}"
+    parts = [(int((there & used).sum()), "in the film already"),
+             (int((there & ~used & ~moving).sum()), "standing still"),
+             (int((there & ~used & moving).sum()), "of a moment or place shown already, or too short")]
+    return f"its {int(there.sum())} clip(s) {when}: " + ", ".join(f"{k} {what}" for k, what in parts if k)
 
 
 def summary(edit: list[dict]) -> dict[str, float]:

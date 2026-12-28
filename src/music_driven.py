@@ -23,6 +23,7 @@ import csv
 from datetime import datetime
 import json as _json
 import os
+import random
 import shutil
 import subprocess
 import tempfile
@@ -841,9 +842,8 @@ def assemble(
             except ValueError: pass
     _src_cam_map: dict[str, str] = {}
     _cam_src_path = auto_dir / "camera_sources.csv"
-    from media_probe import is_time_source
-    _sources = {f.stem: f for f in sorted(work_dir.rglob("*"))
-                if is_time_source(f) and "_autoframe" not in f.parts}
+    from cameras import CAMERA_360, film_roles, recordings
+    _sources = recordings(work_dir)
     if _cam_src_path.exists():
         with open(_cam_src_path) as _csf:
             for _csr in csv.DictReader(_csf):
@@ -922,6 +922,10 @@ def assemble(
     _phones = {c for c in set(_src_cam_map.values()) if c.lower() in _phones}
     if _phones >= set(_src_cam_map.values()):
         _phones = set()
+    # 360 footage counts as the second camera: pattern, runs and limits go by role
+    _roles = film_roles(_cam_order + sorted(set(_src_cam_map.values()) - set(_cam_order)), _phones)
+    _chronology = _cp.getboolean("music_driven", "chronology", fallback=True)
+    print(f"  Chronology: {'on' if _chronology else 'off, shots go where they suit the music best'}")
 
     _weights = {k: _cpfloat(k, v) for k, v in edit_plan.WEIGHTS.items()}
     _min_shot = _cpfloat("min_shot_sec", 3.0)
@@ -975,7 +979,7 @@ def assemble(
                 continue
             _rng = _clip_range(scene)
             clips.append({
-                "scene": scene, "score": score, "path": path, "duration": dur, "camera": _cam,
+                "scene": scene, "score": score, "path": path, "duration": dur, "camera": _cam, "role": _roles.get(_cam, _cam),
                 "source": _clip_source(scene), "aesthetic": _num(row, "aesthetic_score"),
                 "motion_peak": motion["peak"] if motion else dur / 2,
                 "motion_level": motion["lvl"] if motion else float("nan"),
@@ -1074,6 +1078,9 @@ def assemble(
     try:
         _npz = np.load(str(auto_dir / "scene_embeddings.npz"))
         _emb_map = dict(zip(_npz["names"].tolist(), _npz["embeddings"]))
+        # 360 clips are not in that file: their frames, if the same model saw them
+        if "model" in _npz.files and frame_store.backbone(auto_dir) == f"{_npz['model']}|{_npz['pretrained']}":
+            _emb_map = {n: np.mean(v.astype(np.float32), 0) for n, v in _by_frame.items()} | _emb_map
     except (OSError, ValueError, KeyError) as _de:
         print(f"  Embeddings not loaded, similar shots are not told apart: {_de}")
         _emb_map = {}
@@ -1168,12 +1175,20 @@ def assemble(
     if _liked:
         edit_plan.rate_opening(clips, _photos, _liked, _taste_share)
 
+    _ride_roles = [r for r in dict.fromkeys(_roles[c] for c in _roles if c not in _phones)
+                   if any(c["role"] == r for c in clips)]
+    _pattern = _parse_cam_pattern(_cam_pattern, list(dict.fromkeys(_roles.values())))
+    if _pattern:
+        # A letter that stands for the phone or an empty camera leaves the choice open.
+        _pattern = [c if c in _ride_roles else None for c in _pattern]
+        print(f"  Camera pattern: '{_cam_pattern}' → {_pattern[:8]}")
+
     # Its slots are those of the whole film cut in one go, before anything has a place
     _longest = float(np.percentile([c["duration"] for c in _riding or clips], 40))
     _first = edit_plan.build_schedule(_points, _loud, downbeat_times, _min_shot, _longest)
     _first = _first[:min(edit_plan.OPENING_SHOTS, max(1, len(_first) // 4))]
     _opening = edit_plan.choose_opening([s["duration"] for s in _first], clips, _photos, _phones,
-                                        _manual_included, _weights["worst_frame_share"])
+                                        _manual_included, _weights["worst_frame_share"], _pattern)
     _first = _first[:len(_opening)]
     for s, o in zip(_first, _opening):
         s["opening"] = o
@@ -1206,7 +1221,7 @@ def assemble(
         if c.get("reserved"):
             continue
         _forced = c["scene"] in _manual_included
-        if c["camera"] in _phones or (_forced and c["duration"] < _min_shot + 2.5):
+        if c["camera"] in _phones or (_forced and c["duration"] < _min_shot + (0.5 if _pattern else 2.5)):
             c["reserved"] = True
             if _forced:
                 events.append(_own_place(c, "include"))
@@ -1219,12 +1234,34 @@ def assemble(
     _on_phone = [c for c, n in zip(_on_phone, _full.sum(1)) if n < edit_plan.PLACE_SHOTS]
     events += [_own_place(c, "phone") for c in
                edit_plan.pick_phone_clips(_on_phone, _taken, round(_film_sec / 35))]
-    _shown = edit_plan.same_place([e.get("clip") or e["photo"] for e in events] + _seen, _phones)
-    edit_plan.spread_places(events, _shown[:len(events), :len(events)],
-                            *edit_plan.event_range(_start, _last_shot, _min_shot, _body),
-                            {i: _first[int(np.flatnonzero(row)[-1])]["start"]
-                             for i, row in enumerate(_shown[:len(events), len(events):]) if row.any()})
+    # One moment shown twice the same way: only the prettier one
+    _by_look = "open_t" if _liked else "aes_t"
+
+    def _to_compare(x: dict, keep: bool) -> dict:
+        return {**x, "of": x, "keep": keep, "pretty": x.get("open", x["aes"]) if x["camera"] is None else
+                edit_plan.best_window(x, _min_shot, _weights["worst_frame_share"], _by_look)[0]}
+
+    _twins_out = edit_plan.drop_twins(
+        [_to_compare(e.get("clip") or e["photo"], e["kind"] == "include") for e in events]
+        + [_to_compare(x, True) for x in _seen if x["camera"] is None or x["camera"] in _phones])
+    _dropped = [a["of"] for a, _ in _twins_out]
+    events = [e for e in events if not any((e.get("clip") or e["photo"]) is x for x in _dropped)]
+    _name_of = lambda x: x.get("name") or x["scene"]
+    _twin_log = [f"  Left out: {_name_of(a)} ({datetime.fromtimestamp(a['time']):%H:%M}) shows nearly the same as "
+                 f"{_name_of(b)}, which looks better" for a, b in _twins_out]
+    if not _chronology:
+        # Any place will do: spread them out, a calm passage decides the rest
+        random.Random(0).shuffle(events)
+        _part = (_last_shot - _body) / max(len(events), 1)
+        for i, e in enumerate(events):
+            e |= {"want": _body + (i + 0.5) * _part, "radius": _part, "calm": 1.0}
+        _shown = edit_plan.same_place([e.get("clip") or e["photo"] for e in events] + _seen, _phones)
+        edit_plan.spread_places(events, _shown[:len(events), :len(events)],
+                                *edit_plan.event_range(_start, _last_shot, _min_shot, _body),
+                                {i: _first[int(np.flatnonzero(row)[-1])]["start"]
+                                 for i, row in enumerate(_shown[:len(events), len(events):]) if row.any()})
     events, _event_log = edit_plan.place_events(events, [t for t, _ in _points], _loud, _min_shot, _body)
+    _event_log = _twin_log + _event_log
 
     # 3. Everything between them is cut into shots, none longer than most clips
     slots: list[dict] = list(_first)
@@ -1273,20 +1310,12 @@ def assemble(
         own = s.get("event") or s.get("opening")
         if own and "clip" in own:
             s["fixed"] = next(i for i, c in enumerate(pool) if c is own["clip"])
-            own["clip"]["moved"] = own.get("moved")
         elif own:
             ph = own.get("photo") or own
             s["fixed"] = len(pool)
             pool.append({"scene": ph["name"], "camera": None, "source": ph["name"], "duration": 1e9,
                          "time": ph["time"], "end": ph["time"], "reserved": True, "emb": None,
-                         "path": ph["path"], "pos": ph["pos"], "view": ph["view"], "moved": own.get("moved")})
-    _ride_cams = [c for c in (_cam_order or sorted(set(_src_cam_map.values())))
-                  if any(x["camera"] == c for x in _usable)]
-    _pattern = _parse_cam_pattern(_cam_pattern, _cam_order or _ride_cams)
-    if _pattern:
-        # A letter that stands for the phone or an empty camera leaves the choice open.
-        _pattern = [c if c in _ride_cams else None for c in _pattern]
-        print(f"  Camera pattern: '{_cam_pattern}' → {_pattern[:8]}")
+                         "path": ph["path"], "pos": ph["pos"], "view": ph["view"]})
     # adjacent_time_gap_sec: "auto"/empty = longer than the usual distance between
     # recordings, or neighbours would just walk through the chapters of one.
     try:
@@ -1295,12 +1324,14 @@ def assemble(
         _file_starts = sorted(_src_epoch[n] for n in _in_chron)
         _gaps = [b - a for a, b in zip(_file_starts, _file_starts[1:]) if b - a > 1.0]
         _adjacent_gap = float(np.clip(np.median(_gaps) * 1.2, 120, 900)) if len(_gaps) >= 3 else 180.0
+    _departures: list[dict] = []
     plan = edit_plan.plan_film(
         slots, pool, _weights, included=_manual_included,
         max_cam_run=int(_cpfloat("max_consecutive_cam", 2)), cam_pattern=_pattern,
         same_moment_sec=_cpfloat("temporal_exclusion_sec", 15), neighbour_gap_sec=_adjacent_gap,
         gps_weight=_gps_weight, n_open=len(_first),
-        same=edit_plan.same_place(pool, _phones), uniform=_uniform)
+        same=edit_plan.same_place(pool, _phones), uniform=_uniform,
+        chronology=_chronology, departures=_departures)
 
     _t_known = [c["time"] for c in clips if c["time"] is not None]
     _t_lo, _t_span = (min(_t_known), max(_t_known) - min(_t_known)) if _t_known else (0, 0)
@@ -1346,8 +1377,18 @@ def assemble(
               for i in range(len(edit)) if _same[i].any() and np.flatnonzero(_same[i])[0] > i]
     print(f"  Places shown more than once: {len(_again)}" + "".join(f"\n    {a}" for a in _again))
     for _cam in sorted(_uniform):
-        print(f"  {_cam}: all shots look alike, {_cams.get(_cam, 0)} of {len(edit)} in the film "
-              f"({_cams.get(_cam, 0) / len(edit):.0%}, limit {edit_plan._UNIFORM_SHARE:.0%})")
+        _n = sum(n for c, n in _cams.items() if _roles.get(c) == _cam)
+        print(f"  {_cam}: all shots look alike, {_n} of {len(edit)} in the film "
+              f"({_n / len(edit):.0%}, "
+              + ("set by the pattern)" if _pattern else f"limit {edit_plan._UNIFORM_SHARE:.0%})"))
+    _b = _roles.get(CAMERA_360)
+    if _b and _b != CAMERA_360:
+        print(f"  Second camera: {_cams.get(_b, 0)} shots from {_b}, {_cams.get(CAMERA_360, 0)} from {CAMERA_360}")
+    if _pattern:
+        print(f"  Pattern '{_cam_pattern}': " + (f"{len(_departures)} departure(s)" if _departures else "kept in every shot"))
+        for d in _departures:
+            e = edit[d["slot"]]
+            print(f"    at {e['music_start']:.0f}s (shot at {_clock[d['slot']]}) {e['camera']} instead of {d['want']}: {d['why']}")
     if _photo_paths:
         print(f"  Photos: {_cams.get('photo', 0)} of {len(_photo_paths)} placed: " + ", ".join(
             f"{e['music_start']:.0f}s" for e in edit if e.get("type") == "photo"), flush=True)
@@ -1397,6 +1438,7 @@ def assemble(
         out_json.write_text(_json.dumps(
             {"sequence": seq, "music": str(music_path),
              "music_ss": round(music_ss, 3),
+             "chronology": _chronology,
              "last_shot": {"music": str(music_path), "end": round(_last_shot, 3)},
              **({"low_pool": _low_pool} if _low_pool else {})}, indent=2))
         print(f"Dry-run complete → {len(seq)} slots → {out_json}")
@@ -1426,7 +1468,6 @@ def _pick_music_from_dir(music_dir: Path) -> Path | None:
     tracks = [p for p in sorted(music_dir.rglob("*")) if p.suffix.lower() in exts]
     if not tracks:
         return None
-    import random
     return random.choice(tracks)
 
 

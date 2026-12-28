@@ -168,11 +168,15 @@ src/edit_plan.py     choose_opening()   → first 4 shots
 
 **Places**: one place or view is shown at most twice, at least 60 s apart, counting every camera, the photos and the opening. A place is known by GPS (250 m), by likeness of the picture up to 5 km away, or by time without GPS. Photos were picked by hand, so they go first. A camera whose shots all look alike gets at most 25% of the film, with another background every time.
 
+**Chronologia i kamery**: przy `chronology = false` godzina nagrania nie ma znaczenia, a zdjęcia i filmy z telefonu są rozłożone po filmie tam, gdzie muzyka jest spokojna. `cam_pattern` ustala rolę każdego ujęcia, także w otwarciu: `a` patrzy do przodu, `b` to back razem z 360 (`src/cameras.py`). Gdy żadna kamera nie ma GPS, punktem odniesienia jest zegar pierwszej kamery projektu; inna jest poprawiana tylko wtedy, gdy co najmniej 3 nagrania i 60% mniejszej strony wyraźnie ruszyły razem.
+
+**Chronology and cameras**: with `chronology = false` the hour of recording has no say, and photos and phone clips are spread over the film where the music is calm. `cam_pattern` sets the role of every shot, the opening included: `a` looks ahead, `b` is back and 360 together (`src/cameras.py`). Without GPS in any camera the clock of the first camera of the project is the reference; another camera is corrected only when at least three recordings, and 60% of the smaller side, clearly started together.
+
 **HDR**: phone clips in HLG or PQ are converted to ordinary BT.709 in one place (`picture.sdr_vf()`), for films, previews, shorts and the frames that are rated.
 
 **Taste** (`src/taste.py`, `src/taste_model.py`): the Taste window shows pairs of clips cut from many projects; every 20th pair is an earlier one the other way round. Learning fits a regularised linear model on SigLIP2 embeddings, CLIP, aesthetics, sharpness and movement, and checks it on pairs whose clips and neighbours it has not seen. It is used only when it clearly beats the present quality, with the share `taste_share`. Everything is kept in `webapp/taste/`; projects are only read. `ratings.jsonl` is the file worth backing up.
 
-**Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes. One stop (up to 10 min) gives one clip, a second only when it shows something clearly different.
+**Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. Of two from one moment that show nearly the same only the prettier one plays; two that show something else both play, close together. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes. One stop (up to 10 min) gives one clip, a second only when it shows something clearly different.
 
 **Obraz** (`src/picture.py`): każda kamera dostaje jedną stałą korektę na projekt, liczoną z klatek dziennych nagranych w tej samej chwili (asfalt i zieleń; tunele i noc pominięte), z ograniczoną siłą. Wartości są w logu i w `camera_looks.json`. Zdjęcia i telefon zostają bez zmian, tak samo projekt z jedną kamerą. Co nie wypełnia 16:9, dostaje w tle własną kopię, powiększoną, rozmytą i przyciemnioną. Film, podglądy i shorty używają tych samych filtrów.
 
@@ -317,21 +321,7 @@ Best-scoring frame as background, two-line Caveat Bold title (year + trip name f
 
 ### Music-driven render (default mode)
 
-Clips are matched to the music structure rather than assembled in timeline order.
-
-```
-load_audio()    → librosa beat tracking + segment detection
-match_clips()   → fill each segment with highest-scoring available clips
-render()        → ffmpeg concat + music mix + intro/outro
-```
-
-Source diversity: a rolling `recent_sources` window prevents visual repetition from the same source file. Each clip used at most once.
-
-Camera diversity: `recent_cameras` deque (maxlen=1) alternates cameras on every cut. Falls back gracefully when one camera's clips are exhausted.
-
-Chronological arc: source file `creation_time` → normalised day timeline [0, 1]. Morning footage opens the edit, evening footage closes it. Weight 0.20 in rank function (score×0.50 + motion×0.30 + chron×0.20). Disabled automatically when metadata is absent.
-
-Output: `*-md_v1.mp4`, subsequent runs `md_v2`, `md_v3…`
+See "Music-driven render" in the Polish part above, where every paragraph has an English version.
 
 ### Music selection (Traditional mode)
 

@@ -497,16 +497,12 @@
         <div class="m-modal-section-hd" style="margin-top:14px"
              data-i18n="m.sec_render">Render</div>
         <div class="m-settings-row">
-          <span class="m-settings-label"
-                data-tip="How to build the video timeline from scored clips.">Timeline</span>
-          <select id="m-settings-timeline-method" class="m-input"
-                  style="width:auto;height:26px;font-size:11px"
-                  onchange="_applyTimelineMethod(this.value)">
-            <option value="music-driven">Music-driven</option>
-            <option value="traditional">Traditional</option>
-          </select>
+          <label class="m-analyze-check">
+            <input type="checkbox" id="m-settings-chronology" checked>
+            <span data-i18n="m.lbl_chronology">Chronology</span>
+          </label>
         </div>
-        <div class="m-field-help" data-i18n-help="m.help.timeline_method"></div>
+        <div class="m-field-help" data-i18n-help="m.help.chronology"></div>
         <div class="m-settings-row" style="margin-top:4px">
           <span class="m-settings-label"
                 data-i18n="m.lbl_cam_pattern"
@@ -517,7 +513,6 @@
                  style="width:180px;font-family:monospace">
         </div>
         <div class="m-field-help" data-i18n-help="m.help.cam_pattern"></div>
-        <div id="m-music-driven-settings">
         <div class="m-settings-row" style="margin-top:4px">
           <span class="m-settings-label"
                 data-i18n="m.lbl_adj_gap"
@@ -529,7 +524,6 @@
                  title="Minimum capture-time jump between consecutive shots (seconds); 0 = off">
         </div>
         <div class="m-field-help" data-i18n-help="m.help.adj_gap"></div>
-        </div>
 
         <!-- Shorts -->
         <div class="m-modal-section-hd" style="margin-top:14px"

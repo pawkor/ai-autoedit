@@ -26,8 +26,7 @@ function _resetProjectModalFields() {
    'm-settings-shorts-music', 'm-analyze-photos-dir',
    'm-settings-gps-weight', 'm-settings-gps-alt-threshold',
    'm-settings-adjacent-gap'].forEach(id => set(id, ''));
-  const tm = document.getElementById('m-settings-timeline-method');
-  if (tm) { tm.value = 'music-driven'; if (typeof _applyTimelineMethod === 'function') _applyTimelineMethod('music-driven'); }
+  document.getElementById('m-settings-chronology').checked = true;
 }
 
 // The settings fields are shared with the live Render/Build controls of the
@@ -42,9 +41,7 @@ async function _restoreProjectSettingsFields() {
   if (!cfg) return;
   const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
   set('m-settings-cam-pattern', cfg.cam_pattern ?? '');
-  const tm2 = document.getElementById('m-settings-timeline-method');
-  const _tmv = cfg.ui_timeline_method ?? 'music-driven';
-  if (tm2) { tm2.value = _tmv; if (typeof _applyTimelineMethod === 'function') _applyTimelineMethod(_tmv); }
+  document.getElementById('m-settings-chronology').checked = cfg.chronology ?? true;
 }
 
 // ── Open / close ──────────────────────────────────────────────────────────────
@@ -139,9 +136,7 @@ async function openProjectModal(mode = 'edit') {
       set('m-settings-gps-weight',        cfg?.gps_weight                 ?? '');
       set('m-settings-gps-alt-threshold', cfg?.gps_altitude_threshold_m   ?? '');
       set('m-settings-adjacent-gap',      cfg?.adjacent_time_gap_sec      ?? '');
-      const _tm = cfg?.ui_timeline_method ?? 'music-driven';
-      const _tmEl = document.getElementById('m-settings-timeline-method');
-      if (_tmEl) { _tmEl.value = _tm; _applyTimelineMethod(_tm); }
+      document.getElementById('m-settings-chronology').checked = cfg?.chronology ?? true;
       // Saving with an empty form after a failed prefill would wipe the
       // project's config — allow edit-mode saves only when cfg loaded.
       _projectModalPrefillOk = !!cfg;
@@ -744,7 +739,7 @@ function _collectOutputConfig() {
     shorts_music_dir:      document.getElementById('m-settings-shorts-music')?.value.trim() || null,
     photos_dir:            document.getElementById('m-analyze-photos-dir')?.value.trim()    || null,
     cam_pattern:           document.getElementById('m-settings-cam-pattern')?.value.trim()  || '',
-    ui_timeline_method:    document.getElementById('m-settings-timeline-method')?.value || 'music-driven',
+    chronology:            document.getElementById('m-settings-chronology').checked,
     gps_weight:                 parseFloat(document.getElementById('m-settings-gps-weight')?.value) || null,
     gps_altitude_threshold_m:   parseFloat(document.getElementById('m-settings-gps-alt-threshold')?.value) || null,
     // parseFloat('0')||null would drop an explicit 0 (= disabled) — keep it.
@@ -900,12 +895,6 @@ function _applyDetectMethod(method) {
   if (p) p.style.display = (method === 'traditional') ? 'none' : 'contents';
 }
 window._applyDetectMethod = _applyDetectMethod;
-
-function _applyTimelineMethod(method) {
-  const s = document.getElementById('m-music-driven-settings');
-  if (s) s.style.display = (method === 'traditional') ? 'none' : '';
-}
-window._applyTimelineMethod = _applyTimelineMethod;
 
 async function suggestClipParams() {
   const btn = document.getElementById('m-analyze-auto-params');

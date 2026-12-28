@@ -87,7 +87,7 @@ _JOB_CONFIG_MAP = {
     "clip_scan_interval":  ("clip_scan", "interval_sec"),
     "clip_scan_clip_dur":  ("clip_scan", "clip_dur_sec"),
     "clip_scan_min_gap":   ("clip_scan", "min_gap_sec"),
-    "ui_timeline_method":  ("music_driven", "ui_timeline_method"),
+    "chronology":          ("music_driven", "chronology"),
     "adjacent_time_gap_sec": ("music_driven", "adjacent_time_gap_sec"),
     "chron_weight":          ("music_driven", "chron_weight"),
     "dedup_similarity":      ("music_driven", "dedup_similarity"),
@@ -178,7 +178,7 @@ def read_job_config(work_dir: Path) -> dict:
                 raw = cp.get(section, key)
                 if not raw.strip():
                     continue
-                if field in ("no_intro", "no_music", "clip_first"):
+                if field in ("no_intro", "no_music", "clip_first", "chronology"):
                     result[field] = raw.strip().lower() in ("true", "1", "yes")
                 elif field == "sd_min_scene":
                     v = float(raw.rstrip('s').strip())
@@ -199,6 +199,9 @@ def read_job_config(work_dir: Path) -> dict:
                 break
             except (configparser.NoSectionError, configparser.NoOptionError):
                 continue
+    if (local_cp.get("music_driven", "ui_timeline_method", fallback="") == "traditional"
+            and not local_cp.has_option("music_driven", "chronology")):
+        result["chronology"] = True     # that window setting is gone; it stood for the order of the day
     if not result.get("cameras"):
         legacy = [c for c in [result.get("cam_a"), result.get("cam_b")] if c]
         if legacy:
@@ -1216,7 +1219,7 @@ def _saved_music_sync(seq_path: Path) -> dict:
     try:
         old = json.loads(seq_path.read_text())
         return {"music_ss": float(old.get("music_ss") or 0.0),
-                **({"last_shot": old["last_shot"]} if old.get("last_shot") else {})}
+                **{k: old[k] for k in ("last_shot", "chronology") if k in old}}
     except Exception:
         return {"music_ss": 0.0}
 
@@ -2747,12 +2750,14 @@ async def purge_camera_files(job_id: str, data: dict = Body(default={})):
     if not camera or not work_dir:
         raise HTTPException(400, "camera and work_dir required")
 
-    VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".mts", ".m2ts", ".ts"}
+    from cameras import source_name
+    from media_probe import is_time_source
+    from scene_id import source_of
     cam_dir = work_dir / camera
     if not cam_dir.is_dir():
         return {"deleted": 0, "stems": []}
 
-    stems = [p.stem for p in cam_dir.iterdir() if p.suffix.lower() in VIDEO_EXT]
+    stems = [source_name(p) for p in cam_dir.iterdir() if is_time_source(p)]
     auto_dir = job.auto_dir()
     deleted = 0
 
@@ -2762,9 +2767,9 @@ async def purge_camera_files(job_id: str, data: dict = Body(default={})):
                 f.unlink(missing_ok=True); deleted += 1
             for f in (auto_dir / "autocut").glob(f"{_pat}.mp4"):
                 f.unlink(missing_ok=True); deleted += 1
+            for f in (auto_dir / "trimmed").glob(_pat):
+                f.unlink(missing_ok=True); deleted += 1
         for f in (auto_dir / "csv").glob(f"{stem}-Scenes.csv"):
-            f.unlink(missing_ok=True); deleted += 1
-        for f in (auto_dir / "trimmed").glob(f"{stem}-*"):
             f.unlink(missing_ok=True); deleted += 1
 
     # Filter scene_scores_allcam.csv
@@ -2773,7 +2778,7 @@ async def purge_camera_files(job_id: str, data: dict = Body(default={})):
         if not scores_csv.exists():
             continue
         lines = scores_csv.read_text().splitlines()
-        kept = [lines[0]] + [l for l in lines[1:] if not any(l.startswith(s + "-") for s in stems)]
+        kept = [lines[0]] + [l for l in lines[1:] if source_of(l.split(",")[0]) not in stems]
         if len(kept) < len(lines):
             scores_csv.write_text("\n".join(kept) + "\n")
 
@@ -2881,31 +2886,15 @@ async def job_frames(job_id: str):
             pass
 
     file_starts: dict[str, float] = {}
-    _cm = cam_map if cam_sources_csv.exists() else {}
-    _cams_param = job.params.get("cameras") or []
-    if isinstance(_cams_param, str):
-        _cams_param = [c.strip() for c in _cams_param.split(",") if c.strip()]
-    _wd = job.work_dir()
-
+    from cameras import recordings
+    from media_probe import creation_epoch
+    _files = recordings(job.work_dir())
     _epoch_cache: dict[str, Optional[float]] = {}
 
-    def _file_start_epoch(stem: str) -> Optional[float]:
-        if stem in _epoch_cache:
-            return _epoch_cache[stem]
-        cam = _cm.get(stem)
-        dirs = [_wd / cam] if cam else ([_wd / c for c in _cams_param] if _cams_param else [_wd])
-        for d in dirs:
-            import media_probe as _mp
-            _exts = sorted(_mp.VIDEO_EXTS | {_mp.INSV_EXT})
-            for ext in _exts + [e.upper() for e in _exts]:
-                p = d / (stem + ext)
-                if p.exists():
-                    _ep = _mp.creation_epoch(p)
-                    if _ep is not None:
-                        _epoch_cache[stem] = _ep
-                        return _ep
-        _epoch_cache[stem] = None
-        return None
+    def _file_start_epoch(source: str) -> Optional[float]:
+        if source not in _epoch_cache:
+            _epoch_cache[source] = creation_epoch(_files[source]) if source in _files else None
+        return _epoch_cache[source]
 
     if csv_dir.exists():
         for _csv in csv_dir.glob("*-Scenes.csv"):
