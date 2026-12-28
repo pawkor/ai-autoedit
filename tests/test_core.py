@@ -143,6 +143,7 @@ class TestCritic:
         assert "adjacent same-source pairs=1" in out
         assert "'back': 2" in out and "'helmet': 1" in out
         assert "backward jumps=1" in out
+        assert "backward" not in _metrics(slots, chronology=False)
 
 
 # ── insta360_scan: selection, discovery, geometry, merge, manifest ───────────
@@ -256,7 +257,7 @@ class TestDiscover:
             (tmp_path / n).touch()
         pairs = discover(tmp_path)
         assert len(pairs) == 1
-        assert pairs[0]["stem"] == "VID_20250423_082930_00_001"
+        assert pairs[0]["stem"] == "VID_20250423_082930_00_001-360"
         assert pairs[0]["lrv"] is not None
 
     def test_lrv_optional(self, tmp_path):
@@ -268,31 +269,272 @@ class TestDiscover:
 
 
 class TestGeometry:
-    def test_center_pixel_looks_at_yaw(self):
+    @staticmethod
+    def view(eq, yaw, pitch=0.0):
         pytest.importorskip("cv2")
-        np = pytest.importorskip("numpy")
-        from insta360_scan import _make_ray_grid, _remap_view
+        from insta360_scan import Reframer
+        return Reframer(64, 32, gpu=False).view(eq, yaw, pitch)
+
+    def test_center_pixel_looks_at_yaw(self):
+        import numpy as np
         H, W = 200, 400
         eq = np.zeros((H, W, 3), dtype=np.uint8)
         # paint a band at lon=+90° (x = 3/4 of the width); a 1-px line can
         # fall between sample points of the low-res view grid
         eq[:, int(W * 0.75) - 5:int(W * 0.75) + 5, :] = 255
-        rays = _make_ray_grid(64, 32, 100, 62)
-        view = _remap_view(eq, rays, 90.0, 0.0)
+        view = self.view(eq, 90.0)
         col = int(view[:, :, 0].sum(axis=0).argmax())
         assert abs(col - 31) <= 3
         # opposite yaw must not see it at all
-        assert int(_remap_view(eq, rays, -90.0, 0.0)[:, :, 0].max()) == 0
+        assert int(self.view(eq, -90.0)[:, :, 0].max()) == 0
+
+    def test_rays_are_single_precision_with_every_numpy(self):
+        import numpy as np
+        from insta360_scan import _make_ray_grid
+        assert {r.dtype for r in _make_ray_grid(64, 32, 100, 62)} == {np.dtype(np.float32)}
 
     def test_yaw_wraps_across_seam(self):
-        pytest.importorskip("cv2")
-        np = pytest.importorskip("numpy")
-        from insta360_scan import _make_ray_grid, _remap_view
+        import numpy as np
         eq = np.zeros((100, 200, 3), dtype=np.uint8)
         eq[:, 0:8, :] = 255           # content at lon≈-180°
-        rays = _make_ray_grid(64, 32, 100, 62)
-        view = _remap_view(eq, rays, 180.0, 0.0)
-        assert int(view[:, :, 0].max()) == 255
+        assert int(self.view(eq, 180.0)[:, :, 0].max()) == 255
+
+
+class TestTrackingLimit:
+    """A followed object never turns the view into the hemisphere ahead."""
+
+    @pytest.mark.parametrize("start,push,forward,end", [
+        (90, -1, 0, 90), (135, -1, 0, 90), (180, 1, 0, 270 - 60), (270, 1, 0, 270),
+        (0, 1, 90, 0), (180, -1, 90, 180), (45, -1, 200, 200 - 180 - 5)])
+    def test_view_stays_out_of_the_front(self, monkeypatch, tmp_path, start, push, forward, end):
+        pytest.importorskip("cv2")
+        import numpy as np
+        import insta360_scan as i
+
+        class Pulls:
+            """Always sees the object at the edge of the view."""
+            def init(self, *_): pass
+            def update(self, _):
+                w, h = i.TRACK_W * 0.3, i.TRACK_H * 0.3
+                return True, (i.TRACK_W / 2 - w / 2 + push * 300, i.TRACK_H / 2 - h / 2, w, h)
+        monkeypatch.setattr(i, "_make_tracker", Pulls)
+        monkeypatch.setattr("cv2.imread", lambda path: np.zeros((8, 16, 3), np.uint8))
+        behind = i.behind_bike(start, forward, [0.0] * 180)
+        path = i.track_window(tmp_path, list(range(180)), 60.0, float(start), behind, gpu=False)
+        yaws = [y for y, _ in path]
+        assert all(not i._is_forward(y, forward) for y in yaws)
+        assert push * (yaws[-1] - end) >= -1 if (start - end) else yaws[-1] == pytest.approx(end)
+
+
+    def test_limit_turns_with_the_stitched_picture(self, monkeypatch, tmp_path):
+        """FlowState turns the picture under the view: a fixed view gives way as well."""
+        import insta360_scan as i
+        shift = [200.0 + k * 0.5 for k in range(180)]            # the bike turns by 90 degrees
+        for yaw, forward in ((90, 0), (180, 0), (270, 0), (0, 90)):
+            y0 = yaw + shift[90]
+            path = [i.off_the_front(y0, b) for b in i.behind_bike(y0, forward, shift)]
+            seen = [y - x for y, x in zip(path, shift)]          # as the camera sees it
+            assert not any(i._is_forward(round(y, 6), forward) for y in seen)
+            assert seen[90] % 360 == yaw and max(abs(b - a) for a, b in zip(path, path[1:])) <= 0.51
+
+    def test_heading_of_the_stitched_picture(self, monkeypatch, tmp_path):
+        cv2 = pytest.importorskip("cv2")
+        import numpy as np
+        import insta360_scan as i
+        rnd = np.random.default_rng(0)
+        pano = cv2.resize(rnd.integers(0, 255, (96, 192), np.uint8), (1536, 768), interpolation=cv2.INTER_CUBIC)
+        for k in range(13):                                      # turns by 2 degrees a frame
+            cv2.imwrite(str(tmp_path / f"{100 + k}.jpg"), np.roll(pano, round((350 + 2 * k) / 360 * 1536), 1))
+        from types import SimpleNamespace
+        monkeypatch.setattr(i.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=pano.tobytes()))
+        got = i.heading_shift("ffmpeg", Path("a.lrv"), tmp_path, list(range(100, 113)), 30.0)
+        assert len(got) == 13 and all(abs((g - 350 - 2 * k + 180) % 360 - 180) < 1 for k, g in enumerate(got))
+        assert got[-1] - got[0] == pytest.approx(24, abs=1)
+        monkeypatch.setattr(i.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=bytes(1536 * 768)))
+        assert i.heading_shift("ffmpeg", Path("a.lrv"), tmp_path, list(range(100, 113)), 30.0) is None
+
+
+class TestForwardViewsSkipped:
+    def scan(self, monkeypatch, cache, wanted, interval=2.0, gpu=True):
+        import insta360_scan as i
+        made = []
+
+        def extract(cmd, **_):
+            from types import SimpleNamespace
+            if "cuda" in cmd and not gpu:
+                return SimpleNamespace(returncode=1, stderr=b"no device")
+            for out in [x for x in cmd if str(x).endswith("%05d.jpg")]:
+                made.append(int(Path(out).parent.name[1:]))
+                (Path(out).parent / "00001.jpg").touch()
+            return SimpleNamespace(returncode=0, stderr=b"")
+        monkeypatch.setattr(i.subprocess, "run", extract)
+        rows = i.scan_lrv(Path("a.lrv"), cache, interval, wanted, "p", "ffmpeg",
+                          lambda items: [[t, y, y / 1000] for _, t, y in items], 60.0)
+        return made, [(y, s) for _, y, s in rows]
+
+    def test_old_cache_of_all_views_is_enough(self, monkeypatch, tmp_path):
+        import json
+        cache = tmp_path / "raw" / "a.json"
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({"interval": 2.0, "yaws": [0, 90, 180], "prompts_hash": "p",
+                                     "rows": [[1.0, 0, 9.0], [1.0, 90, 0.5], [1.0, 180, 0.4]]}))
+        assert self.scan(monkeypatch, cache, [90, 180]) == ([], [(90, 0.5), (180, 0.4)])
+        # Another mount: only the missing direction is made, the old ones stay
+        assert self.scan(monkeypatch, cache, [180, 270]) == ([270], [(180, 0.4), (270, 0.27)])
+        assert json.loads(cache.read_text())["yaws"] == [0, 90, 180, 270]
+        assert self.scan(monkeypatch, cache, [90], interval=4.0, gpu=False)[0] == [90]
+
+    def test_same_windows_without_them(self):
+        import random
+        from insta360_scan import _is_forward, select_windows
+        rnd = random.Random(0)
+        rows = [(t * 2.0, y, rnd.random()) for y in range(0, 360, 45) for t in range(400)]
+        for forward in (0.0, 70.0):
+            behind = [r for r in rows if not _is_forward(r[1], forward)]
+            assert len(behind) < len(rows)
+            assert select_windows(rows, 800, 6, 30, 8, forward) == select_windows(behind, 800, 6, 30, 8, forward)
+
+
+class TestCameras:
+    def test_names(self):
+        from cameras import source_name
+        assert source_name(Path("back/VID_1_00_004.mp4")) == "VID_1_00_004"
+        assert source_name(Path("360/VID_1_00_004.insv")) == "VID_1_00_004-360"
+        from scene_id import source_of
+        assert source_of("VID_1_00_004-360-clip-003") == "VID_1_00_004-360"
+
+    @pytest.mark.parametrize("cams,phones,roles", [
+        (["helmet", "back", "360"], (), {"helmet": "helmet", "back": "back", "360": "back"}),
+        (["back", "helmet", "360"], (), {"helmet": "helmet", "back": "back", "360": "back"}),
+        (["helmet", "360"], (), {"helmet": "helmet", "360": "360"}),
+        (["phone", "helmet", "360"], ("phone",), {"helmet": "helmet", "360": "360", "phone": "phone"}),
+        (["helmet", "back", "phone"], ("phone",), {"helmet": "helmet", "back": "back", "phone": "phone"}),
+        (["360"], (), {"360": "360"})])
+    def test_roles_in_pattern_order(self, cams, phones, roles):
+        from cameras import film_roles
+        got = film_roles(cams, set(phones))
+        assert got == roles and list(dict.fromkeys(got.values())) == list(dict.fromkeys(roles.values()))
+
+
+class TestRename360:
+    """Clips of the 360 camera from before they had names of their own."""
+    OLD = "VID_1_00_004"
+
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        import json
+        import os
+        import numpy as np
+        import frame_store
+        import insta360_scan as i
+        auto = tmp_path / "_autoframe"
+        for d in ("autocut", "frames", "trimmed", "insta360/done", tmp_path / "360"):
+            (auto / d).mkdir(parents=True)
+        (tmp_path / "360" / f"{self.OLD}.insv").touch()
+        own, other = [f"{self.OLD}-clip-00{k}" for k in (1, 2)], f"{self.OLD}-clip-003"
+        for n, s in enumerate([*own, other]):
+            (auto / "autocut" / f"{s}.mp4").write_bytes(b"x" * (n + 1))
+            os.utime(auto / "autocut" / f"{s}.mp4", (1000 + n, 1000 + n))
+            (auto / "frames" / f"{s}_f0.jpg").write_text("back")
+        entry = lambda n: {"mtime": 1000.0 + n, "size": n + 1}
+        for s in own:
+            (auto / "frames" / f"{s}.jpg").write_text("360")
+        (auto / "motion_cache.json").write_text(json.dumps({s: entry(n) for n, s in enumerate([*own, other])}))
+        (auto / "frame_scores.json").write_text(json.dumps(
+            {"key": "k", "clips": {own[0]: entry(0), own[1]: entry(7), other: entry(2)}}))   # own[1]: of the back clip
+        frame_store.save(auto, {s: np.ones((2, 4)) * n for n, s in enumerate([*own, other])}, "m|w")
+        (auto / "duration_cache.json").write_text(json.dumps({own[0]: 6.0, f"{own[0]}.mp4": 12.0}))
+        (auto / "scene_scores_allcam.csv").write_text(
+            f"scene,score,offset_sec\n{own[0]},0.5,100.0\n{own[1]},0.4,200.0\n{other},0.3,300.0\n")
+        (auto / "camera_sources.csv").write_text(f"source,camera\n{self.OLD},back\n")
+        (auto / "manual_overrides.json").write_text(json.dumps({own[0]: "ban", other: "include"}))
+        (auto / "insta360" / "done" / f"{self.OLD}.abc").touch()
+        i.save_manifest(auto, [{"scene": s, "score": 1, "offset_sec": 100.0 * (n + 1)} for n, s in enumerate(own)],
+                        [self.OLD], {s: 6.0 for s in own})
+        monkeypatch.setattr(i, "creation_epoch", lambda f: 5000.0)
+        monkeypatch.setattr(i, "_is_360_clip", lambda clip, *_: "clip-003" not in clip.name and clip.exists())
+        self.i, self.work, self.auto = i, tmp_path, auto
+        return tmp_path
+
+    def state(self):
+        import frame_store
+        files = {str(f.relative_to(self.auto)): f.read_bytes() for f in sorted(self.auto.rglob("*"))
+                 if f.is_file() and f.suffix != ".npz"}
+        return files, {k: v.tolist() for k, v in frame_store.load(self.auto).items()}
+
+    def test_everything_moves_and_the_other_camera_keeps_its_own(self, project):
+        import json
+        log = self.i.rename_old_clips(project)
+        assert "2 clip(s) renamed" in log[0] and len(log) == 1
+        new = [f"{self.OLD}-360-clip-00{k}" for k in (1, 2)]
+        other = f"{self.OLD}-clip-003"
+        read = lambda n: json.loads((self.auto / n).read_text())
+        assert sorted(f.stem for f in (self.auto / "autocut").iterdir()) == sorted([*new, other])
+        assert (self.auto / "frames" / f"{new[0]}.jpg").read_text() == "360"
+        assert (self.auto / "frames" / f"{self.OLD}-clip-001_f0.jpg").read_text() == "back"
+        assert set(read("motion_cache.json")) == {*new, other}
+        # What was measured on the clip of the other camera stays with that name
+        assert set(read("frame_scores.json")["clips"]) == {new[0], f"{self.OLD}-clip-002", other}
+        assert read("duration_cache.json") == {f"{self.OLD}-clip-001.mp4": 12.0, new[0]: 6.0}
+        assert read("manual_overrides.json") == {new[0]: "ban", other: "include"}
+        rows = (self.auto / "scene_scores_allcam.csv").read_text().split()
+        assert [r.split(",")[0] for r in rows[1:]] == [*new, other]
+        assert set((self.auto / "camera_sources.csv").read_text().split()[1:]) == {
+            f"{self.OLD},back", f"{self.OLD}-360,360"}
+        assert self.i.protected_scenes(self.auto) == set(new)
+        assert [m.name for m in (self.auto / "insta360" / "done").iterdir()] == [f"{self.OLD}-360.abc"]
+        assert self.i.rename_old_clips(project) == []
+
+    def test_marks_of_the_job_follow(self, project):
+        import scene_marks
+        self.i.rename_old_clips(project)
+        old, other = f"{self.OLD}-clip-001", f"{self.OLD}-clip-003"
+        params = {"manual_overrides": {old: "ban", other: "include"},
+                  "manual_timeline": [{"scene": old, "clip_path": f"/a/{old}.mp4", "camera": "back",
+                                       "frame_path": f"/f/{old}_f0.jpg"}, {"scene": other, "camera": "back"}]}
+        scene_marks.rename_marks(params, self.auto)
+        new = f"{self.OLD}-360-clip-001"
+        assert params["manual_overrides"] == {new: "ban", other: "include"}
+        assert params["manual_timeline"] == [{"scene": new, "clip_path": f"/a/{new}.mp4", "camera": "360",
+                                              "frame_path": f"/f/{new}.jpg"}, {"scene": other, "camera": "back"}]
+        assert not (self.auto / scene_marks.RENAMED_FILE).exists()
+
+    def test_break_at_any_point_and_run_again(self, project, monkeypatch, tmp_path_factory):
+        import shutil
+        start = tmp_path_factory.mktemp("start") / "p"
+        shutil.copytree(project, start)
+        self.i.rename_old_clips(project)
+        done = self.state()
+        write = self.i._rewrite
+        for stop in range(30):
+            shutil.rmtree(project)
+            shutil.copytree(start, project)
+            left = [stop]
+
+            def breaks(path, text):
+                if not left[0]:
+                    raise KeyboardInterrupt
+                left[0] -= 1
+                write(path, text)
+            monkeypatch.setattr(self.i, "_rewrite", breaks)
+            try:
+                self.i.rename_old_clips(project)
+                broken = False
+            except KeyboardInterrupt:
+                broken = True
+            monkeypatch.setattr(self.i, "_rewrite", write)
+            self.i.rename_old_clips(project)
+            assert self.state() == done, stop
+            if not broken:
+                break
+        assert stop > 5
+
+    def test_clip_overwritten_by_another_camera_is_made_again(self, project, monkeypatch):
+        monkeypatch.setattr(self.i, "_is_360_clip", lambda clip, *_: "clip-001" in clip.name)
+        log = self.i.rename_old_clips(project)
+        assert "1 clip(s) renamed" in log[0] and "made again" in log[1]
+        assert (self.auto / "autocut" / f"{self.OLD}-clip-002.mp4").exists()
+        assert self.i.protected_scenes(self.auto) == {f"{self.OLD}-360-clip-001"}
 
 
 class TestDropStaleMarkers:
@@ -1656,6 +1898,161 @@ class TestPlanFilm:
         assert [c["scene"] for c in first] == [c["scene"] for c in self.plan(slots, clips, rounds=1500)]
 
 
+class TestPattern:
+    """A written pattern holds for every shot of a camera on the bike."""
+    slots, plan = TestPlanFilm.slots, TestPlanFilm.plan
+
+    @staticmethod
+    def day(n=120, b=("back", "360"), **kw):
+        import random
+        rnd = random.Random(5)
+        cams = ["helmet", *b]
+        return [_clip(f"c{i:03d}", cams[i % len(cams)], time=i * 300.0, q=rnd.random(),
+                      role="helmet" if i % len(cams) == 0 else "back", **kw) for i in range(n)]
+
+    def test_every_shot_and_both_second_cameras(self):
+        left = []
+        film = self.plan(self.slots(30), self.day(), cam_pattern=["helmet", "back"], departures=left)
+        assert [c["role"] for c in film] == ["helmet", "back"] * 15 and not left
+        assert {c["camera"] for c in film} == {"helmet", "back", "360"}
+
+    def test_stronger_than_the_limits(self):
+        film = self.plan(self.slots(24), self.day(), cam_pattern=["back", "back", "back", "helmet"],
+                         max_cam_run=1, uniform={"back"})
+        assert [c["role"] for c in film] == ["back", "back", "back", "helmet"] * 6
+
+    def test_goes_on_after_the_opening_and_photos(self):
+        clips = self.day() + [{**_clip(f"p{i}", None, time=5000.0 * i), "reserved": True} for i in range(3)]
+        slots = self.slots(24)
+        for i, k in {0: 0, 1: 120, 2: 1, 3: 3, 9: 121, 10: 122}.items():      # helmet, photo, back, helmet
+            slots[i]["fixed"], clips[k]["reserved"] = k, True
+        film = self.plan(slots, clips, n_open=4, cam_pattern=["helmet", "back"])
+        riding = [c["role"] for c in film if c["camera"]]
+        assert riding == (["helmet", "back"] * 11)[:len(riding)] and len(riding) == 21
+
+    @pytest.mark.parametrize("chronology", [True, False])
+    def test_departs_only_when_the_camera_has_nothing(self, chronology):
+        # back ran in the first third of the day only
+        clips = [c for c in self.day(240) if c["role"] == "helmet" or c["time"] < 240 * 100]
+        left = []
+        film = self.plan(self.slots(30), clips, cam_pattern=["helmet", "back"], chronology=chronology, departures=left)
+        wrong = [i for i, c in enumerate(film) if c["role"] != ("helmet", "back")[i % 2]]
+        assert [d["slot"] for d in left] == wrong
+        if chronology:
+            assert wrong and all(film[i]["time"] >= 240 * 100 - 1800 for i in wrong)
+            assert all(d["want"] == "back" and "no clip around that time" in d["why"] for d in left)
+        else:
+            assert not wrong
+
+    def test_starred_shot_takes_a_slot_of_its_camera(self):
+        clips = self.day()
+        worst = {c["scene"] for c in sorted(clips, key=lambda c: c["q"][0])[:6]}
+        left = []
+        film = self.plan(self.slots(24), clips, included=worst, cam_pattern=["helmet", "back"], departures=left)
+        assert worst <= {c["scene"] for c in film} and not left
+        only = {c["scene"] for c in clips if c["role"] == "back"}
+        film = self.plan(self.slots(4), [c for c in clips if c["scene"] in only or c["role"] == "helmet"],
+                         included=set(sorted(only)[:3]), cam_pattern=["helmet", "back"], departures=left)
+        assert len(left) == 1 and "starred" in left[0]["why"]
+
+    def test_opening_keeps_it_with_the_best_views(self):
+        import edit_plan
+        clips = [_clip(f"{cam}{i}", cam, time=i * 1800.0 + d, role=role, aes=4 + 0.01 * i + (role == "helmet"))
+                 for i in range(20) for cam, role, d in (("helmet", "helmet", 0), ("back", "back", 60), ("360", "back", 90))]
+        clips[4]["aes_t"][:] = 9.0                       # the best of all: back
+        got = edit_plan.choose_opening([4.0] * 4, clips, [], set(), set(), 0.4, ["helmet", "back"])
+        assert [o["cam"] for o in got] == ["helmet", "back"] * 2
+        assert "back1" in {o["clip"]["scene"] for o in got}
+        assert min(o["value"] for o in got[::2]) > 5.1
+        photo = {"name": "a.jpg", "path": "/a.jpg", "time": 9e6, "aes": 9.5, "upright": False}
+        got = edit_plan.choose_opening([4.0] * 4, clips, [photo], set(), set(), 0.4, ["helmet", "back"])
+        assert sum("photo" in o for o in got) == 1
+        assert [o["cam"] for o in got if o["cam"]] == ["helmet", "back", "helmet"]
+
+    def test_empty_pattern_counts_back_and_360_as_one(self):
+        film = self.plan(self.slots(24), self.day(), max_cam_run=2)
+        roles = [c["role"] for c in film]
+        assert all(len(set(roles[i:i + 3])) > 1 for i in range(22))
+
+
+class TestWithoutChronology:
+    slots, plan = TestPlanFilm.slots, TestPlanFilm.plan
+
+    def test_the_best_of_the_whole_day_goes_to_the_loudest_and_last(self):
+        clips = TestPattern.day(200)
+        for i, c in enumerate(clips):
+            c["q"][:] = 0.3 + 0.0001 * i
+        best = [3, 10, 24, 40, 51, 61]                  # all in the first third of the day
+        for k in best:
+            clips[k]["q"][:] = 1.0
+        slots = self.slots(18, ["mid"] * 6 + ["loud"] * 3 + ["mid"] * 9)
+        film = self.plan(slots, clips, chronology=False)
+        assert len({c["scene"] for c in film[6:9] + film[-3:]} & {clips[k]["scene"] for k in best}) >= 5
+        times = [c["time"] for c in film]
+        assert sum(b < a for a, b in zip(times, times[1:])) > 3
+
+    def test_the_other_rules_hold(self):
+        import numpy as np
+        clips = [_clip(f"{cam}{i}", cam, time=i * 600.0 + d, q=1.0 if i < 8 else 0.4, spot=i % 15)
+                 for i in range(60) for cam, d in (("helmet", 0.0), ("back", 5.0))]
+        same = np.array([[a is not b and a["spot"] == b["spot"] for b in clips] for a in clips])
+        slots = self.slots(18, dur=5.0)
+        film = self.plan(slots, clips, chronology=False, same=same)
+        times = sorted(c["time"] for c in film)
+        assert min(b - a for a, b in zip(times, times[1:])) >= 15
+        at = {}
+        for s, c in zip(slots, film):
+            at.setdefault(c["spot"], []).append(s["start"])
+        assert all(len(v) <= 2 for v in at.values())
+        assert all(v[1] - v[0] >= 60 for v in at.values() if len(v) == 2)
+
+    def test_photos_go_where_the_music_is_calm(self, tmp_path, monkeypatch, capsys):
+        import json
+        t0 = 1.79e9
+        photos = [(f"p{i}.jpg", t0 + 9.5 * 3600 + i * 3000) for i in range(4)]      # all late
+        film = TestPlaces.film
+        for on in (True, False):
+            d = tmp_path / str(on)
+            d.mkdir()
+            run = type("T", (), {})()
+            film(run, d, monkeypatch, ["helmet", "back"], photos)
+            cfg = d / "config.ini"
+            cfg.write_text(cfg.read_text().replace("[music_driven]", f"[music_driven]\nchronology = {str(on).lower()}"))
+            capsys.readouterr()
+            seq = run.p.run()
+            _check_film(seq)
+            out = capsys.readouterr().out
+            assert ("Chronology: on" if on else "Chronology: off") in out
+            assert json.loads((d / "_autoframe" / "preview_sequence.json").read_text())["chronology"] is on
+            at = [s["music_start"] / seq[-1]["music_start"] for s in seq if s.get("type") == "photo"]
+            assert len(at) == 4 and (min(at) > 0.55 if on else min(at) < 0.4)
+
+
+class TestTwins:
+    """Photos and phone clips of one moment."""
+
+    @staticmethod
+    def shot(name, time, view, pretty, keep=False):
+        import numpy as np
+        v = np.array(view, float)
+        return {"name": name, "time": time, "view": v / np.linalg.norm(v), "look": None, "pretty": pretty, "keep": keep}
+
+    def left(self, *shots):
+        import edit_plan
+        return [(a["name"], b["name"]) for a, b in edit_plan.drop_twins(list(shots))]
+
+    def test_only_the_prettier_of_two_alike(self):
+        a, b = self.shot("a", 0.0, [1, 0], 5.0), self.shot("b", 60.0, [1, 0.1], 6.0)
+        assert self.left(a, b) == [("a", "b")]
+        assert self.left(a, self.shot("lake", 60.0, [0, 1], 6.0)) == []       # something else: both
+        assert self.left(a, self.shot("b", 7200.0, [1, 0], 6.0)) == []        # another moment
+
+    def test_starred_and_the_opening_stay(self):
+        a = self.shot("a", 0.0, [1, 0], 5.0, keep=True)
+        assert self.left(a, self.shot("b", 60.0, [1, 0], 6.0)) == [("b", "a")]
+        assert self.left(a, self.shot("b", 60.0, [1, 0], 6.0, keep=True)) == []
+
+
 class TestOpening:
     """The first shots: the most beautiful ones of all sources."""
 
@@ -2115,6 +2512,42 @@ class TestRecordingTimes:
         got = self.run(monkeypatch, tmp_path, {"helmet": helmet, "back": back}, gps)
         assert all(abs(got[f"b{i}"] - got[f"h{i}"]) < 3 for i in range(8))
         assert "8 of 8" in self.log[-1]
+
+    def project(self, tmp_path, cameras):
+        (tmp_path / "config.ini").write_text(f"[job]\ncameras = {cameras}\n")
+
+    def test_no_gps_at_all_the_first_camera_is_the_reference(self, monkeypatch, tmp_path):
+        helmet, back, _ = self.rides(10800, n=5)
+        self.project(tmp_path, "helmet, back")
+        got = self.run(monkeypatch, tmp_path, {"back": back, "helmet": helmet, "old": back[:0]}, {})
+        assert all(got[f"h{i}"] == helmet[i][1] and abs(got[f"b{i}"] - got[f"h{i}"]) < 3 for i in range(5))
+        assert "back corrected by" in self.log[-1] and "helmet, the reference" in self.log[-1]
+
+    def test_no_gps_and_no_clear_match(self, monkeypatch, tmp_path):
+        helmet, _, _ = self.rides(0)
+        _, other, _ = self.rides(0, seed=9)
+        self.project(tmp_path, "helmet, back")
+        got = self.run(monkeypatch, tmp_path, {"helmet": helmet, "back": other}, {})
+        assert all(got[n] == t for n, t, _ in helmet + other)
+        assert "back has no GPS and no clear match with helmet" in self.log[-1]
+
+    def test_two_starts_are_not_a_match(self):
+        from gps_index import clock_error
+        assert clock_error([100.0, 5000.0], [0.0, 4900.0]) is None
+        assert clock_error([100.0, 5000.0, 9100.0], [0.0, 4900.0, 9000.0]) == (100.0, 3)
+
+    def test_chapters_of_one_recording_count_once(self):
+        from gps_index import _begun
+        assert _begun([(1800.0, 1800.0), (0.0, 1800.0), (3601.0, 60.0), (9000.0, 5.0)]) == [0.0, 9000.0]
+
+    def test_360_follows_the_offset_set_for_back(self, monkeypatch, tmp_path):
+        """Same clock as back; helmet was started at other times, so only back can tell."""
+        helmet, _, _ = self.rides(0, seed=9)
+        _, back, _ = self.rides(10800)
+        self.project(tmp_path, "helmet, back")
+        got = self.run(monkeypatch, tmp_path, {
+            "helmet": helmet, "back": back, "360": [(f"s{n[1:]}", t, d) for n, t, d in back]}, {}, {"back": -10800.0})
+        assert all(got[f"s{i}"] == pytest.approx(got[f"b{i}"], abs=1) for i in range(8))
 
     def test_unclear_match_is_only_logged(self, monkeypatch, tmp_path):
         helmet, _, gps = self.rides(0)
