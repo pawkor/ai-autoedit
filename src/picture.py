@@ -253,8 +253,8 @@ def look_vf(look: dict | None) -> str:
 # Ends every chain; made of parts described differently, a film would show some of
 # them too dark or too pale: players go by the description of the first one.
 STANDARD = "format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-_TO_STANDARD = "out_color_matrix=bt709:out_range=tv"
-_BACK_TO_YUV = f"scale={_TO_STANDARD},{STANDARD}"
+TO_STANDARD = "out_color_matrix=bt709:out_range=tv"
+_BACK_TO_YUV = f"scale={TO_STANDARD},{STANDARD}"
 
 
 # ── The frame ─────────────────────────────────────────────────────────────────
@@ -298,7 +298,7 @@ def shot_vf(path: str, width: int, height: int, look: dict | None = None, crop: 
     tag: makes the inner labels unique when several chains share a filter graph.
     """
     w, h, colours = picture_info(path)
-    out = _TO_STANDARD
+    out = TO_STANDARD
     if colours.startswith("unknown") and h >= 720:
         out += ":in_color_matrix=bt709"          # ffmpeg would assume BT.601
     first = "".join(p + "," for p in (sdr_vf(path), look_vf(look)) if p)

@@ -7,10 +7,10 @@ Pipeline (per project with a 360/ subdir of Insta360 X-series recordings):
   B. select   per file: top windows (score peaks, min time gap), best yaw
   C. stitch   MediaSDKTest: ONE invocation per VID _00_/_10_ pair exporting
               the frames of ALL selected windows as jpg (FlowState,
-              optflow, 3840x1920). The SDK seeks — cost
+              optflow). The SDK seeks — cost
               scales with window count, not file length.
   D. assemble per window: the picked direction found again in the stitched
-              frames (heading_shift), tracking, flat view → 1920x1080 NVENC clip
+              frames (heading_shift), tracking, flat view → NVENC clip 
               + AAC audio from the source .insv; creation_time metadata
               = source start + window offset.
   E. merge    scene_scores_allcam.csv, camera_sources.csv (camera="360"),
@@ -25,7 +25,9 @@ hash) and a done-marker per stitched window set — re-runs are incremental.
 
 Usage:
   python3 insta360_scan.py <work_dir> [--interval 2] [--yaws 8]
-      [--clip-dur 6] [--min-gap 30] [--per-file 8] [--out-size 1920x1080]
+      [--clip-dur 6] [--min-gap 30] [--per-file 8]
+      [--jobs 2] [--stitch-size 3840x1920] [--clip-size 1920x1080]
+  The last three default to [insta360] jobs, stitch_size, clip_size.
 """
 import argparse
 import configparser
@@ -43,11 +45,12 @@ import sys
 import tempfile
 import threading
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
 import frame_store
+import picture
 from cameras import CAMERA_360, SUFFIX_360, source_name
 from media_probe import (INSV_EXT, creation_epoch, motion_cache_fingerprint,
                          parse_creation_time)
@@ -57,11 +60,17 @@ from scene_marks import POSITIONS_FILE, RENAMED_FILE, rename_slots
 MODEL = "ViT-SO400M-16-SigLIP2-384"
 PRETRAINED = "webli"
 VIEW_W, VIEW_H = 480, 270
-H_FOV, V_FOV = 100, 62
+H_FOV = 100
+V_FOV = math.degrees(2 * math.atan(math.tan(math.radians(H_FOV / 2)) * VIEW_H / VIEW_W))   # square pixels
 LRV_ROLL = 90            # sideways bike mount; SDK output is gyro-levelled,
                          # the roll only matters for the cheap LRV scan
 LRV_EQUIRECT = f"v360=input=dfisheye:output=e:ih_fov=190:iv_fov=190:roll={LRV_ROLL}"
 STITCH_SIZE = "3840x1920"
+CLIP_SIZE = "1920x1080"
+# How a clip gets its view out of the stitched picture. A change here makes every
+# clip again: 1 = scan directions taken as they are and a picture 11% too tall,
+# 2 = directions through heading_shift(), true proportions.
+VIEW = 2
 BATCH = 64
 EXTRA_NEG = [
     "close-up of a motorcycle helmet blocking most of the view",
@@ -90,8 +99,12 @@ _FORCE_CPU_ACCEL = threading.Event()   # set after the first auto→cpu fallback
 import hf_policy
 
 
+_recording = threading.local()    # .stem: which one the lines of this thread are about
+
+
 def log(msg: str) -> None:
-    print(msg, flush=True)
+    stem = getattr(_recording, "stem", "")
+    print("\n".join(f"[{stem}] {ln}" for ln in msg.strip().splitlines()) if stem else msg, flush=True)
 
 
 # ── config ───────────────────────────────────────────────────────────────────
@@ -100,6 +113,26 @@ def load_cfg(work_dir: Path) -> configparser.ConfigParser:
     cp = configparser.ConfigParser()
     cp.read([REPO_ROOT / "config.ini", work_dir / "config.ini"])
     return cp
+
+
+def settings(cp: configparser.ConfigParser) -> dict:
+    """[insta360] jobs, stitch_size, clip_size, forward_yaw_deg (None = measured)."""
+    def size(key: str, default: str, ratio: float) -> str:
+        text = cp.get("insta360", key, fallback="").strip().lower() or default
+        m = re.fullmatch(r"(\d{3,5})x(\d{3,5})", text)
+        if not m or int(m[1]) % 2 or int(m[2]) % 2 or abs(int(m[1]) / int(m[2]) - ratio) > 0.01:
+            raise ValueError(f"[insta360] {key} = {text}: expected a size like {default}")
+        return text
+    jobs = cp.get("insta360", "jobs", fallback="").strip() or "2"
+    if not jobs.isdigit() or not 1 <= int(jobs) <= 8:
+        raise ValueError(f"[insta360] jobs = {jobs}: expected a number from 1 to 8")
+    ahead = cp.get("insta360", "forward_yaw_deg", fallback="").strip().lower()
+    try:
+        forward = None if ahead in ("", "auto") else float(ahead) % 360
+    except ValueError:
+        raise ValueError(f"[insta360] forward_yaw_deg = {ahead}: expected degrees or auto") from None
+    return {"jobs": int(jobs), "forward": forward, "stitch_size": size("stitch_size", STITCH_SIZE, 2),
+            "clip_size": size("clip_size", CLIP_SIZE, 16 / 9)}
 
 
 def sdk_binary(cp: configparser.ConfigParser) -> Path | None:
@@ -231,6 +264,35 @@ def scan_lrv(lrv: Path, cache: Path, interval: float, wanted: list[int],
     return [row for y in wanted for row in views[y]]
 
 
+def forward_yaws(given: float | None, pairs: list[dict], cache: Path,
+                 ffmpeg: str, ffprobe: str) -> list[tuple[float, str]]:
+    """
+    (raw yaw of "ahead", where it comes from) of every recording. The camera gets turned
+    on its mount between recordings, so it is measured in each of them; one that hardly
+    moves takes it from the nearest other. given: the setting of the project, wins.
+    """
+    if given is not None:
+        return [(given, "set in the project")] * len(pairs)
+    import travel_direction
+    known = _read_json(cache, {})
+    new = [p["lrv"] for p in pairs if p["lrv"] and p["lrv"].stem not in known]
+    if new:
+        log(f"  measuring the direction ahead in {len(new)} recording(s) …")
+    for lrv in new:
+        known[lrv.stem] = travel_direction.ahead(ffmpeg, lrv, LRV_EQUIRECT, probe_fps_dur_ct(ffprobe, lrv)[1])
+    if new:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _rewrite(cache, json.dumps(known, indent=1))
+    found = [known.get(p["lrv"].stem) if p["lrv"] else None for p in pairs]
+    measured = [i for i, yaw in enumerate(found) if yaw is not None]
+    if not measured:
+        log("  ! The direction ahead could not be measured, 0 is assumed: check the clips, "
+            "or set it in the project")
+        return [(0.0, "not measured")] * len(pairs)
+    nearest = [min(measured, key=lambda m: (abs(m - i), m > i)) for i in range(len(pairs))]
+    return [(found[m], "measured" if m == i else f"as in {pairs[m]['stem']}") for i, m in enumerate(nearest)]
+
+
 def make_scorer(pos: list[str], neg: list[str], neg_w: float):
     import torch
     import open_clip
@@ -276,31 +338,13 @@ def make_scorer(pos: list[str], neg: list[str], neg_w: float):
 
 # ── phase B: select ──────────────────────────────────────────────────────────
 
-# 360's value over the helmet/handlebar cams is precisely the angles they
-# CAN'T cover. User policy (2026-10-01): don't just discount forward
-# (direction of travel) — ignore it exactly like the helmet cam already
-# does. Hard-exclude the whole front hemisphere, keep only right/left/back.
-# Replaces an earlier soft multiplicative tie-break (FORWARD_BIAS) that
-# could still let a high-scoring forward shot win; that tie-break is moot
-# now anyway since every surviving yaw after this filter is already ≥90°
-# from forward.
-#
-# Raw yaw=0 is the camera BODY's own reference axis (the dual-fisheye
-# seam), fixed by the hardware — it only happens to equal "forward" if the
-# camera was physically mounted with that axis pointed along the direction
-# of travel. A different mount angle needs a calibration offset, same idea
-# as the existing LRV_ROLL constant for a sideways-mounted roll — except
-# yaw varies per rig/trip, so it's a config value, not a constant:
-# [insta360] forward_yaw_deg in config.ini (see load_cfg/main — read once
-# per run, same layered global→project override as auto_scan). One-time
-# calibration per physical mount, not per file/clip.
+# The front half of the sphere is never used: the helmet camera has it (user policy,
+# 2026-10-01). Where "ahead" is depends on how the camera sits, see forward_yaws().
 FORWARD_EXCLUDE_HALF_DEG = 90.0
 
 
 def _is_forward(yaw: float, forward_yaw: float = 0.0) -> bool:
-    """True if yaw is within FORWARD_EXCLUDE_HALF_DEG of the forward
-    reference (forward_yaw — the raw yaw value that is dead-ahead for
-    THIS camera's physical mount, default 0°)."""
+    """True if yaw lies within FORWARD_EXCLUDE_HALF_DEG of the way ahead (both raw)."""
     d = abs(((float(yaw) - forward_yaw + 180) % 360) - 180)  # signed distance, in [0,180]
     return d < FORWARD_EXCLUDE_HALF_DEG
 
@@ -346,7 +390,9 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
         idx_map[wi] = idxs
         all_idx += idxs
     out_dir.mkdir(parents=True, exist_ok=True)
-    _budget = int(120 * len(windows) + 600)
+    # A window takes 75-130 s, more with a larger picture and other recordings beside it
+    w, h = map(int, stitch_size.split("x"))
+    _budget = int(600 + 240 * len(windows) * max(1.0, w * h / (3840 * 1920)))
     _logf = out_dir / "sdk.log"   # inside the per-invocation dir
     # Rendering accel: try auto first; broken GPU paths either segfault or
     # render black frames — the SDK's documented remedy is
@@ -375,7 +421,7 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
                 r = subprocess.run(cmd, stdout=_lf, stderr=subprocess.STDOUT,
                                    text=True, timeout=_budget)
         except subprocess.TimeoutExpired:
-            log(f"  ! stitch of {pair['stem']} timed out (> {_budget}s)")
+            log(f"  ! stitch timed out (> {_budget}s)")
             return None
         try:
             with open(_logf, errors="replace") as _lf:
@@ -410,7 +456,7 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
             except Exception:
                 _black = False
         if _black:
-            log(f"  ! stitch of {pair['stem']} produced black frames "
+            log(f"  ! stitch produced black frames "
                 f"(accel={_accel}) — broken GPU render path")
         if (r.returncode == 0 and produced >= len(all_idx) * 0.98
                 and not _err_line and not _black):
@@ -418,10 +464,10 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
                 log("    (image processing on CPU — no usable GPU render here)")
                 _FORCE_CPU_ACCEL.set()
             if "flowstate: ON" not in out:
-                log(f"  ! warning: FlowState not confirmed for {pair['stem']} "
-                    f"(gyro missing?) — horizon may roll")
+                log("  ! warning: FlowState not confirmed "
+                    "(gyro missing?) — horizon may roll")
             return idx_map
-        log(f"  ! stitch of {pair['stem']} incomplete (accel={_accel}, "
+        log(f"  ! stitch incomplete (accel={_accel}, "
             f"rc={r.returncode}): {produced}/{len(all_idx)} frames; "
             f"tail: {out[-300:]}")
         for _p in out_dir.glob("*.jpg"):
@@ -684,7 +730,8 @@ def assemble_clip(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
            "-framerate", f"{fps:.6f}", "-i", "-",
            "-ss", f"{ts:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
            "-map", "0:v", "-map", "1:a?",
-           "-c:v", "h264_nvenc", "-preset", "p5", "-b:v", "16M",
+           "-vf", f"scale={picture.TO_STANDARD},{picture.STANDARD}",
+           "-c:v", "h264_nvenc", "-preset", "p5", "-b:v", f"{out_w * out_h / 130_000:.0f}M",
            "-c:a", "aac", "-b:a", "128k", "-shortest",
            *meta, str(out)]
     # stderr to a FILE: an undrained pipe can fill while we write stdin and
@@ -784,7 +831,7 @@ def save_manifest(auto_dir: Path, rows: list[dict], cam_sources: list[str],
     p.write_text(json.dumps({
         "rows": list(by_scene.values()),
         "cam_sources": sorted(set(old.get("cam_sources", []) + cam_sources)),
-        "durations": {**old.get("durations", {}), **durations},
+        "durations": {k: v for k, v in {**old.get("durations", {}), **durations}.items() if k in by_scene},
     }, indent=1))
 
 
@@ -996,7 +1043,6 @@ def _write_motion_cache(auto_dir: Path, scenes: list[str], durations: dict,
     See CLAUDE.md "Wada music-driven"."""
     from media_probe import (motion_profile, motion_cache_fingerprint,
                              load_motion_cache, motion_cache_lookup, save_motion_cache)
-    from concurrent.futures import as_completed
     autocut = auto_dir / "autocut"
     mc_path = auto_dir / "motion_cache.json"
     mcache = load_motion_cache(mc_path)
@@ -1039,7 +1085,9 @@ def merge_outputs(auto_dir: Path, new_rows: list[dict],
             rd = csv.DictReader(fh)
             cols = rd.fieldnames or cols
             new_scenes = {r["scene"] for r in new_rows}
-            existing = [r for r in rd if r.get("scene") not in new_scenes]
+            # The rows of a recording come as a whole: a new set may be shorter
+            existing = [r for r in rd if r.get("scene") not in new_scenes
+                        and source_of(r.get("scene") or "") not in cam_sources]
     with open(csv_path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -1087,34 +1135,36 @@ def main() -> int:
     ap.add_argument("--clip-dur", type=float, default=6.0)
     ap.add_argument("--min-gap", type=float, default=30.0)
     ap.add_argument("--per-file", type=int, default=8)
-    ap.add_argument("--out-size", default="1920x1080")
     ap.add_argument("--dir360", default="360",
                     help="subdir of work_dir with the .insv recordings")
     ap.add_argument("--no-track", dest="track", action="store_false",
                     default=True,
                     help="disable object-lock tracking (fixed yaw per clip)")
-    ap.add_argument("--jobs", type=int, default=1,
-                    help="parallel MediaSDK stitch jobs across files "
-                         "(measure RAM/VRAM before going above 1)")
-    ap.add_argument("--stitch-size", default=STITCH_SIZE,
-                    help="equirect stitch resolution WxH (3840x1920 default; "
-                         "4800x2400 / 5760x2880 for sharper reframes)")
+    ap.add_argument("--jobs", type=int, help="recordings stitched at once")
+    ap.add_argument("--stitch-size", help="size of the stitched 360 picture, WxH")
+    ap.add_argument("--clip-size", help="size of the clips, WxH")
     ap.add_argument("--stitch-type", default="optflow",
                     choices=["optflow", "dynamicstitch"],
                     help="SDK stitch algorithm (dynamicstitch = faster)")
     a = ap.parse_args()
-    if not re.fullmatch(r"\d{3,5}x\d{3,5}", a.stitch_size):
-        sys.exit(f"bad --stitch-size: {a.stitch_size}")
-    a.jobs = max(1, min(8, a.jobs))
     hf_policy.apply()   # before the lazy torch/open_clip imports
 
     work_dir = Path(a.work_dir).resolve()
     dir360 = work_dir / a.dir360
     if not dir360.is_dir():
         sys.exit(f"no {a.dir360}/ directory in {work_dir}")
-    out_w, out_h = (int(x) for x in a.out_size.lower().split("x"))
 
     cp = load_cfg(work_dir)
+    if not cp.has_section("insta360"):
+        cp.add_section("insta360")
+    for key in ("jobs", "stitch_size", "clip_size"):
+        if getattr(a, key) is not None:
+            cp.set("insta360", key, str(getattr(a, key)))
+    try:
+        vars(a).update(settings(cp))
+    except ValueError as e:
+        sys.exit(str(e))
+    out_w, out_h = map(int, a.clip_size.split("x"))
     sdk = sdk_binary(cp)
     if sdk is None:
         sys.exit("Insta360 MediaSDK not configured — set [paths] "
@@ -1158,11 +1208,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
             if _leftover.is_dir():
                 shutil.rmtree(_leftover, ignore_errors=True)
 
-    forward_yaw = cp.getfloat("insta360", "forward_yaw_deg", fallback=0.0) % 360
-    yaws = [y for i in range(a.yaws) if not _is_forward(y := round(i * 360 / a.yaws), forward_yaw)]
-    if forward_yaw:
-        log(f"  forward reference: raw yaw {forward_yaw:g}° "
-            f"([insta360] forward_yaw_deg)")
+    ahead = forward_yaws(a.forward, pairs, i360_dir / "forward.json", ffmpeg, ffprobe)
 
     # ── Pass 1: scan + select every pair (holds the CUDA model) ─────────────
     scorer = None
@@ -1173,9 +1219,12 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         if pair["lrv"] is None:
             log("  ! no LRV preview — skipped (scan needs the LRV)")
             continue
+        forward, origin = ahead[pi]
+        log(f"  ahead is at {forward:.0f}° of the camera ({origin})")
+        yaws = [y for i in range(a.yaws) if not _is_forward(y := round(i * 360 / a.yaws), forward)]
         fps, dur, ct = probe_fps_dur_ct(ffprobe, pair["vid00"])
         if dur < a.clip_dur:
-            log(f"  · too short ({dur:.1f}s) — skipped")
+            log(f"  · too short or damaged ({dur:.1f}s) — skipped")
             continue
 
         # A: scan (lazy model load — cache hits need no GPU)
@@ -1190,18 +1239,17 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 
         # B: select
         wins = select_windows(rows, dur, a.clip_dur, a.min_gap, a.per_file,
-                              forward_yaw)
+                              forward)
         if not wins:
             log("  · no windows selected")
             continue
         log(f"  windows: {len(wins)}  "
             + " ".join(f"{w['ts']:.0f}s/y{w['yaw']}" for w in wins))
-        wsig = hashlib.sha256(json.dumps(
-            [wins, a.clip_dur, a.out_size, a.track,
-             a.stitch_size, a.stitch_type], sort_keys=True).encode()
-        ).hexdigest()[:16]
-        plans.append({"pair": pair, "wins": wins, "fps": fps, "ct": ct,
-                      "wsig": wsig})
+        plans.append({"pair": pair, "wins": wins, "fps": fps, "ct": ct, "forward": forward,
+                      "made": {"windows": wins, "clip length": a.clip_dur, "clip size": a.clip_size,
+                               "stitch size": a.stitch_size, "stitch type": a.stitch_type,
+                               "tracking": a.track, "direction ahead": round(forward),
+                               "view": VIEW}})
 
     # Free the SigLIP model BEFORE stitching — it would otherwise hold VRAM
     # while the SDK (Vulkan) and NVENC need the same GPU.
@@ -1216,28 +1264,43 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         except Exception:
             pass
 
+    done_dir = i360_dir / "done"
+    todo: dict[str, list[int]] = {}
+    for p in plans:
+        why = why_again(done_dir, autocut, p)
+        if why:
+            todo.setdefault(why, []).append(len(p["wins"]))
+    for why, counts in todo.items():
+        log(f"  {sum(counts)} clip(s) of {len(counts)} recording(s) to make: {why}")
+
     # ── Pass 2: stitch + assemble (optionally N pairs in parallel) ──────────
     # NVENC sessions are the scarce resource (consumer GPUs allow ~5):
     # bound them separately from SDK job count.
     enc_sem = threading.Semaphore(2)
     ctx = {"a": a, "ffmpeg": ffmpeg, "sdk": sdk, "auto_dir": auto_dir,
            "autocut": autocut, "i360_dir": i360_dir, "enc_sem": enc_sem,
-           "out_w": out_w, "out_h": out_h, "forward_yaw": forward_yaw}
-    if a.jobs > 1 and len(plans) > 1:
-        log(f"Stitching {len(plans)} file(s) with {a.jobs} parallel job(s)")
-        with ThreadPoolExecutor(max_workers=a.jobs) as ex:
-            results = list(ex.map(lambda p: _process_pair(p, ctx), plans))
-    else:
-        results = [_process_pair(p, ctx) for p in plans]
+           "out_w": out_w, "out_h": out_h}
+    results, failed = [], []
+    log(f"[ 0/{len(plans)}] recordings ready, {a.jobs} at once")
+    with ThreadPoolExecutor(max_workers=a.jobs) as ex:
+        running = {ex.submit(_process_pair, p, ctx): p for p in plans}
+        for i, fut in enumerate(as_completed(running), 1):
+            results.append(fut.result())
+            if results[-1][3] is None:
+                failed.append(running[fut]["pair"]["stem"])
+            log(f"[{i:2d}/{len(plans)}] recordings ready"
+                + (f", {len(failed)} failed" if failed else ""))
+    if failed:
+        log(f"! Not all clips made, the next scan will try again: {', '.join(sorted(failed))}")
 
     new_rows: list[dict] = []
     cam_sources: list[str] = []
     durations: dict = {}
     n_clips = 0
-    for rows_r, stem_r, durs_r, n_r in results:
+    for rows_r, stem_r, durs_r, n_r in sorted(results, key=lambda x: x[1] or ""):
         new_rows += rows_r
         durations.update(durs_r)
-        n_clips += n_r
+        n_clips += n_r or 0
         if stem_r:
             cam_sources.append(stem_r)
 
@@ -1254,15 +1317,37 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 def _process_pair(plan: dict, ctx: dict):
     """Phases C+D for one pair (thread-safe: writes only its own stitch dir,
     marker and clip files; shared CSV/manifest merging stays in main).
-    Returns (rows, source_stem_or_None, durations, n_new_clips).
+    Returns (rows, source_stem_or_None, durations, n_new_clips; None = some failed).
     Never raises: one worker's crash must not abort the whole ex.map — the
     other workers' clips would then miss the manifest and later be deleted
     by pipeline cleanup (audit TS#1)."""
+    _recording.stem = plan["pair"]["stem"]
     try:
         return _process_pair_inner(plan, ctx)
     except Exception as _e:
-        log(f"[{plan['pair']['stem']}] worker failed: {_e}")
-        return [], None, {}, 0
+        log(f"! failed: {_e}")
+        return [], None, {}, None
+    finally:
+        _recording.stem = ""
+
+
+def marker_of(done_dir: Path, plan: dict) -> Path:
+    sig = hashlib.sha256(json.dumps(plan["made"], sort_keys=True).encode()).hexdigest()[:16]
+    return done_dir / f"{plan['pair']['stem']}.{sig}"
+
+
+def why_again(done_dir: Path, autocut: Path, plan: dict) -> str:
+    """Why the clips of a recording have to be made, '' when they are ready."""
+    stem = plan["pair"]["stem"]
+    if marker_of(done_dir, plan).exists():
+        lost = [i for i in range(len(plan["wins"])) if not (autocut / f"{stem}-clip-{i + 1:03d}.mp4").exists()]
+        return "some of the files are gone" if lost else ""
+    for old in done_dir.glob(f"{stem}.*"):
+        made = _read_json(old, None)
+        if not made:                # the marker was an empty file then
+            return "made before the view direction and proportions were corrected"
+        return "changed: " + ", ".join(k for k in plan["made"] if made.get(k) != plan["made"][k])
+    return "new"
 
 
 def _drop_stale_markers(marker_dir: Path, stem: str, keep: Path) -> None:
@@ -1277,13 +1362,20 @@ def _drop_stale_markers(marker_dir: Path, stem: str, keep: Path) -> None:
             _old.unlink(missing_ok=True)
 
 
+def forget_clip(auto_dir: Path, scene: str) -> None:
+    """Remove a clip this scan made, with the pictures and cuts made of it."""
+    for old in (auto_dir / "autocut" / f"{scene}.mp4", auto_dir / "frames" / f"{scene}.jpg",
+                auto_dir / "frames_cc" / f"{scene}.jpg", *(auto_dir / "trimmed").glob(f"{scene}_*")):
+        old.unlink(missing_ok=True)
+
+
 def _process_pair_inner(plan: dict, ctx: dict):
     a, ffmpeg, sdk = ctx["a"], ctx["ffmpeg"], ctx["sdk"]
     auto_dir, autocut, i360_dir = ctx["auto_dir"], ctx["autocut"], ctx["i360_dir"]
     enc_sem, out_w, out_h = ctx["enc_sem"], ctx["out_w"], ctx["out_h"]
     pair, wins, fps, ct = plan["pair"], plan["wins"], plan["fps"], plan["ct"]
     stem = pair["stem"]
-    marker = i360_dir / "done" / f"{stem}.{plan['wsig']}"
+    marker = marker_of(i360_dir / "done", plan)
 
     rows: list[dict] = []
     durs: dict = {}
@@ -1293,7 +1385,7 @@ def _process_pair_inner(plan: dict, ctx: dict):
     if marker.exists():
         if all((autocut / f"{stem}-clip-{wi + 1:03d}.mp4").exists()
                for wi in range(len(wins))):
-            log(f"[{stem}] cached (clips already assembled)")
+            log("cached (clips already assembled)")
             _repaired = 0
             for wi, w in enumerate(wins):
                 scene = f"{stem}-clip-{wi + 1:03d}"
@@ -1310,9 +1402,8 @@ def _process_pair_inner(plan: dict, ctx: dict):
                 rows.append(_row(scene, w))
                 durs[scene] = a.clip_dur
             if _repaired:
-                log(f"[{stem}]   repaired {_repaired} missing thumbnail(s)")
+                log(f"repaired {_repaired} missing thumbnail(s)")
             return rows, stem, durs, 0
-        log(f"[{stem}] cache marker present but clips missing — regenerating")
         marker.unlink(missing_ok=True)
 
     # Unique per invocation: overlapping scans of one project must not
@@ -1320,7 +1411,7 @@ def _process_pair_inner(plan: dict, ctx: dict):
     stitch_dir = i360_dir / "tmp" / f"{stem}.{os.getpid()}"
     if stitch_dir.exists():
         shutil.rmtree(stitch_dir)
-    log(f"[{stem}] stitching {len(wins)} window(s) via MediaSDK …")
+    log(f"stitching {len(wins)} window(s) via MediaSDK …")
     idx_map = stitch_windows(sdk, pair, wins, fps, a.clip_dur, stitch_dir,
                              a.stitch_size, a.stitch_type)
     if idx_map is None:
@@ -1328,7 +1419,7 @@ def _process_pair_inner(plan: dict, ctx: dict):
         # accurate. Invalidating it here (rather than only below) would
         # punish a transient stitch failure for no reason.
         shutil.rmtree(stitch_dir, ignore_errors=True)
-        return [], None, {}, 0
+        return [], None, {}, None
 
     # From here on we're about to overwrite autocut/{stem}-clip-NNN.mp4.
     _drop_stale_markers(marker.parent, stem, marker)
@@ -1340,33 +1431,40 @@ def _process_pair_inner(plan: dict, ctx: dict):
         idxs = idx_map[wi]
         shift = heading_shift(ffmpeg, pair["lrv"], stitch_dir, idxs, fps)
         if shift is None:
-            log(f"[{stem}] ! clip {wi + 1}: its direction could not be checked against the preview")
+            log(f"! clip {wi + 1}: its direction could not be checked against the preview")
             shift = [0.0] * len(idxs)
         yaw0 = w["yaw"] + shift[len(idxs) // 2]
-        behind = behind_bike(yaw0, ctx["forward_yaw"], shift)
+        behind = behind_bike(yaw0, plan["forward"], shift)
         path = track_window(stitch_dir, idxs, fps, yaw0, behind) if a.track else None
         how = "tracked" if path else "fixed view"
         path = path or [(off_the_front(yaw0, b), 0.0) for b in behind]
+        fresh = stitch_dir / clip.name
         with enc_sem:
-            made = assemble_clip(ffmpeg, stitch_dir, idxs, fps, path, clip,
+            made = assemble_clip(ffmpeg, stitch_dir, idxs, fps, path, fresh,
                                  pair["vid00"], w["ts"], a.clip_dur, ct, out_w, out_h)
         if made:
+            forget_clip(auto_dir, scene)
+            fresh.replace(clip)
             first, last = ((path[k][0] - shift[k]) % 360 for k in (0, -1))
-            log(f"[{stem}] clip {wi + 1}: {how} (yaw {first:.0f}→{last:.0f}°, "
+            log(f"clip {wi + 1}: {how} (yaw {first:.0f}→{last:.0f}°, "
                 f"pitch {path[0][1]:+.0f}→{path[-1][1]:+.0f}°)")
             extract_pool_frame(ffmpeg, clip, auto_dir / "frames", scene)
             rows.append(_row(scene, w))
             durs[scene] = a.clip_dur
             ok += 1
     shutil.rmtree(stitch_dir, ignore_errors=True)
+    # What is left of an earlier, longer set
+    for old in autocut.glob(f"{stem}-clip-*.mp4"):
+        if old.stem not in durs:
+            forget_clip(auto_dir, old.stem)
     # All-or-nothing: a partial window set must NOT be marked done, or the
     # cache would forever hide the failed clips. Older markers for this stem
     # were already dropped upfront, before any clip file was touched (see
     # above) — nothing more to clean up here, just record this attempt.
     if ok == len(wins):
-        marker.touch()
-    log(f"[{stem}] clips: {ok}/{len(wins)}")
-    return rows, (stem if ok else None), durs, ok
+        _rewrite(marker, json.dumps(plan["made"]))
+    log(f"clips: {ok}/{len(wins)}")
+    return rows, (stem if ok else None), durs, ok if ok == len(wins) else None
 
 
 def acquire_lock(auto_dir: Path):

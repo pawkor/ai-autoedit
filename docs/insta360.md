@@ -24,6 +24,26 @@ land in the project pool as camera `"360"` — no manual keyframing.
 insta360_mediasdk = insta360-sdk/opt-extract/opt/MediaSDK-3.1.5-linux/bin/MediaSDKTest
 ```
 
+```ini
+[insta360]
+jobs = 2
+stitch_size = 3840x1920
+clip_size = 1920x1080
+forward_yaw_deg = auto
+auto_scan = true
+```
+
+| Key | Meaning |
+|-----|---------|
+| `jobs` | Recordings stitched at once (1-8). |
+| `stitch_size` | Size of the stitched panorama, 2:1. |
+| `clip_size` | Size of the clips cut out of it, 16:9. |
+| `forward_yaw_deg` | Where the road ahead is, `auto` or degrees, see below. |
+| `auto_scan` | Scan the 360 recordings during Analyze. |
+
+They hold for Analyze and for **Scan 360** alike, and a project can have its own values
+in its `config.ini`.
+
 Relative paths resolve against the repo root (which is `/app` inside the
 container — the compose file bind-mounts `./insta360-sdk` read-only, and the
 image ships the SDK's runtime libraries). Rebuild the image + `docker compose
@@ -50,24 +70,25 @@ run it manually:
 
 ```
 python3 src/insta360_scan.py <work_dir> \
-    [--interval 2] [--yaws 8] [--clip-dur 6] [--min-gap 30] [--per-file 8]
+    [--interval 2] [--yaws 8] [--clip-dur 6] [--min-gap 30] [--per-file 8] \
+    [--jobs 2] [--stitch-size 3840x1920] [--clip-size 1920x1080]
 ```
 
 ## How it works
 
 1. **Scan** — the low-res LRV is decoded on the GPU (or the CPU) and projected to equirect (ffmpeg `v360`) and
-   the views out of 8 directions that do not look ahead (5 of them) are
+   the views out of 8 directions that do not look ahead (4 or 5 of them) are
    CLIP-scored every 2 s with your `[clip_prompts]` plus anti-helmet
-   negatives. Cached per file (`_autoframe/insta360/raw/`); a change of
-   `forward_yaw_deg` only scores the directions that are missing.
+   negatives. Cached per file (`_autoframe/insta360/raw/`); another direction
+   ahead only scores the views that are missing.
 2. **Select** — top windows per file (score peaks, min gap), each with its
    winning yaw.
 3. **Stitch** — one `MediaSDKTest` call per pair exports the frames of all
    selected windows (the SDK seeks, so cost scales with window count, not
-   file length) at 3840×1920 with FlowState. The horizon
+   file length) in `stitch_size` with FlowState. The horizon
    stays level regardless of how the camera was mounted — orientation comes
    from the gyro.
-4. **Assemble** — each window becomes a 1920×1080 NVENC clip with audio from
+4. **Assemble** — each window becomes an NVENC clip of `clip_size` (BT.709, 4:2:0) with audio from
    the source `.insv` and `creation_time` metadata, so multicam sync and the
    chronological arc work exactly like for any other camera. By default an
    **object-lock tracker** (reproject–track–recenter, CSRT/MIL) follows the
@@ -81,6 +102,10 @@ python3 src/insta360_scan.py <work_dir> \
    or with OpenCV on the CPU when there is no CUDA.
 5. **Merge** — `scene_scores_allcam.csv`, `camera_sources.csv`
    (camera=`360`), `duration_cache.json` and a pool thumbnail per clip.
+
+Several recordings are worked on at once (`jobs`). Every line of the log about one of
+them starts with its name, and `[ 5/14] recordings ready` counts the finished ones. A
+recording that fails does not stop the others; the next scan tries it again.
 
 Re-runs are incremental: scan results and assembled window sets are cached;
 changing prompts or parameters invalidates exactly the affected phase.
@@ -96,44 +121,40 @@ changing prompts or parameters invalidates exactly the affected phase.
   the film it counts as the second camera (`b` in the camera pattern) together
   with `back`; without `back` it is the second camera itself (`film_roles()`).
 
-## Forward exclusion & mount calibration
+## Where "ahead" is
 
-The 360 camera's value is the angles the helmet/handlebar cams can't cover,
-so window selection **hard-excludes a 180° wedge centered on "forward"**
-(right/left/back only — see `FORWARD_EXCLUDE_HALF_DEG` in
-`src/insta360_scan.py`). Raw yaw=0 is the camera **body's** own reference
-axis (the dual-fisheye seam), not the direction of travel — it only lines up
-with "forward" if the camera happens to be mounted with that seam pointed
-along the bike's heading. A different mount angle needs a one-time
-calibration offset: `[insta360] forward_yaw_deg` in `config.ini` (global or
-per-project override, same as `auto_scan`).
+The value of the 360 camera is the views the helmet camera does not have, so the
+half of the sphere around the direction of travel is never used
+(`FORWARD_EXCLUDE_HALF_DEG`). Yaw 0 of the camera is an axis of its body, not the
+road, and the camera gets turned on its mount: in one trip (2025/04-Grecja) the road
+lies anywhere from 15° to 80°, and on four of ten days it moved by 25-40° after a stop.
 
-**To find the right value for a given mount:** dump one labeled frame per
-yaw direction from a representative LRV file and eyeball which one shows the
-road/handlebars ahead (same view the helmet cam already has):
+So with `forward_yaw_deg = auto` (the default) it is measured in **every recording**
+(`src/travel_direction.py`, about 3 s each): while riding, everything in the picture
+drifts away from the point the bike is heading for. Eight moments of the preview are
+looked at and at least half of them have to agree. A recording that hardly moves takes
+the direction of the nearest one. The results are kept in
+`_autoframe/insta360/forward.json` and shown in Project next to the 360 camera; the
+log of the scan names the direction and its origin for every recording.
 
-```bash
-ffmpeg -hide_banner -loglevel error -y -ss 30 -i path/to/clip.lrv \
-  -filter_complex "
-    [0:v]v360=input=dfisheye:output=e:ih_fov=190:iv_fov=190:roll=90,split=8[e0][e1][e2][e3][e4][e5][e6][e7];
-    [e0]v360=e:flat:h_fov=100:v_fov=62:yaw=0:w=960:h=540[v0];
-    [e1]v360=e:flat:h_fov=100:v_fov=62:yaw=45:w=960:h=540[v1];
-    [e2]v360=e:flat:h_fov=100:v_fov=62:yaw=90:w=960:h=540[v2];
-    [e3]v360=e:flat:h_fov=100:v_fov=62:yaw=135:w=960:h=540[v3];
-    [e4]v360=e:flat:h_fov=100:v_fov=62:yaw=180:w=960:h=540[v4];
-    [e5]v360=e:flat:h_fov=100:v_fov=62:yaw=-135:w=960:h=540[v5];
-    [e6]v360=e:flat:h_fov=100:v_fov=62:yaw=-90:w=960:h=540[v6];
-    [e7]v360=e:flat:h_fov=100:v_fov=62:yaw=-45:w=960:h=540[v7]" \
-  -map "[v0]" y000.jpg -map "[v1]" y045.jpg -map "[v2]" y090.jpg \
-  -map "[v3]" y135.jpg -map "[v4]" y180.jpg -map "[v5]" y225.jpg \
-  -map "[v6]" y270.jpg -map "[v7]" y315.jpg
+A number in **Project > 360 camera > Ahead at** (or `[insta360] forward_yaw_deg`)
+replaces the measurement for all recordings of the project. It is only needed when
+clips clearly look the wrong way.
+
+## Clips that are made again
+
+The marker of a finished recording (`_autoframe/insta360/done/`) holds everything its
+clips depend on: the windows, the length and size of the clips, the size of the
+stitched picture, the stitching method, tracking, the direction ahead and the way view
+directions are translated (`VIEW` in `src/insta360_scan.py`). When any of it
+changes, the next scan makes the clips again and the log says how many and why:
+
+```
+106 clip(s) of 14 recording(s) to make: made before the view direction and proportions were corrected
 ```
 
-Whichever `yNNN.jpg` shows dead-ahead is your `forward_yaw_deg` (the `roll=90`
-matches `LRV_ROLL` — only change it if your rig isn't the usual sideways bike
-mount). This is a **one-time calibration per physical mount** — it only
-needs redoing if the camera is remounted at a different rotation, not per
-ride.
+The old clips stay until the new ones are ready. Bans and stars move to the new clips
+by their place in the recording, like after any other scan.
 
 ## Licensing note
 

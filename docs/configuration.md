@@ -80,7 +80,17 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 | `taste_share` | `0.5` | Udział modelu gustu (okno Gust w Studio) w jakości klatki i w wyborze otwarcia. `0` = nigdy. Działa tylko, gdy model okazał się wyraźnie lepszy od obecnej oceny. |
 | `min_motion_score` | `5.0` | Klipy z mniejszym ruchem grają tylko, gdy nie ma nic innego. `0` = wyłączone. |
 | `cam_pattern` | *(puste)* | Kolejność kamer, np. `ababab`: `a` = kamera do przodu (helmet), `b` = kamera w bok i w tył (back razem z 360). Obowiązuje w każdym zwykłym ujęciu i w otwarciu; zdjęcia i telefon nie zużywają litery. Ważniejsze niż `max_consecutive_cam`. Odstępstwa z powodem są w logu Build Timeline. Puste = automatycznie. |
-| `chronology` | `true` | `true`: film idzie według godzin nagrania, zdjęcia i telefon o swojej porze dnia. `false`: godzina nie ma znaczenia, każde ujęcie wybierane jest z całego dnia pod muzykę. W Studio: Project > Render > Chronology. |
+| `chronology` | `false` | `true`: film idzie według godzin nagrania, zdjęcia i telefon o swojej porze dnia. `false`: godzina nie ma znaczenia, każde ujęcie wybierane jest z całego dnia pod muzykę. W Studio: Project > Render > Chronology. |
+
+### `[insta360]`
+
+| Klucz | Domyślnie | Opis |
+|-------|-----------|------|
+| `jobs` | `2` | Ile nagrań 360 sklejać naraz. |
+| `stitch_size` | `3840x1920` | Rozmiar sklejonej panoramy (2:1). Zmiana = wszystkie klipy 360 od nowa przy następnym skanie. |
+| `clip_size` | `1920x1080` | Rozmiar gotowych klipów 360 (16:9). Zmiana jak wyżej. |
+| `forward_yaw_deg` | `auto` | Gdzie kamera 360 widzi drogę przed motocyklem. `auto` = mierzone w każdym nagraniu; liczba = stały kąt. W Studio: Project, przy kamerze 360. |
+| `auto_scan` | `true` | Skan nagrań 360 w czasie Analyze. |
 
 ### `[color_correct]`
 
@@ -225,7 +235,17 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 | `taste_share` | `0.5` | Share of the taste model (Taste window in Studio) in the quality of a frame and in the choice of the opening. `0` = never. Only counts when the model proved clearly better than the present quality. |
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
 | `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
-| `chronology` | `true` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
+| `chronology` | `false` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
+
+### `[insta360]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `jobs` | `2` | 360 recordings stitched at once. |
+| `stitch_size` | `3840x1920` | Size of the stitched panorama (2:1). A change makes all 360 clips again at the next scan. |
+| `clip_size` | `1920x1080` | Size of the finished 360 clips (16:9). A change works the same way. |
+| `forward_yaw_deg` | `auto` | Where the 360 camera has the road ahead. `auto` = measured in every recording; a number = fixed angle. In Studio: Project, next to the 360 camera. |
+| `auto_scan` | `true` | Scan the 360 recordings during Analyze. |
 
 ### `[color_correct]`
 
