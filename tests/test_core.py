@@ -302,8 +302,30 @@ class TestThreeViews:
     def test_rider_behind_the_camera_is_not_in_the_rear_view(self):
         from bike_view import views
         v = views(bike(10, arm=(340, 360)))
-        assert v["rear"] == {"yaw": 180.0, "fov": 117.0, "low": 180.0, "high": 180.0, "rider": False}
+        assert v["rear"] == {"yaw": 180.0, "pitch": 0.0, "fov": 117.0, "low": 180.0, "high": 180.0, "rider": False}
         assert v["left"]["yaw"] == 270 and v["right"]["yaw"] == 90
+
+    def test_the_rear_view_looks_down_only_at_a_rider(self):
+        import bike_view as b
+        with_rider, without = b.views(bike(150)), b.views(bike(10, arm=(340, 360)))
+        assert with_rider["rear"]["pitch"] == b.REAR_PITCH < 0 and without["rear"]["pitch"] == 0
+        assert {v[s]["pitch"] for v in (with_rider, without, b.PLAIN) for s in ("left", "right")} == {0.0}
+        assert b.PLAIN["rear"]["pitch"] == 0
+
+    def test_looking_down_lifts_the_rider_and_keeps_them_whole(self):
+        import bike_view as b
+        rider, yaw = b.rider_of(bike(150))[1], b.views(bike(150))["rear"]["yaw"]
+        top = lambda shown: np.flatnonzero(shown.any(1))[0] / len(shown)
+        level, down = (b.seen_in(rider, yaw, 117, pitch=p) for p in (0.0, b.REAR_PITCH))
+        assert 0.02 < top(level) - top(down) < 0.08 and b.whole(down, 0.1)
+
+    def test_whole_is_judged_with_the_tilt(self, monkeypatch):
+        import bike_view as b
+        asked, seen_in = set(), b.seen_in
+        monkeypatch.setattr(b, "seen_in", lambda o, y, f, pose=b.UPRIGHT[0], pitch=0.0:
+                            asked.add(pitch) or seen_in(o, y, f, pose, pitch))
+        b.rear(bike(150))
+        assert asked == {b.REAR_PITCH}
 
     def test_a_side_gives_way_to_the_rider(self):
         import bike_view as b
@@ -483,6 +505,43 @@ class TestScanCache:
         assert scan({"view": 3}) == got and len(made) == 1
         scan({"view": 4})
         assert len(made) == 2
+
+    def test_a_view_is_scored_with_its_tilt(self, monkeypatch, tmp_path):
+        import bike_view
+        import insta360_scan as i
+        # The number of a pixel's row in the picture: the middle of a view tells where it looks
+        rows = np.repeat(np.linspace(0, 255, 512).astype(np.uint8)[:, None, None], 1024, 1).repeat(3, 2)
+        monkeypatch.setattr(i, "_panoramas", lambda *a: iter([rows]))
+        monkeypatch.setattr(bike_view, "sensors", lambda p: None)
+        views = {**bike_view.views(None), "rear": {**bike_view.PLAIN["rear"], "pitch": -20.0}}
+        got = i.scan_lrv(Path("a.lrv"), tmp_path / "a.json", {}, 2.0,
+                         {"axes": np.eye(3), "outline": None, "usual": None, "views": views}, "",
+                         lambda items: [[t, v, float(p[p.shape[0] // 2, p.shape[1] // 2, 0])] for p, t, v in items], 60.0)
+        middle = {v: s for _, v, s in got["rows"]}
+        assert middle["rear"] - middle["left"] == pytest.approx(20 / 180 * 255, abs=2)
+        assert middle["left"] == pytest.approx(middle["right"], abs=1)
+
+    @pytest.mark.parametrize("batch", [2, 64])
+    def test_a_rider_cut_off_at_the_top_is_not_seated(self, monkeypatch, tmp_path, batch):
+        import bike_view
+        import insta360_scan as i
+        tops = [0.3, 0.0, 0.2, bike_view.EDGE / 2, None]
+        boxes = iter([t if t is None else [0.4, t, 0.6, 1.0] for t in tops])
+        monkeypatch.setattr(i, "BATCH", batch)
+        monkeypatch.setattr(i, "_person_finder", lambda: lambda pictures: [next(boxes) for _ in pictures])
+        monkeypatch.setattr(i, "_panoramas", lambda *a: iter([np.zeros((512, 1024, 3), np.uint8)] * len(tops)))
+        monkeypatch.setattr(bike_view, "sensors", lambda p: None)
+        monkeypatch.setattr(bike_view, "rider_there", lambda *a: 0.5)
+        mount = {"axes": np.eye(3), "outline": bike(150), "usual": np.zeros((bike_view.H, bike_view.W), np.uint8),
+                 "views": bike_view.views(bike(150))}
+        got = i.scan_lrv(Path("a.lrv"), tmp_path / "a.json", {}, 2.0, mount, "",
+                         lambda items: [[t, v, 0.1] for _, t, v in items], 60.0)
+        assert [like for _, like in got["seated"]] == [0.5, 0.0, 0.5, 0.0, 0.5]
+
+    def test_no_detector_cuts_nobody_off(self, monkeypatch):
+        import insta360_scan as i
+        monkeypatch.setattr(i, "_person_finder", lambda: None)
+        assert i.cut_off([1, 2]) == [False, False]
 
 
 class TestCameras:
@@ -733,7 +792,7 @@ class TestMakingClipsAgain:
         for n in self.names:
             for f in (n, n.replace("_00_00", "_10_00"), n.replace("VID", "LRV").replace("_00_00", "_11_00")):
                 (tmp_path / "360" / f"{f}.insv").write_bytes(b"x")
-        self.stitched, self.broken = [], set()
+        self.stitched, self.broken, self.paths, self.keys = [], set(), {}, []
         monkeypatch.setattr(i.bike_view, "sensors", lambda path: None)
         self.outline, self.turns = bike(), np.array([np.eye(3)] * 3)
 
@@ -746,6 +805,7 @@ class TestMakingClipsAgain:
 
         def assemble(ffmpeg, d, idxs, fps, path, fov, out, *a, **k):
             out.write_text(f"clip {len(self.stitched)}")
+            self.paths[out.stem] = path
             return True
         for name, fake in {
                 "sdk_binary": lambda cp: Path("sdk"), "make_scorer": lambda *a: None,
@@ -754,7 +814,8 @@ class TestMakingClipsAgain:
                 "mounts": lambda pairs, ahead, *a: [{
                     "axes": np.eye(3), "outline": self.outline, "usual": None, "forward": f, "origin": o, "seen": "here",
                     "views": i.bike_view.views(self.outline)} for f, o in ahead],
-                "scan_lrv": lambda *a: {"rows": [(50.0, "rear", 0.3), (150.0, "right", 0.2)], "seated": []},
+                "scan_lrv": lambda *a: self.keys.append(a[2]) or {
+                    "rows": [(50.0, "rear", 0.3), (150.0, "right", 0.2)], "seated": []},
                 "attitude": lambda *a: self.turns, "track_window": lambda *a: None, "assemble_clip": assemble,
                 "extract_pool_frame": lambda f, clip, d, scene: (d.mkdir(exist_ok=True), (d / f"{scene}.jpg").touch()),
                 "_write_motion_cache": lambda *a, **k: None}.items():
@@ -821,6 +882,24 @@ class TestMakingClipsAgain:
         self.scan()
         self.outline = bike(140)
         assert "3 recording(s) to make: changed: " in (out := self.scan()) and "views" in out
+
+    def test_the_clips_look_down_as_far_as_the_view(self):
+        out = self.scan()
+        pitch = {n: {p for _, p in path} for n, path in self.paths.items() if self.names[0] in n}
+        assert list(pitch.values()) == [{self.i.bike_view.REAR_PITCH}, {0.0}] \
+            and f"wide, tilted {self.i.bike_view.REAR_PITCH:+.1f}°)" in out
+
+    def test_another_tilt_scores_and_makes_the_clips_again(self):
+        self.scan()
+        before = self.keys[0]
+        self.keys.clear()
+        self.scan()
+        assert self.keys[0] == before and not self.stitched
+        self.keys.clear()
+        self.mp.setattr(self.i.bike_view, "REAR_PITCH", self.i.bike_view.REAR_PITCH + 2)
+        out = self.scan()
+        assert self.keys[0] != before and len(self.stitched) == 3
+        assert "6 clip(s) of 3 recording(s) to make: changed: views" in out
 
     def views(self):
         import csv
