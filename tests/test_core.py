@@ -149,105 +149,6 @@ class TestCritic:
 
 # ── insta360_scan: selection, discovery, geometry, merge, manifest ───────────
 
-class TestForwardExclude:
-    def test_boundary_sides_kept_front_excluded(self):
-        from insta360_scan import _is_forward
-        assert _is_forward(0) is True
-        assert _is_forward(45) is True
-        assert _is_forward(315) is True
-        assert _is_forward(89.9) is True
-        assert _is_forward(90) is False      # side: kept
-        assert _is_forward(135) is False     # rear-diagonal: kept
-        assert _is_forward(180) is False     # rear: kept
-        assert _is_forward(225) is False     # rear-diagonal: kept
-        assert _is_forward(270) is False     # side: kept
-
-    def test_forward_hard_excluded_even_with_much_higher_score(self):
-        # User policy (2026-10-01): forward must be ignored entirely, not
-        # just discounted — a dramatically better forward score must NOT
-        # win anymore (this used to be allowed under the old soft bias).
-        from insta360_scan import select_windows
-        rows = [(100, 0, 0.9), (100, 90, 0.05)]
-        wins = select_windows(rows, dur_limit=200, clip_dur=6,
-                              min_gap=1000, per_file=5)
-        assert len(wins) == 1
-        assert wins[0]["yaw"] == 90
-
-    def test_negative_scores_forward_still_excluded(self):
-        from insta360_scan import select_windows
-        rows = [(100, 0, -0.05), (100, 90, -0.05)]
-        wins = select_windows(rows, dur_limit=200, clip_dur=6,
-                              min_gap=1000, per_file=5)
-        assert len(wins) == 1
-        assert wins[0]["yaw"] == 90
-
-    def test_file_with_only_forward_candidates_yields_nothing(self):
-        # Accepted consequence of a hard exclusion: a file whose only
-        # interesting moments are all dead-ahead now gets zero 360 windows
-        # rather than a forward-duplicate pick.
-        from insta360_scan import select_windows
-        rows = [(10, 0, 0.8), (40, 20, 0.7), (70, 340, 0.6)]
-        wins = select_windows(rows, dur_limit=100, clip_dur=6,
-                              min_gap=5, per_file=5)
-        assert wins == []
-
-    def test_forward_yaw_offset_rotates_excluded_wedge(self):
-        # Different physical mount: raw yaw=90 is actually dead-ahead for
-        # this rig ([insta360] forward_yaw_deg=90). Raw yaw=0 (true left
-        # relative to travel) must now be KEPT, and raw yaw=90 EXCLUDED.
-        from insta360_scan import _is_forward, select_windows
-        assert _is_forward(90, forward_yaw=90) is True
-        assert _is_forward(0, forward_yaw=90) is False
-        assert _is_forward(180, forward_yaw=90) is False
-        rows = [(100, 90, 0.9), (100, 0, 0.05)]
-        wins = select_windows(rows, dur_limit=200, clip_dur=6,
-                              min_gap=1000, per_file=5, forward_yaw=90)
-        assert len(wins) == 1
-        assert wins[0]["yaw"] == 0
-
-
-class TestSelectWindows:
-    # yaw=180 (rear) everywhere in this class on purpose: these tests target
-    # min_gap/clamp/per_file mechanics, independent of forward-exclusion
-    # (covered separately by TestForwardExclude) — yaw=0 rows would now be
-    # dropped before any of this logic runs and silently empty the fixture.
-    def _rows(self):
-        # (ts, yaw, score)
-        return [(100, 180, 0.1), (10, 180, 0.9), (12, 180, 0.85),
-                (60, 180, 0.5), (200, 180, 0.7)]
-
-    def test_min_gap_suppresses_neighbours(self):
-        from insta360_scan import select_windows
-        wins = select_windows(self._rows(), dur_limit=300, clip_dur=6,
-                              min_gap=30, per_file=10)
-        # 12s peak is within 30s of the 10s (higher-score) peak — suppressed;
-        # the rest (100/60/200, each >=30s from every pick) all survive.
-        assert len(wins) == 4
-        assert [w["score"] for w in wins] == [0.9, 0.5, 0.1, 0.7]
-
-    def test_window_clamped_to_file(self):
-        from insta360_scan import select_windows
-        wins = select_windows([(1, 180, 1.0)], dur_limit=20, clip_dur=6,
-                              min_gap=30, per_file=5)
-        assert wins[0]["ts"] == 0.0
-        wins = select_windows([(19, 180, 1.0)], dur_limit=20, clip_dur=6,
-                              min_gap=30, per_file=5)
-        assert wins[0]["ts"] == pytest.approx(14.0)
-
-    def test_short_file_yields_nothing(self):
-        from insta360_scan import select_windows
-        assert select_windows([(1, 0, 1.0)], dur_limit=4, clip_dur=6,
-                              min_gap=30, per_file=5) == []
-
-    def test_per_file_cap_and_sorted_by_ts(self):
-        from insta360_scan import select_windows
-        rows = [(t, 180, 1.0 - t / 1000) for t in range(0, 1000, 40)]
-        wins = select_windows(rows, dur_limit=1000, clip_dur=6,
-                              min_gap=30, per_file=4)
-        assert len(wins) == 4
-        assert [w["ts"] for w in wins] == sorted(w["ts"] for w in wins)
-
-
 class TestDiscover:
     def test_pairs_and_missing_counterpart(self, tmp_path):
         from insta360_scan import discover
@@ -273,8 +174,9 @@ class TestGeometry:
     @staticmethod
     def view(eq, yaw, pitch=0.0):
         pytest.importorskip("cv2")
+        from bike_view import facing
         from insta360_scan import Reframer
-        return Reframer(64, 32, gpu=False).view(eq, yaw, pitch)
+        return Reframer(64, 32, 100, gpu=False).view(eq, facing(yaw, pitch))
 
     def test_center_pixel_looks_at_yaw(self):
         import numpy as np
@@ -289,16 +191,19 @@ class TestGeometry:
         # opposite yaw must not see it at all
         assert int(self.view(eq, -90.0)[:, :, 0].max()) == 0
 
-    def test_a_clip_keeps_the_proportions(self):
-        from insta360_scan import H_FOV, V_FOV, _make_ray_grid
-        gx, gy, gz = _make_ray_grid(1920, 1080, H_FOV, V_FOV)
-        right, down = (gx / gz)[0, 1] - (gx / gz)[0, 0], (gy / gz)[1, 0] - (gy / gz)[0, 0]
+    @pytest.mark.parametrize("fov", [85, 100, 117])
+    def test_a_clip_keeps_the_proportions(self, fov):
+        from bike_view import view_rays
+        x, y, z = np.moveaxis(view_rays(fov, 1920, 1080), -1, 0)
+        right, down = (x / z)[0, 1] - (x / z)[0, 0], (y / z)[1, 0] - (y / z)[0, 0]
         assert abs(down / right - 1) < 0.01
+        wide = np.degrees(np.arccos((view_rays(fov, 1921, 1081)[540, 0] * view_rays(fov, 1921, 1081)[540, -1]).sum()))
+        assert wide == pytest.approx(fov, abs=0.1)
 
-    def test_rays_are_single_precision_with_every_numpy(self):
-        import numpy as np
-        from insta360_scan import _make_ray_grid
-        assert {r.dtype for r in _make_ray_grid(64, 32, 100, 62)} == {np.dtype(np.float32)}
+    def test_pitch_goes_up(self):
+        eq = np.zeros((200, 400, 3), np.uint8)
+        eq[50:60] = 255                                          # 40 degrees above the horizon
+        assert self.view(eq, 30.0, 40.0)[14:18, 32].max() == 255 and self.view(eq, 30.0)[14:18, 32].max() == 0
 
     def test_yaw_wraps_across_seam(self):
         import numpy as np
@@ -307,15 +212,156 @@ class TestGeometry:
         assert int(self.view(eq, 180.0)[:, :, 0].max()) == 255
 
 
-class TestTrackingLimit:
-    """A followed object never turns the view into the hemisphere ahead."""
+def pano(w=512, h=256):
+    lon = ((np.arange(w) + 0.5) / w - 0.5) * 360
+    lat = (0.5 - (np.arange(h) + 0.5) / h) * 180
+    return np.meshgrid(lon % 360, lat)
 
-    @pytest.mark.parametrize("start,push,forward,end", [
-        (90, -1, 0, 90), (135, -1, 0, 90), (180, 1, 0, 270 - 60), (270, 1, 0, 270),
-        (0, 1, 90, 0), (180, -1, 90, 180), (45, -1, 200, 200 - 180 - 5)])
-    def test_view_stays_out_of_the_front(self, monkeypatch, tmp_path, start, push, forward, end):
+
+def bike(rider=150, height=-5, arm=(100, 200)):
+    """Outline in bike coordinates: the bike below, arms, a rider whose helmet ends at height."""
+    yaw, lat = pano()
+    off = np.abs((yaw - rider + 180) % 360 - 180)
+    return ((lat < -55) & (yaw > 60) & (yaw < 200)) | ((off < 12) & (lat < height)) | ((off < 25) & (lat < height - 20)) \
+        | ((yaw > arm[0]) & (yaw < arm[1]) & (lat < -45))
+
+
+class TestFindingTheRider:
+    """bike_view: what stays in place while the country goes by."""
+
+    def pictures(self, outline, n=14, seed=0):
+        cv2 = pytest.importorskip("cv2")
+        rng = np.random.default_rng(seed)
+        grain = lambda size, lo, hi: cv2.resize(rng.integers(lo, hi, size, np.uint8), (512, 256),
+                                                interpolation=cv2.INTER_CUBIC)
+        fixed = grain((64, 128), 0, 255)
+        return [np.where(outline, np.clip(fixed.astype(int) + rng.integers(-6, 6), 0, 255), grain((43, 85), 60, 255))
+                .astype(np.uint8) for _ in range(n)]
+
+    def test_found_where_it_is(self):
+        import bike_view as b
+        for rider in (150, 200):
+            want = bike(rider)
+            got = b.outline_of(self.pictures(want))
+            assert b._overlap(got["outline"], want) > 0.8
+            assert abs(b.rider_of(got["outline"])[0] - rider) < 6
+
+    def test_nothing_that_stays_or_too_few(self):
+        import bike_view as b
+        assert b.outline_of(self.pictures(np.zeros((256, 512), bool))) is None
+        assert b.outline_of(self.pictures(bike(), 5)) is None
+
+    def test_only_the_bike_is_no_rider(self):
+        from bike_view import rider_of
+        assert rider_of(pano()[1] < -45) is None
+
+    def test_neighbours_decide(self):
+        from bike_view import agree
+        good, wrong_way = bike(), np.roll(bike(), 60, 1)
+        got = agree([good, None, good, wrong_way, good])
+        assert [g[0] for g in got] == [0, 0, 2, 2, 4] and [round(g[1]) for g in got] == [0, 0, 0, -42, 0]
+        assert all((g[2] == good).all() for g in got)
+        assert agree([None, None]) == [(None, 0.0, None)] * 2
+
+    def test_rider_on_the_bike_or_not(self):
+        import bike_view as b
+        there = self.pictures(bike(height=0), 10)
+        usual = np.median(np.stack(there), 0).astype(np.uint8)
+        mark = b.rider_mark(bike(height=0), usual)
+        empty = np.where(bike(height=-50), there[3], self.pictures(np.zeros((256, 512), bool), 1, 5)[0])
+        assert b.rider_there(there[3], usual, mark) > b.SEATED > b.rider_there(empty, usual, mark)
+
+    def test_what_was_found_stays(self, tmp_path, monkeypatch, capsys):
+        import bike_view
+        import insta360_scan as i
+        looked = []
+        monkeypatch.setattr(i, "probe_fps_dur_ct", lambda *a: (30, 60, None))
+        monkeypatch.setattr(bike_view, "sensors", lambda p: None)
+        monkeypatch.setattr(bike_view, "riding", lambda f, lrv, *a: looked.append(lrv.stem) or [np.zeros((512, 1024), np.uint8)])
+        monkeypatch.setattr(bike_view, "outline_of", lambda p: {"outline": bike(), "usual": np.zeros((256, 512), np.uint8)}
+                            if looked[-1] != "L2" else None)
+        pairs = [{"stem": f"V{k}", "lrv": Path(f"L{k}.insv")} for k in (1, 2, 3)]
+        ahead = [(70.0, "measured")] * 3
+        for _ in range(2):
+            got = i.mounts(pairs, ahead, tmp_path, "", "", False)
+            assert [m["seen"] for m in got] == ["here", "as in V1", "here"] and len(looked) == 3
+            assert all(m["views"]["rear"]["rider"] for m in got)
+        i.mounts(pairs, [(75.0, "measured"), *ahead[1:]], tmp_path, "", "", False)
+        assert looked[3:] == ["L1"]
+
+
+class TestThreeViews:
+    def test_rider_in_front_of_the_lens(self):
+        import bike_view as b
+        v = b.views(bike(150))
+        assert v["rear"]["rider"] and v["rear"]["fov"] == 117 and 150 <= v["rear"]["yaw"] < 165
+        assert b.whole(b.seen_in(b.rider_of(bike(150))[1], v["rear"]["yaw"], 117))
+        assert v["rear"]["low"] == v["rear"]["high"] == v["rear"]["yaw"]
+        assert (v["left"]["yaw"], v["left"]["fov"]) == (270, 100)
+
+    def test_rider_behind_the_camera_is_not_in_the_rear_view(self):
+        from bike_view import views
+        v = views(bike(10, arm=(340, 360)))
+        assert v["rear"] == {"yaw": 180.0, "fov": 117.0, "low": 180.0, "high": 180.0, "rider": False}
+        assert v["left"]["yaw"] == 270 and v["right"]["yaw"] == 90
+
+    def test_a_side_gives_way_to_the_rider(self):
+        import bike_view as b
+        seen = []
+        for rider in (155, 145, 138):                             # ever further into the right view
+            v = b.side(bike(rider), "right")
+            assert b.clean(b.seen_in(bike(rider), v["yaw"], v["fov"]))
+            assert all(b.clean(b.seen_in(bike(rider), y, v["fov"])) for y in np.arange(v["low"], v["high"] + 1))
+            assert 75 <= v["low"] <= v["yaw"] <= v["high"] <= 130 and 85 <= v["fov"] <= 100
+            seen.append((v["fov"], v["yaw"]))
+        assert seen == sorted(seen, reverse=True) and seen[0] == (100, 90) and seen[-1] < (100, 90)
+        assert b.side(bike(110), "right") is None and "right" not in b.views(bike(110))
+
+    def test_lean_brings_the_rider_in(self):
+        import bike_view as b
+        o = bike(150)
+        right = b.side(o, "right", [b.leaning(20)])
+        assert right["fov"] == 100 and 85 <= right["yaw"] <= 90
+        left = b.side(o, "right", [b.leaning(-30)])
+        assert left is None or (left["fov"], left["yaw"]) < (100, 90)
+
+    def test_the_rider_has_room_to_move_beside_a_side_view(self):
+        import bike_view as b
+        o = bike(150)
+        room = b._with_room(o)
+        assert (room | ~o).all() and room.sum() > o.sum()
+        view = b.side(o, "right")
+        assert b.clean(b.seen_in(room, view["yaw"], view["fov"]))
+        assert b._with_room(np.zeros_like(o)).sum() == 0
+
+    def test_pose_and_lean_are_the_same_thing(self):
+        import bike_view as b
+        from insta360_scan import heading_and_poses
+        axes = b.bike_axes(np.array([0.1, -0.95, 0.2]) / np.linalg.norm([0.1, -0.95, 0.2]), 70)
+        turns = np.array([(b.leaning(15) @ b.facing(h)).T @ axes for h in (170, 178, 186)])
+        heading, poses = heading_and_poses(axes, turns)
+        assert heading.tolist() == pytest.approx([170, 178, 186])
+        assert all(np.allclose(p, b.leaning(15)) for p in poses)
+
+    def test_lean_out_of_the_gyroscope(self):
+        import bike_view as b
+        t = np.arange(0, 60, 1 / b.SENSOR_HZ)
+        lean = np.where((t > 20) & (t < 28), 25 * np.sin((t - 20) / 8 * np.pi), 0.0)       # one bend to the right
+        rows = np.zeros((len(t), 6))
+        rows[:, 1] = -1
+        rows[:, 5] = np.gradient(np.radians(lean), t) + 0.05                                # and a drift
+        rows[:, 4] = 9.81 / b.RIDING_MS * np.tan(np.radians(lean))
+        axes = b.bike_axes(b.up_in_camera(rows), 0)
+        got = b.leans(rows, axes)
+        assert b.lean_at(got, 24 - b.FIRST_FRAME_S) == pytest.approx(25, abs=2)
+        assert abs(b.lean_at(got, 10)) < 2 and abs(b.lean_at(got, 45)) < 3
+        assert b.lean_at(b.leans(None, axes), 5) == 0 and b.up_in_camera(None).tolist() == [0, -1, 0]
+
+
+class TestTrackingLimit:
+    @pytest.mark.parametrize("push", [-1, 1])
+    def test_view_stays_within_its_limits(self, monkeypatch, tmp_path, push):
         pytest.importorskip("cv2")
-        import numpy as np
         import insta360_scan as i
 
         class Pulls:
@@ -326,80 +372,117 @@ class TestTrackingLimit:
                 return True, (i.TRACK_W / 2 - w / 2 + push * 300, i.TRACK_H / 2 - h / 2, w, h)
         monkeypatch.setattr(i, "_make_tracker", Pulls)
         monkeypatch.setattr("cv2.imread", lambda path: np.zeros((8, 16, 3), np.uint8))
-        behind = i.behind_bike(start, forward, [0.0] * 180)
-        path = i.track_window(tmp_path, list(range(180)), 60.0, float(start), behind, gpu=False)
-        yaws = [y for y, _ in path]
-        assert all(not i._is_forward(y, forward) for y in yaws)
-        assert push * (yaws[-1] - end) >= -1 if (start - end) else yaws[-1] == pytest.approx(end)
+        heading = np.linspace(300, 390, 180)                       # the bike turns by 90 degrees
+        path = i.track_window(tmp_path, list(range(180)), 60.0, 100, list(heading + 85), list(heading + 75),
+                              list(heading + 100), gpu=False)
+        to_the_ride = np.array([y for y, _ in path]) - heading
+        assert to_the_ride.min() >= 75 - 1e-6 and to_the_ride.max() <= 100 + 1e-6
+        assert to_the_ride[-1] == pytest.approx(100 if push > 0 else 75, abs=2)
 
 
-    def test_limit_turns_with_the_stitched_picture(self, monkeypatch, tmp_path):
-        """FlowState turns the picture under the view: a fixed view gives way as well."""
-        import insta360_scan as i
-        shift = [200.0 + k * 0.5 for k in range(180)]            # the bike turns by 90 degrees
-        for yaw, forward in ((90, 0), (180, 0), (270, 0), (0, 90)):
-            y0 = yaw + shift[90]
-            path = [i.off_the_front(y0, b) for b in i.behind_bike(y0, forward, shift)]
-            seen = [y - x for y, x in zip(path, shift)]          # as the camera sees it
-            assert not any(i._is_forward(round(y, 6), forward) for y in seen)
-            assert seen[90] % 360 == yaw and max(abs(b - a) for a, b in zip(path, path[1:])) <= 0.51
-
-    def test_heading_of_the_stitched_picture(self, monkeypatch, tmp_path):
+class TestAttitude:
+    def test_turn_of_the_stitched_picture(self, monkeypatch, tmp_path):
         cv2 = pytest.importorskip("cv2")
-        import numpy as np
+        from types import SimpleNamespace
+        import bike_view as b
         import insta360_scan as i
         rnd = np.random.default_rng(0)
         pano = cv2.resize(rnd.integers(0, 255, (96, 192), np.uint8), (1536, 768), interpolation=cv2.INTER_CUBIC)
-        for k in range(13):                                      # turns by 2 degrees a frame
-            cv2.imwrite(str(tmp_path / f"{100 + k}.jpg"), np.roll(pano, round((350 + 2 * k) / 360 * 1536), 1))
-        from types import SimpleNamespace
-        monkeypatch.setattr(i.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=pano.tobytes()))
-        got = i.heading_shift("ffmpeg", Path("a.lrv"), tmp_path, list(range(100, 113)), 30.0)
-        assert len(got) == 13 and all(abs((g - 350 - 2 * k + 180) % 360 - 180) < 1 for k, g in enumerate(got))
-        assert got[-1] - got[0] == pytest.approx(24, abs=1)
-        monkeypatch.setattr(i.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=bytes(1536 * 768)))
-        assert i.heading_shift("ffmpeg", Path("a.lrv"), tmp_path, list(range(100, 113)), 30.0) is None
+        want = [b.leaning(10 + k) @ b.facing(350 + 2 * k) for k in range(13)]        # leans and turns
+        for k, turn in enumerate(want):
+            cv2.imwrite(str(tmp_path / f"{100 + k}.jpg"), b._sample(pano, b._directions(1536, 768) @ turn))
+        monkeypatch.setattr(i.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=pano.tobytes() * 3))
+        got = i.attitude("ffmpeg", Path("a.lrv"), tmp_path, list(range(100, 113)), 30.0)
+        assert len(got) == 13
+        for g, w in zip(got, want):
+            assert np.degrees(np.arccos((np.trace(g @ w.T) - 1) / 2)) < 1.0
+        monkeypatch.setattr(i.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=bytes(1536 * 768 * 3)))
+        assert i.attitude("ffmpeg", Path("a.lrv"), tmp_path, list(range(100, 113)), 30.0) is None
 
 
-class TestForwardViewsSkipped:
-    def scan(self, monkeypatch, cache, wanted, interval=2.0, gpu=True):
+class TestMomentsOfEveryView:
+    CLIPS = {"rear": 4, "left": 2, "right": 2}
+
+    def rows(self, dur, views=("rear", "left", "right"), seed=0):
+        rnd = np.random.default_rng(seed)
+        # A side scores higher by nature
+        return [(t, v, float(rnd.random() * 0.1 + (0 if v == "rear" else 0.5)))
+                for t in np.arange(1.0, dur, 2) for v in views]
+
+    def pick(self, rows, dur, seated=(), **k):
+        from insta360_scan import select_windows
+        got = select_windows(rows, seated, dur, 6.0, 30.0, k.pop("clips", self.CLIPS), 2.0, **k)
+        assert got == sorted(got, key=lambda w: w["ts"])
+        assert all(b["ts"] - a["ts"] >= 24 for a, b in zip(got, got[1:]))
+        return got, {v: sum(w["view"] == v for w in got) for v in self.CLIPS}
+
+    def test_four_two_two(self):
+        rows = self.rows(1800)
+        got, n = self.pick(rows, 1800)
+        assert n == self.CLIPS
+        best = max(sc for _, v, sc in rows if v == "rear")
+        assert max(w["score"] for w in got if w["view"] == "rear") == pytest.approx(best, abs=1e-5)
+        assert all(set(w["instead"]) == set(self.CLIPS) - {w["view"]} for w in got)
+
+    def test_window_stays_in_the_file(self):
+        got, _ = self.pick([(1.0, "rear", 0.9), (59.0, "rear", 0.8)], 60)
+        assert [w["ts"] for w in got] == [0.0, 54.0]
+
+    @pytest.mark.parametrize("dur,total", [(5, 0), (20, 1), (100, 4), (170, 6)])
+    def test_short_recordings(self, dur, total):
+        for seed in range(5):
+            _, n = self.pick(self.rows(dur, seed=seed), dur)
+            assert sum(n.values()) <= total and (not total or n["rear"] >= 1)
+            assert n["rear"] >= max(n["left"], n["right"]) and abs(n["left"] - n["right"]) <= 1
+
+    def test_a_missing_side_leaves_its_clips(self):
+        assert self.pick(self.rows(1800, ("rear", "left")), 1800)[1] == {"rear": 5, "left": 3, "right": 0}
+
+    def test_only_with_the_rider_on_the_bike(self):
+        seated = [(t, 0.4 if 600 < t < 900 else 0.05) for t in np.arange(1.0, 1800, 2)]
+        got, n = self.pick(self.rows(1800), 1800, seated)
+        assert sum(n.values()) == 8 and all(600 < w["ts"] and w["ts"] + 6 < 900 for w in got)
+        assert self.pick(self.rows(1800), 1800, [(t, 0.0) for t, _ in seated])[0] == []
+
+    def test_only_where_the_view_is_possible(self):
+        got, n = self.pick(self.rows(1800), 1800, possible=lambda v, start: v != "right" or start > 1000)
+        assert n == self.CLIPS and all(w["ts"] > 1000 for w in got if w["view"] == "right")
+
+    def test_lean_decides_about_a_side(self):
+        import bike_view as b
+        from insta360_scan import possible_views
+        rows = np.zeros((100 * b.SENSOR_HZ, 6))
+        rows[:, 1] = -1
+        shake = 0.3 * np.sin(np.arange(len(rows)) / b.SENSOR_HZ * 2 * np.pi * 5)
+        rows[: 80 * b.SENSOR_HZ, 3] = shake[: 80 * b.SENSOR_HZ]                # then it stands
+        rows[int(51.35 * b.SENSOR_HZ):int(52.35 * b.SENSOR_HZ), 5] = np.radians(-45)
+        mount = {"axes": np.eye(3), "outline": bike(145)}
+        possible = possible_views(mount, rows, 6.0)
+        assert possible("right", 10) and not possible("right", 53) and possible("rear", 53)
+        assert not possible("rear", 85) and not possible("rear", 75)
+        assert possible_views({**mount, "outline": None}, rows, 6.0)("right", 53)
+        assert possible_views(mount, None, 6.0)("rear", 85)
+
+    def test_not_while_standing_on_the_pegs(self):
+        seated = [(t, 0.28 if t < 900 else 0.45) for t in np.arange(1.0, 1800, 2)]
+        seated = [(t, x if t % 9 else 0.5) for t, x in seated]
+        assert all(w["ts"] > 890 for w in self.pick(self.rows(1800), 1800, seated + [(1900 + t, 0.45) for t in range(500)])[0])
+
+
+class TestScanCache:
+    def test_views_are_scored_once(self, monkeypatch, tmp_path):
+        import bike_view
         import insta360_scan as i
-        made = []
-
-        def extract(cmd, **_):
-            from types import SimpleNamespace
-            if "cuda" in cmd and not gpu:
-                return SimpleNamespace(returncode=1, stderr=b"no device")
-            for out in [x for x in cmd if str(x).endswith("%05d.jpg")]:
-                made.append(int(Path(out).parent.name[1:]))
-                (Path(out).parent / "00001.jpg").touch()
-            return SimpleNamespace(returncode=0, stderr=b"")
-        monkeypatch.setattr(i.subprocess, "run", extract)
-        rows = i.scan_lrv(Path("a.lrv"), cache, interval, wanted, "p", "ffmpeg",
-                          lambda items: [[t, y, y / 1000] for _, t, y in items], 60.0)
-        return made, [(y, s) for _, y, s in rows]
-
-    def test_old_cache_of_all_views_is_enough(self, monkeypatch, tmp_path):
-        import json
-        cache = tmp_path / "raw" / "a.json"
-        cache.parent.mkdir()
-        cache.write_text(json.dumps({"interval": 2.0, "yaws": [0, 90, 180], "prompts_hash": "p",
-                                     "rows": [[1.0, 0, 9.0], [1.0, 90, 0.5], [1.0, 180, 0.4]]}))
-        assert self.scan(monkeypatch, cache, [90, 180]) == ([], [(90, 0.5), (180, 0.4)])
-        # Another mount: only the missing direction is made, the old ones stay
-        assert self.scan(monkeypatch, cache, [180, 270]) == ([270], [(180, 0.4), (270, 0.27)])
-        assert json.loads(cache.read_text())["yaws"] == [0, 90, 180, 270]
-        assert self.scan(monkeypatch, cache, [90], interval=4.0, gpu=False)[0] == [90]
-
-    def test_same_windows_without_them(self):
-        import random
-        from insta360_scan import _is_forward, select_windows
-        rnd = random.Random(0)
-        rows = [(t * 2.0, y, rnd.random()) for y in range(0, 360, 45) for t in range(400)]
-        for forward in (0.0, 70.0):
-            behind = [r for r in rows if not _is_forward(r[1], forward)]
-            assert len(behind) < len(rows)
-            assert select_windows(rows, 800, 6, 30, 8, forward) == select_windows(behind, 800, 6, 30, 8, forward)
+        made, mount = [], {"axes": np.eye(3), "outline": None, "usual": None, "views": bike_view.views(None)}
+        monkeypatch.setattr(i, "_panoramas", lambda f, lrv, step: made.append(step) or iter([np.zeros((512, 1024, 3), np.uint8)] * 3))
+        monkeypatch.setattr(bike_view, "sensors", lambda p: None)
+        scan = lambda key: i.scan_lrv(Path("a.lrv"), tmp_path / "raw" / "a.json", key, 2.0, mount, "",
+                                      lambda items: [[t, v, float(p.shape[1])] for p, t, v in items], 60.0)
+        got = scan({"view": 3})
+        assert got["rows"][:4] == [[1.0, "rear", 480.0], [1.0, "left", 480.0], [1.0, "right", 480.0], [3.0, "rear", 480.0]]
+        assert scan({"view": 3}) == got and len(made) == 1
+        scan({"view": 4})
+        assert len(made) == 2
 
 
 class TestCameras:
@@ -553,15 +636,19 @@ class Test360Settings:
         return settings(cp)
 
     def test_defaults(self):
-        assert self.of() == {"jobs": 2, "forward": None, "stitch_size": "3840x1920", "clip_size": "1920x1080"}
+        assert self.of() == {"jobs": 2, "forward": None, "stitch_size": "5760x2880", "clip_size": "2560x1440",
+                             "clips": {"rear": 4, "left": 2, "right": 2}}
         assert self.of(jobs="", forward_yaw_deg="auto") == self.of()
 
     def test_values(self):
-        got = self.of(jobs="1", stitch_size="5760x2880", clip_size="2560x1440", forward_yaw_deg="-60")
-        assert got == {"jobs": 1, "forward": 300.0, "stitch_size": "5760x2880", "clip_size": "2560x1440"}
+        got = self.of(jobs="1", stitch_size="3840x1920", clip_size="1920x1080", forward_yaw_deg="-60",
+                      clips="Rear: 3, right=1")
+        assert got == {"jobs": 1, "forward": 300.0, "stitch_size": "3840x1920", "clip_size": "1920x1080",
+                       "clips": {"rear": 3, "left": 0, "right": 1}}
 
     @pytest.mark.parametrize("bad", [{"jobs": "0"}, {"jobs": "many"}, {"stitch_size": "3840x2160"},
-                                     {"clip_size": "1920"}, {"clip_size": "1921x1081"}, {"forward_yaw_deg": "left"}])
+                                     {"clip_size": "1920"}, {"clip_size": "1921x1081"}, {"forward_yaw_deg": "left"},
+                                     {"clips": "rear 4, up 2"}, {"clips": "8"}, {"clips": "rear 0"}, {"clips": "4, left 2"}])
     def test_nonsense_is_named(self, bad):
         with pytest.raises(ValueError, match=next(iter(bad))):
             self.of(**bad)
@@ -570,7 +657,8 @@ class Test360Settings:
         import insta360_scan as i
         cp = i.load_cfg(Path("/nonexistent"))
         assert i.settings(cp)["jobs"] == 2 and i.settings(cp)["forward"] is None
-        assert all(cp.has_option("insta360", k) for k in ("jobs", "stitch_size", "clip_size"))
+        assert all(cp.has_option("insta360", k) for k in ("jobs", "stitch_size", "clip_size", "clips"))
+        assert i.settings(cp) == self.of()
 
 
     def test_time_limit_grows_with_the_picture(self, tmp_path, monkeypatch):
@@ -646,6 +734,8 @@ class TestMakingClipsAgain:
             for f in (n, n.replace("_00_00", "_10_00"), n.replace("VID", "LRV").replace("_00_00", "_11_00")):
                 (tmp_path / "360" / f"{f}.insv").write_bytes(b"x")
         self.stitched, self.broken = [], set()
+        monkeypatch.setattr(i.bike_view, "sensors", lambda path: None)
+        self.outline, self.turns = bike(), np.array([np.eye(3)] * 3)
 
         def stitch(sdk, pair, wins, fps, dur, out, *a):
             self.stitched.append(pair["stem"])
@@ -654,15 +744,18 @@ class TestMakingClipsAgain:
             out.mkdir(parents=True)
             return {k: [0, 1, 2] for k in range(len(wins))}
 
-        def assemble(ffmpeg, d, idxs, fps, path, out, *a, **k):
+        def assemble(ffmpeg, d, idxs, fps, path, fov, out, *a, **k):
             out.write_text(f"clip {len(self.stitched)}")
             return True
         for name, fake in {
                 "sdk_binary": lambda cp: Path("sdk"), "make_scorer": lambda *a: None,
                 "probe_fps_dur_ct": lambda *a: (30.0, 300.0, 1.7e9), "stitch_windows": stitch,
                 "forward_yaws": lambda given, pairs, *a: [(given or 70.0, "measured")] * len(pairs),
-                "scan_lrv": lambda *a: [(50.0, 180, 0.3), (150.0, 270, 0.2)],
-                "heading_shift": lambda *a: [0.0] * 3, "track_window": lambda *a: None, "assemble_clip": assemble,
+                "mounts": lambda pairs, ahead, *a: [{
+                    "axes": np.eye(3), "outline": self.outline, "usual": None, "forward": f, "origin": o, "seen": "here",
+                    "views": i.bike_view.views(self.outline)} for f, o in ahead],
+                "scan_lrv": lambda *a: {"rows": [(50.0, "rear", 0.3), (150.0, "right", 0.2)], "seated": []},
+                "attitude": lambda *a: self.turns, "track_window": lambda *a: None, "assemble_clip": assemble,
                 "extract_pool_frame": lambda f, clip, d, scene: (d.mkdir(exist_ok=True), (d / f"{scene}.jpg").touch()),
                 "_write_motion_cache": lambda *a, **k: None}.items():
             monkeypatch.setattr(i, name, fake)
@@ -680,6 +773,18 @@ class TestMakingClipsAgain:
     def stem(self, k):
         return self.i.source_name(self.work / "360" / f"{self.names[k]}.insv")
 
+    def test_a_recording_that_gets_no_clips_any_more_leaves_none_behind(self):
+        self.scan()
+        lrv, usual = self.names[1].replace("VID", "LRV").replace("_00_00", "_11_00"), self.i.scan_lrv
+        self.mp.setattr(self.i, "scan_lrv", lambda f, *a: {"rows": [], "seated": []} if f.stem == lrv else usual(f, *a))
+        assert "its clips from an earlier scan are removed" in self.scan()
+        stem = f"{self.names[1]}-360"
+        clips = [f.stem for f in (self.auto / "autocut").glob("*.mp4")]
+        assert len(clips) == 4 and not any(c.startswith(stem) for c in clips)
+        assert stem not in (self.auto / "scene_scores_allcam.csv").read_text()
+        assert not any(c.startswith(stem) for c in self.i.protected_scenes(self.auto))
+        assert "earlier scan" not in self.scan()
+
     def test_ready_clips_stay(self):
         assert "6 clip(s) of 3 recording(s) to make: new" in self.scan()
         assert len(self.stitched) == 3 and self.clip(0).exists()
@@ -695,14 +800,51 @@ class TestMakingClipsAgain:
         cut = self.auto / "trimmed" / f"{self.clip(0).stem}_t3.000.mp4"
         cut.touch()
         out = self.scan()
-        assert "6 clip(s) of 3 recording(s) to make: made before the view direction and proportions were corrected" in out
+        assert "6 clip(s) of 3 recording(s) to make: made before there were views by where the rider is" in out
         assert len(self.stitched) == 3 and not cut.exists()
         assert not self.scan("--jobs", "1").count("to make")
 
     def test_a_new_size_is_a_reason(self):
         self.scan()
-        assert "to make: changed: clip size" in self.scan("--clip-size", "2560x1440")
-        assert "to make: changed: direction ahead" not in self.scan("--clip-size", "2560x1440")
+        assert "to make: changed: clip size" in self.scan("--clip-size", "1920x1080")
+        assert "to make" not in self.scan("--clip-size", "1920x1080")
+
+    def test_the_round_before_is_named(self):
+        import json
+        self.scan()
+        for m in (self.auto / "insta360" / "done").iterdir():
+            m.write_text(json.dumps({**json.loads(m.read_text()), "view": 2}))
+            m.rename(m.with_suffix(".0123456789abcdef"))
+        assert "to make: made before there were views by where the rider is" in self.scan()
+
+    def test_other_views_are_a_reason(self):
+        self.scan()
+        self.outline = bike(140)
+        assert "3 recording(s) to make: changed: " in (out := self.scan()) and "views" in out
+
+    def views(self):
+        import csv
+        with open(self.auto / "scene_scores_allcam.csv") as f:
+            return {r["scene"].split("-", 1)[1]: r["view"] for r in csv.DictReader(f) if self.names[0] in r["scene"]}
+
+    def test_every_clip_knows_its_view(self):
+        self.scan()
+        assert self.views() == {"360-clip-001": "rear", "360-clip-002": "right"}
+        self.scan()
+        assert self.views() == {"360-clip-001": "rear", "360-clip-002": "right"}
+
+    def test_another_view_when_the_lean_brings_the_rider_in(self):
+        from bike_view import leaning
+        self.turns = np.array([leaning(-45).T] * 3)
+        out = self.scan()
+        assert "clip 2: rear instead of right" in out and self.views()["360-clip-002"] == "rear"
+        self.scan()
+        assert not self.stitched and self.views()["360-clip-002"] == "rear"
+
+    def test_a_clip_without_a_direction_is_left_out(self):
+        self.turns = None
+        assert "clip 1 left out" in self.scan() and not self.clip(0).exists()
+        assert "to make" not in self.scan()
 
     def test_a_lost_clip_is_made_again(self):
         self.scan()
@@ -711,7 +853,7 @@ class TestMakingClipsAgain:
 
     def test_a_shorter_set_leaves_nothing_behind(self):
         self.scan()
-        self.mp.setattr(self.i, "scan_lrv", lambda *a: [(50.0, 180, 0.3)])
+        self.mp.setattr(self.i, "scan_lrv", lambda *a: {"rows": [(50.0, "rear", 0.3)], "seated": []})
         self.scan()
         assert self.clip(0).exists() and not self.clip(0, 2).exists()
         for name in ("scene_scores_allcam.csv", "insta360/own_scenes.json"):
@@ -731,6 +873,33 @@ class TestMakingClipsAgain:
         lines = self.scan().split("recordings ready, 2 at once")[1].splitlines()
         own = [ln for ln in lines if "clip " in ln or "stitching" in ln or "clips:" in ln]
         assert len(own) == 12 and all(ln.startswith("[VID_") for ln in own)
+
+
+class TestWaysOf360InTheLog:
+    def test_counts_the_views_even_when_clips_carry_a_picture_vector(self):
+        from music_driven import ways_of_360
+        shot = lambda cam, way: {"camera": cam, "clip": {"way_360": way, "view": np.ones(3)}}
+        assert ways_of_360([shot("360", "rear"), shot("helmet", ""), shot("360", "left"), shot("360", "rear")]) \
+            == "2 rear, 1 left"
+        assert ways_of_360([shot("360", "rear"), shot("360", "")]) == "1 rear, 1 of no known view"
+        assert ways_of_360([shot("360", ""), shot("helmet", "")]) == ""
+
+
+class TestMarksOfAView:
+    def test_same_moment_another_view_is_another_clip(self):
+        from scene_marks import move_marks
+        at = lambda n: f"V-360-clip-00{n}"
+        old = {at(1): (10.0, 6.0, "rear"), at(2): (50.0, 6.0, "left"), at(3): (90.0, 6.0), at(4): (130.0, 6.0, "right")}
+        new = {at(1): (10.0, 6.0, "left"), at(2): (52.0, 6.0, "left"), at(3): (90.0, 6.0, "rear"),
+               at(5): (130.0, 6.0, "right")}
+        assert move_marks({k: "ban" for k in old}, old, new)[0] == {at(2): "ban", at(5): "ban"}
+
+    def test_positions_carry_the_view(self, tmp_path):
+        from scene_marks import read_positions
+        (tmp_path / "scene_scores_allcam.csv").write_text(
+            "scene,offset_sec,duration,view\nV-360-clip-001,10,6,rear\nH-clip-001,20,6,\n")
+        got = read_positions(tmp_path)
+        assert got["V-360-clip-001"][0] == 10 and got["V-360-clip-001"][2] == "rear" and len(got["H-clip-001"]) == 2
 
 
 class TestCameraListChange:
@@ -1213,16 +1382,14 @@ class TestClipScan:
 
     def test_insta360_scan_uses_midpoints(self, tmp_path, monkeypatch):
         import insta360_scan
-        def fake_run(cmd, **_):
-            for out in [a for a in cmd if a.endswith("%05d.jpg")]:
-                for n in (1, 2, 3):
-                    Path(out % n).write_bytes(b"x")
-            return type("R", (), {"returncode": 0, "stderr": b""})()
-        monkeypatch.setattr(insta360_scan.subprocess, "run", fake_run)
-        rows = insta360_scan.scan_lrv(
-            tmp_path / "a.insv", tmp_path / "raw" / "a.json", 2.0, [90], "h",
-            "ffmpeg", lambda items: [[ts, yaw, 0.1] for _, ts, yaw in items], 4.8)
-        assert [r[0] for r in rows] == [1.0, 3.0, 4.8]
+        import bike_view
+        monkeypatch.setattr(insta360_scan, "_panoramas", lambda *a: iter([np.zeros((512, 1024, 3), np.uint8)] * 3))
+        monkeypatch.setattr(bike_view, "sensors", lambda p: None)
+        mount = {"axes": np.eye(3), "outline": None, "usual": None, "views": {"rear": bike_view.PLAIN["rear"]}}
+        found = insta360_scan.scan_lrv(
+            tmp_path / "a.insv", tmp_path / "raw" / "a.json", {}, 2.0, mount,
+            "ffmpeg", lambda items: [[ts, view, 0.1] for _, ts, view in items], 4.8)
+        assert [r[0] for r in found["rows"]] == [1.0, 3.0, 4.8]
 
 
 # ── music_driven.assemble(): per-beat energy and manual includes ─────────────
