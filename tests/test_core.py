@@ -8,6 +8,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 
@@ -288,6 +289,12 @@ class TestGeometry:
         # opposite yaw must not see it at all
         assert int(self.view(eq, -90.0)[:, :, 0].max()) == 0
 
+    def test_a_clip_keeps_the_proportions(self):
+        from insta360_scan import H_FOV, V_FOV, _make_ray_grid
+        gx, gy, gz = _make_ray_grid(1920, 1080, H_FOV, V_FOV)
+        right, down = (gx / gz)[0, 1] - (gx / gz)[0, 0], (gy / gz)[1, 0] - (gy / gz)[0, 0]
+        assert abs(down / right - 1) < 0.01
+
     def test_rays_are_single_precision_with_every_numpy(self):
         import numpy as np
         from insta360_scan import _make_ray_grid
@@ -535,6 +542,263 @@ class TestRename360:
         assert "1 clip(s) renamed" in log[0] and "made again" in log[1]
         assert (self.auto / "autocut" / f"{self.OLD}-clip-002.mp4").exists()
         assert self.i.protected_scenes(self.auto) == {f"{self.OLD}-360-clip-001"}
+
+
+class Test360Settings:
+    def of(self, **keys):
+        import configparser
+        from insta360_scan import settings
+        cp = configparser.ConfigParser()
+        cp.read_dict({"insta360": keys})
+        return settings(cp)
+
+    def test_defaults(self):
+        assert self.of() == {"jobs": 2, "forward": None, "stitch_size": "3840x1920", "clip_size": "1920x1080"}
+        assert self.of(jobs="", forward_yaw_deg="auto") == self.of()
+
+    def test_values(self):
+        got = self.of(jobs="1", stitch_size="5760x2880", clip_size="2560x1440", forward_yaw_deg="-60")
+        assert got == {"jobs": 1, "forward": 300.0, "stitch_size": "5760x2880", "clip_size": "2560x1440"}
+
+    @pytest.mark.parametrize("bad", [{"jobs": "0"}, {"jobs": "many"}, {"stitch_size": "3840x2160"},
+                                     {"clip_size": "1920"}, {"clip_size": "1921x1081"}, {"forward_yaw_deg": "left"}])
+    def test_nonsense_is_named(self, bad):
+        with pytest.raises(ValueError, match=next(iter(bad))):
+            self.of(**bad)
+
+    def test_config_ini_is_valid(self):
+        import insta360_scan as i
+        cp = i.load_cfg(Path("/nonexistent"))
+        assert i.settings(cp)["jobs"] == 2 and i.settings(cp)["forward"] is None
+        assert all(cp.has_option("insta360", k) for k in ("jobs", "stitch_size", "clip_size"))
+
+
+    def test_time_limit_grows_with_the_picture(self, tmp_path, monkeypatch):
+        import insta360_scan as i
+        limits = []
+
+        def run(cmd, timeout, **k):
+            limits.append(timeout)
+            raise i.subprocess.TimeoutExpired(cmd, timeout)
+        monkeypatch.setattr(i.subprocess, "run", run)
+        wins, pair = [{"ts": 1.0}] * 8, {"vid00": "a", "vid10": "b"}
+        for size in ("3840x1920", "5760x2880"):
+            assert i.stitch_windows(tmp_path / "sdk", pair, wins, 30, 6, tmp_path / size, size) is None
+        assert limits[0] > 8 * 90 * 2 and limits[1] > 8 * 130 * 2
+
+
+class TestDirectionAhead:
+    """travel_direction: which way the bike goes, told from how the picture moves."""
+
+    def rays(self, heading, turn=2.0, n=400, noise=0.0005):
+        """Points around a camera that moves 2 m that way and turns a little."""
+        rng = np.random.default_rng(0)
+        way = np.array([np.sin(np.radians(heading)), 0, np.cos(np.radians(heading))])
+        pts = rng.uniform(-30, 30, (n, 3)) * [1, 0.3, 1]
+        pts = pts[np.linalg.norm(pts, axis=1) > 6]
+        c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+        spin = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        seen = [pts, (pts - 2 * way) @ spin.T]
+        seen = [v / np.linalg.norm(v, axis=1, keepdims=True) + rng.normal(0, noise, v.shape) for v in seen]
+        return [v / np.linalg.norm(v, axis=1, keepdims=True) for v in seen]
+
+    @pytest.mark.parametrize("heading", [0, 72, 180, 301])
+    def test_heading_whatever_the_turn(self, heading):
+        from travel_direction import _heading
+        for turn in (0.0, 3.0, -3.0):
+            assert abs((_heading(*self.rays(heading, turn)) - heading + 180) % 360 - 180) < 4
+
+    def test_standing_bike_says_nothing(self):
+        from travel_direction import _heading
+        a, _ = self.rays(72)
+        assert _heading(a, a) is None
+
+    def test_moments_have_to_agree(self):
+        from travel_direction import _agreed
+        assert _agreed([358, 2, 4, 180]) == 2
+        assert _agreed([10, 100, 190, 280]) is None and _agreed([70, 71]) is None and _agreed([]) is None
+
+    def test_a_recording_that_stands_takes_the_nearest(self, tmp_path, monkeypatch):
+        import insta360_scan as i
+        import travel_direction
+        found = {"L1": None, "L2": 16.0, "L3": None, "L4": 54.0}
+        asked = []
+        monkeypatch.setattr(travel_direction, "ahead", lambda f, lrv, *a: asked.append(lrv.stem) or found[lrv.stem])
+        monkeypatch.setattr(i, "probe_fps_dur_ct", lambda *a: (30, 60, None))
+        pairs = [{"stem": f"V{k}", "lrv": Path(f"L{k}.insv")} for k in (1, 2, 3, 4)]
+        cache = tmp_path / "insta360" / "forward.json"
+        want = [(16.0, "as in V2"), (16.0, "measured"), (16.0, "as in V2"), (54.0, "measured")]
+        assert i.forward_yaws(None, pairs, cache, "", "") == want
+        assert i.forward_yaws(None, pairs, cache, "", "") == want and len(asked) == 4       # kept
+        assert {y for y, _ in i.forward_yaws(90.0, pairs, cache, "", "")} == {90.0}
+
+
+class TestMakingClipsAgain:
+    """The whole scan with the slow programs replaced."""
+
+    @pytest.fixture(autouse=True)
+    def project(self, tmp_path, monkeypatch, capsys):
+        import insta360_scan as i
+        self.i, self.work, self.auto, self.capsys, self.mp = i, tmp_path, tmp_path / "_autoframe", capsys, monkeypatch
+        (tmp_path / "360").mkdir()
+        self.names = [f"VID_2025010{k}_100000_00_00{k}" for k in (1, 2, 3)]
+        for n in self.names:
+            for f in (n, n.replace("_00_00", "_10_00"), n.replace("VID", "LRV").replace("_00_00", "_11_00")):
+                (tmp_path / "360" / f"{f}.insv").write_bytes(b"x")
+        self.stitched, self.broken = [], set()
+
+        def stitch(sdk, pair, wins, fps, dur, out, *a):
+            self.stitched.append(pair["stem"])
+            if pair["stem"] in self.broken:
+                raise RuntimeError("boom\nof the SDK")
+            out.mkdir(parents=True)
+            return {k: [0, 1, 2] for k in range(len(wins))}
+
+        def assemble(ffmpeg, d, idxs, fps, path, out, *a, **k):
+            out.write_text(f"clip {len(self.stitched)}")
+            return True
+        for name, fake in {
+                "sdk_binary": lambda cp: Path("sdk"), "make_scorer": lambda *a: None,
+                "probe_fps_dur_ct": lambda *a: (30.0, 300.0, 1.7e9), "stitch_windows": stitch,
+                "forward_yaws": lambda given, pairs, *a: [(given or 70.0, "measured")] * len(pairs),
+                "scan_lrv": lambda *a: [(50.0, 180, 0.3), (150.0, 270, 0.2)],
+                "heading_shift": lambda *a: [0.0] * 3, "track_window": lambda *a: None, "assemble_clip": assemble,
+                "extract_pool_frame": lambda f, clip, d, scene: (d.mkdir(exist_ok=True), (d / f"{scene}.jpg").touch()),
+                "_write_motion_cache": lambda *a, **k: None}.items():
+            monkeypatch.setattr(i, name, fake)
+        monkeypatch.setattr(i.hf_policy, "apply", lambda: None)
+
+    def scan(self, *options):
+        self.stitched.clear()
+        self.mp.setattr("sys.argv", ["scan", str(self.work), *options])
+        assert self.i.main() == 0
+        return self.capsys.readouterr().out
+
+    def clip(self, k, n=1):
+        return self.auto / "autocut" / f"{self.stem(k)}-clip-{n:03d}.mp4"
+
+    def stem(self, k):
+        return self.i.source_name(self.work / "360" / f"{self.names[k]}.insv")
+
+    def test_ready_clips_stay(self):
+        assert "6 clip(s) of 3 recording(s) to make: new" in self.scan()
+        assert len(self.stitched) == 3 and self.clip(0).exists()
+        assert "to make" not in self.scan() and not self.stitched
+
+    def test_clips_of_the_wrong_direction_are_made_again(self):
+        self.scan()
+        for m in (self.auto / "insta360" / "done").iterdir():       # as the old scan left them
+            m.rename(m.with_suffix(".0123456789abcdef"))
+        for m in (self.auto / "insta360" / "done").iterdir():
+            m.write_text("")
+        (self.auto / "trimmed").mkdir()
+        cut = self.auto / "trimmed" / f"{self.clip(0).stem}_t3.000.mp4"
+        cut.touch()
+        out = self.scan()
+        assert "6 clip(s) of 3 recording(s) to make: made before the view direction and proportions were corrected" in out
+        assert len(self.stitched) == 3 and not cut.exists()
+        assert not self.scan("--jobs", "1").count("to make")
+
+    def test_a_new_size_is_a_reason(self):
+        self.scan()
+        assert "to make: changed: clip size" in self.scan("--clip-size", "2560x1440")
+        assert "to make: changed: direction ahead" not in self.scan("--clip-size", "2560x1440")
+
+    def test_a_lost_clip_is_made_again(self):
+        self.scan()
+        self.clip(1).unlink()
+        assert "2 clip(s) of 1 recording(s) to make: some of the files are gone" in self.scan()
+
+    def test_a_shorter_set_leaves_nothing_behind(self):
+        self.scan()
+        self.mp.setattr(self.i, "scan_lrv", lambda *a: [(50.0, 180, 0.3)])
+        self.scan()
+        assert self.clip(0).exists() and not self.clip(0, 2).exists()
+        for name in ("scene_scores_allcam.csv", "insta360/own_scenes.json"):
+            assert "clip-002" not in (self.auto / name).read_text()
+
+    def test_one_broken_recording_does_not_stop_the_others(self):
+        self.broken = {self.stem(1)}
+        out = self.scan()
+        assert f"[{self.stem(1)}] ! failed: boom\n[{self.stem(1)}] of the SDK\n" in out
+        assert "[ 3/3] recordings ready, 1 failed" in out and f"try again: {self.stem(1)}" in out
+        assert self.clip(0).exists() and self.clip(2).exists() and not self.clip(1).exists()
+        self.broken = set()
+        self.scan()
+        assert self.stitched == [self.stem(1)] and self.clip(1).exists()
+
+    def test_every_line_of_a_recording_names_it(self):
+        lines = self.scan().split("recordings ready, 2 at once")[1].splitlines()
+        own = [ln for ln in lines if "clip " in ln or "stitching" in ln or "clips:" in ln]
+        assert len(own) == 12 and all(ln.startswith("[VID_") for ln in own)
+
+
+class TestCameraListChange:
+    def test_finds_the_cameras_of_the_last_scan(self):
+        from pipeline import _scan_id, _scanned_cameras
+        folders = ["helmet", "back", "360", "photos"]
+        old = _scan_id("SO400M|webli", ["helmet", "back"])
+        assert _scanned_cameras(old, "SO400M|webli", folders) == {"helmet", "back"}
+        assert _scanned_cameras(old, "ViT-H|dfn5b", folders) is None
+        assert _scanned_cameras(old, "SO400M|webli", ["helmet", "360"]) is None
+
+    def test_only_what_the_scan_made_goes(self, tmp_path):
+        from insta360_scan import save_manifest
+        from pipeline import _forget_other_sources
+        auto = tmp_path / "_autoframe"
+        source = tmp_path / "back" / "B.mp4"
+        source.parent.mkdir()
+        source.touch()
+        made = {"autocut": ["{}-clip-001.mp4"], "frames": ["{}-clip-001.jpg", "{}-clip-001_f0.jpg"],
+                "trimmed": ["{}-clip-001_t3.000.mp4"], "frame_raw_scores": ["{}.json"], "selected_peaks": ["{}.json"]}
+        for d, names in made.items():
+            (auto / d).mkdir(parents=True)
+            for n in names:
+                for src in ("H", "B"):
+                    (auto / d / n.format(src)).touch()
+        ours = auto / "autocut" / "B-360-clip-001.mp4"
+        photo = auto / "frames" / "P-photo-001.jpg"
+        ours.touch(), photo.touch()
+        (auto / "insta360").mkdir()
+        save_manifest(auto, [{"scene": "B-360-clip-001", "score": 0.1}], ["B-360"], {"B-360-clip-001": 6})
+        assert _forget_other_sources(auto, {"H"}) == 1
+        left = {f.name for d in made for f in (auto / d).iterdir()}
+        assert left == {n.format("H") for names in made.values() for n in names} | {ours.name, photo.name}
+        assert source.exists()
+
+
+class TestDefaultChronology:
+    def said(self, own="", common=""):
+        import configparser
+        from edit_plan import follows_the_day
+        cps = configparser.ConfigParser(), configparser.ConfigParser()
+        for cp, text in zip(cps, (own, common)):
+            cp.read_string("[music_driven]\n" + text)
+        return follows_the_day(*cps)
+
+    def test_off_unless_the_project_says_so(self):
+        assert self.said() is False and self.said(common="chronology = false") is False
+        assert self.said("chronology = true", "chronology = false") is True
+        assert self.said("chronology = false", "chronology = true") is False
+
+    def test_former_traditional_follows_the_day(self):
+        old = "ui_timeline_method = traditional\n"
+        assert self.said(old, "chronology = false") is True
+        assert self.said(old + "chronology = false") is False
+
+    def test_config_ini_and_the_window(self, tmp_path):
+        import configparser
+        root = Path(__file__).parent.parent
+        cp = configparser.ConfigParser()
+        cp.read(root / "config.ini")
+        assert cp.getboolean("music_driven", "chronology") is False
+        assert 'id="m-settings-chronology">' in (root / "webapp/static/index.html").read_text()
+        from webapp.routers.jobs import read_job_config, save_job_config
+        assert read_job_config(tmp_path)["chronology"] is False
+        save_job_config(tmp_path, {"chronology": True, "forward_yaw": "72"})
+        assert read_job_config(tmp_path)["chronology"] is True and read_job_config(tmp_path)["forward_yaw"] == "72"
+        save_job_config(tmp_path, {"forward_yaw": ""})
+        assert "forward_yaw_deg" not in (tmp_path / "config.ini").read_text()
 
 
 class TestDropStaleMarkers:
@@ -2017,7 +2281,7 @@ class TestWithoutChronology:
             run = type("T", (), {})()
             film(run, d, monkeypatch, ["helmet", "back"], photos)
             cfg = d / "config.ini"
-            cfg.write_text(cfg.read_text().replace("[music_driven]", f"[music_driven]\nchronology = {str(on).lower()}"))
+            cfg.write_text(cfg.read_text().replace("chronology = true", f"chronology = {str(on).lower()}"))
             capsys.readouterr()
             seq = run.p.run()
             _check_film(seq)
@@ -2410,7 +2674,7 @@ class TestPlaces:
     def film(self, tmp_path, monkeypatch, cams, photos=()):
         import json
         p = _Project(tmp_path, monkeypatch, n=200, music=_music(n=400), config=(
-            "[music_driven]\ndedup_similarity = 0\n[intro_outro]\nduration = 3\n"))
+            "[music_driven]\ndedup_similarity = 0\nchronology = true\n[intro_outro]\nduration = 3\n"))
         p.cams = {f"S{i}": cams[i % len(cams)] for i in range(10)}
         p.times = {f"S{i}": 1.79e9 + i * 3600 for i in range(10)}
         for i, s in enumerate(p.rows):
