@@ -896,6 +896,35 @@ async def find_threshold_iter(params: dict, work_dir: Path, target_sec: float):
         yield {"done": True, "error": "No result"}
 
 
+def _scan_id(backbone: str, cameras) -> str:
+    """Identity of the frame scores of a CLIP-first scan."""
+    import hashlib
+    return hashlib.sha256(f"{backbone}|{','.join(sorted(cameras))}".encode()).hexdigest()
+
+
+def _scanned_cameras(scan_id: str, backbone: str, folders: list[str]) -> set[str] | None:
+    """Which cameras the scan with this identity covered; None = it was made with
+    another backbone, or a camera folder is gone since."""
+    from itertools import combinations
+    folders = sorted(folders)[:12]
+    return next((set(cams) for n in range(len(folders) + 1) for cams in combinations(folders, n)
+                 if _scan_id(backbone, cams) == scan_id), None)
+
+
+def _forget_other_sources(auto_dir: Path, keep: set[str]) -> int:
+    """Delete what a scan made of any recording not in keep, 360 clips aside.
+    Returns the number of clips."""
+    from scene_id import is_photo, source_of
+    ours, clips = _i360_protected(auto_dir), 0
+    for folder in ("autocut", "frames", "trimmed", "frame_raw_scores", "selected_peaks"):
+        for f in (auto_dir / folder).glob("*.*"):
+            scene = re.sub(r"_(f\d+|t[\d.]+|enc)$", "", f.stem)
+            if source_of(scene) not in keep and scene not in ours and not is_photo(scene):
+                f.unlink()
+                clips += folder == "autocut"
+    return clips
+
+
 def _i360_protected(auto_dir: Path) -> set:
     """Scenes owned by the Insta360 360° scan (insta360_scan.py manifest).
     Cleanup below rebuilds clips/frames from normal sources only — deleting
@@ -1137,9 +1166,8 @@ async def run(params: dict, work_dir: Path,
         # camera's no-trim flag changes WHICH files were scanned, and the
         # no-trim clip reuses the "-clip-001" name of a scan clip, so stale
         # caches would silently keep the old behaviour.
-        _h_model_cur = _hashlib.sha256(
-            f"{_scan_model}|{_scan_pretrained}|{','.join(sorted(cameras_scan))}".encode()
-        ).hexdigest()
+        _scan_backbone = f"{_scan_model}|{_scan_pretrained}"
+        _h_model_cur = _scan_id(_scan_backbone, cameras_scan)
 
         _f_interval = auto_dir / "clip_interval.hash"
         _f_gap      = auto_dir / "clip_gap.hash"
@@ -1208,7 +1236,10 @@ async def run(params: dict, work_dir: Path,
             there = {p.stem for p in _clip_files}
             return sum(n not in there for n in names)
 
-        if _h_model_prev != _h_model_cur:
+        _scanned_before = _scanned_cameras(
+            _h_model_prev, _scan_backbone,
+            [d.name for d in work_dir.iterdir() if d.is_dir() and d != auto_dir]) if _h_model_prev else None
+        if _scanned_before is None:
             # A full scan must really rescore frames: clip_scan's resume logic
             # intentionally reuses per-file raw/peak JSON, so remove those
             # model-bound caches before launching it.
@@ -1229,6 +1260,15 @@ async def run(params: dict, work_dir: Path,
                         _cache_file.unlink(missing_ok=True)
             yield "  Prompts changed — full rescan with the scan backbone"
             _scan_phase = "all"
+        elif _h_model_prev != _h_model_cur:
+            # Other cameras, same model: clip_scan's per-file caches keep the
+            # recordings of a camera that was scanned before and still is.
+            _kept_cams = _scanned_before & set(cameras_scan)
+            _n_gone = _forget_other_sources(auto_dir, {f.stem for f in source_files
+                                                       if f.parent.name in _kept_cams})
+            yield (f"  Cameras changed — scores of {', '.join(sorted(_kept_cams)) or 'none'} kept, "
+                   f"{_n_gone} clip(s) of others cleared")
+            _scan_phase = "cameras"
         elif _h_interval_prev and _h_interval_cur != _h_interval_prev:
             # Interval actually changed — raw scores no longer valid
             _scan_phase = "all"
@@ -1280,6 +1320,7 @@ async def run(params: dict, work_dir: Path,
                 "all":       "full scan",
                 "reselect":  "re-select peaks (min_gap changed)",
                 "reextract": "re-extract clips (clip_dur changed)",
+                "cameras":   "recordings of new cameras",
                 "repair":    f"cutting {_missing if _scan_phase == 'repair' else 0} missing clip(s) again",
             }[_scan_phase]
             yield "[2/6] CLIP-first {} (interval={}s, clip={}s, gap={}s)...".format(
@@ -1323,7 +1364,7 @@ async def run(params: dict, work_dir: Path,
                 "CLIP_SCAN_CLIP_DUR_SEC":_p_dur,
                 "CLIP_SCAN_MIN_GAP_SEC": _p_gap,
                 # Its cache keeps every clip that is there and cuts only the others
-                "CLIP_SCAN_PHASE":       "all" if _scan_phase == "repair" else _scan_phase,
+                "CLIP_SCAN_PHASE":       "all" if _scan_phase in ("repair", "cameras") else _scan_phase,
                 **({"CLIP_BATCH_SIZE":  str(params["batch_size"])}  if params.get("batch_size")  else {}),
                 **({"CLIP_NUM_WORKERS": str(params["clip_workers"])} if params.get("clip_workers") else {}),
             }
@@ -1366,12 +1407,10 @@ async def run(params: dict, work_dir: Path,
             # seen as a change and invalidates the fallback's scores.
             _actual_f = auto_dir / "clip_scan_model.actual"
             if _actual_f.exists():
-                _f_model.write_text(_hashlib.sha256(
-                    f"{_actual_f.read_text().strip()}|{','.join(sorted(cameras_scan))}".encode()
-                ).hexdigest())
+                _f_model.write_text(_scan_id(_actual_f.read_text().strip(), cameras_scan))
             else:
                 _f_model.write_text(_h_model_cur)
-            if _scan_phase in ("all", "reselect", "repair"):
+            if _scan_phase in ("all", "reselect", "repair", "cameras"):
                 # Write prompts hash — clip_scan.py scored with current prompts
                 (auto_dir / "scores_prompts.hash").write_text(_hashlib.sha256(
                     (params.get("positive", "") + "\n---\n" + params.get("negative", "")).encode()
