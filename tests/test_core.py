@@ -4,6 +4,7 @@ Run: highlight-env/bin/python -m pytest tests/ -q
 No GPU, no ffmpeg, no network — everything here must stay runnable on a
 bare checkout.
 """
+import functools
 import os
 import time
 from pathlib import Path
@@ -459,7 +460,39 @@ class TestOpenSides:
         from roadside import blocked
         tree = [[t, 1.0 if t == 3 else 0.1] for t in range(20)]
         assert not blocked(tree, 0, 6) and blocked([[t, 0.8] for t in range(7)], 0, 6)
+        assert blocked([[t, 0.46] for t in range(7)], 0, 6) and not blocked([[t, 0.44] for t in range(7)], 0, 6)
         assert not blocked([], 0, 6) and not blocked([[t, 0.9] for t in range(5)], 10, 16)
+
+
+class TestSidesAgainstTheSun:
+    """A panorama, yaw 0 in its middle: the sun, the ground and what stands on the horizon."""
+
+    @staticmethod
+    def refused(yaw, ground, sun=90, rises=20):
+        import bike_view
+        import roadside as r
+        h, w = 256, 512
+        pano = np.full((h, w, 3), (235, 200, 170), np.uint8)
+        pano[int(h * (0.5 - rises / 180)):] = ground
+        x, y = int((sun / 360 + 0.5) * w), int(h * 0.3)
+        pano[y - 6:y + 6, x - 6:x + 6] = 255
+        axes = np.eye(3)
+        assert abs(r.sun_yaw(pano, axes) - sun) < 3
+        return r.against_the_sun([r.dark_share(pano, bike_view.facing(yaw) @ axes)] * 6, [r.sun_yaw(pano, axes)] * 6, yaw)
+
+    def test_a_black_slope_under_the_sun(self):
+        assert self.refused(90, (40, 30, 25))
+
+    def test_not_the_same_slope_with_the_sun_behind(self):
+        assert not self.refused(-90, (40, 30, 25))
+
+    def test_not_the_sea_nor_green_shade(self):
+        assert not self.refused(90, (150, 120, 90)) and not self.refused(90, (20, 45, 35))
+
+    def test_no_sun_no_verdict(self):
+        import roadside as r
+        assert r.sun_yaw(np.full((64, 128, 3), 90, np.uint8), np.eye(3)) is None
+        assert not r.against_the_sun([0.9] * 6, [None] * 6, 90)
 
 
 class TestAttitude:
@@ -538,8 +571,10 @@ class TestMomentsOfEveryView:
         shake = 0.3 * np.sin(np.arange(len(rows)) / b.SENSOR_HZ * 2 * np.pi * 5)
         rows[: 80 * b.SENSOR_HZ, 3] = shake[: 80 * b.SENSOR_HZ]                # then it stands
         rows[int(51.35 * b.SENSOR_HZ):int(52.35 * b.SENSOR_HZ), 5] = np.radians(-45)
-        mount = {"axes": np.eye(3), "outline": bike(145)}
+        mount = {"axes": np.eye(3), "outline": bike(145), "views": b.views(bike(145))}
         near = {"left": [[t, 0.9 if 20 <= t <= 26 else 0.1] for t in range(100)]}
+        unlit = lambda start: [(start + k, np.full((90, 180, 3), 128, np.uint8)) for k in range(6)]
+        refusals = functools.partial(refusals, pictures=unlit)
         refused = refusals(mount, rows, near, 6.0)
         assert not refused("right", 10) and refused("right", 53) == RIDER and not refused("rear", 53)
         assert refused("rear", 85) == refused("rear", 75) == STANDS
@@ -973,7 +1008,7 @@ class TestMakingClipsAgain:
         rear, right, marks = self.clip(0), self.clip(0, 2), self.record_rows()
         rear.write_text("made on the 29th")
         out = self.scan()
-        assert "3 clip(s) stay as they are" in out and "3 clip(s) of 3 recording(s) to make: changed: view angles, tracking, rule for sides" in out
+        assert "3 clip(s) stay as they are" in out and "3 clip(s) of 3 recording(s) to make: changed: view angles, tracking" in out
         assert self.windows == [147.0] * 3 and rear.read_text() == "made on the 29th" != right.read_text()
         assert self.record_rows() == marks and [f.suffix for f in self.done.iterdir()] == [".json"] * 3
         assert "to make" not in self.scan() and not self.stitched
@@ -988,15 +1023,44 @@ class TestMakingClipsAgain:
         # Something close at 150 s, open at 200 s, and a rear moment better than the old one
         self.found = {"rows": [(50.0, "rear", 0.3), (100.0, "rear", 0.9), (150.0, "right", 0.2), (200.0, "right", 0.1)],
                       "seated": [], "near": {"right": [[t, 0.9 if t < 180 else 0.1] for t in range(300)]}}
-        self.mp.setattr(self.i.roadside, "RULE", ["another"])
         self.scan("--clips", "rear 1, right 1")                     # another choice: everything is looked at again
         assert sorted(set(self.windows)) == [97.0, 197.0]
         rear = self.clip(0).read_text()
         self.found["rows"].append((250.0, "rear", 2.0))
-        self.mp.setattr(self.i.roadside, "RULE", ["a third"])
-        out = self.scan("--clips", "rear 1, right 1")               # the same choice: only the side
-        assert set(self.windows) == {197.0} and "3 clip(s) stay" in out and "changed: rule for sides" in out
-        assert "hidden by something close to the road: right 6" in out and self.clip(0).read_text() == rear
+        assert "to make" not in self.scan("--clips", "rear 1, right 1")     # the same choice, and both clips still hold
+        self.found["near"]["right"] = [[t, 0.1 if t < 180 else 0.9] for t in range(300)]
+        out = self.scan("--clips", "rear 1, right 1")
+        assert set(self.windows) == {147.0} and "3 clip(s) stay" in out and ": " + self.i.NEAR in out
+        assert "hidden by something close to the road: right" in out and self.clip(0).read_text() == rear
+
+    def climb(self, start=20.0, stop=120.0, go=260.0, end=295.0):
+        """A ride up to a summit in the second recording; its bike stands from stop to go."""
+        import json
+        me = self.stem(1)
+        self.mp.setattr(self.i.gravel, "clock", lambda *a, **k: {self.stem(k): 1000.0 * k for k in range(3)})
+        self.auto.mkdir(exist_ok=True)
+        (self.auto / "gravel.json").write_text(json.dumps({"ride": {
+            "from": [me, start], "start": [me, start], "stop": [me, stop], "go": [me, go], "end": [me, end]}}))
+
+    def test_a_climb_gets_clips_of_its_own_and_the_others_stay(self):
+        self.found["rows"] = [(float(t), v, 0.2 + t % 7 / 100) for t in range(1, 300, 2) for v in ("rear", "left", "right")]
+        self.scan("--clips", "rear 1, left 1, right 1")
+        before = {f.name: f.read_text() for f in (self.auto / "autocut").glob("*.mp4")}
+        rows = self.record_rows()
+        self.climb()
+        out = self.scan("--clips", "rear 1, left 1, right 1")
+        clips = {f.name: f.read_text() for f in (self.auto / "autocut").glob("*.mp4")}
+        assert {n: clips[n] for n in before} == before and "9 clip(s) stay" in out
+        extra = {n: c for n, c in self.record(1)["clips"].items() if self.i.gravel.is_extra(f"x-clip-{n}")}
+        assert len(clips) - len(before) == len(extra) >= 4 and set(self.stitched) == {self.stem(1)}
+        assert {c["view"] for c in extra.values() if c["ts"] >= 120} == {"rear"}
+        assert all(20 <= c["ts"] and c["ts"] + 6 <= 260 for c in extra.values())
+        now = self.record_rows()
+        assert {n: now[n] for n in rows} == rows and len(now) == len(clips)
+        assert "to make" not in self.scan("--clips", "rear 1, left 1, right 1") and not self.stitched
+        (self.auto / "gravel.json").write_text('{"ride": {"why": "none"}}')
+        self.scan("--clips", "rear 1, left 1, right 1")
+        assert {f.name: f.read_text() for f in (self.auto / "autocut").glob("*.mp4")} == before and self.record_rows() == rows
 
     def test_blocked_sides_are_reported(self):
         self.found = {"rows": [(50.0, "rear", 0.3), (100.0, "rear", 0.2), (150.0, "right", 0.2)], "seated": [],
@@ -4215,3 +4279,206 @@ class TestTasteModel:
         got = frame_store.load(tmp_path, "m|x")
         assert {k: v.shape for k, v in got.items()} == {"a": (1, 3), "b": (2, 3)} and got["b"].all()
         assert frame_store.load(tmp_path, "other") == {} and frame_store.backbone(tmp_path) == "m|x"
+
+
+# ── gravel.py: the gravel road up to a summit ────────────────────────────────
+
+class TestGravelRoad:
+    """A day as (minutes, gravel?, stands?) one after the other."""
+
+    @staticmethod
+    def find(*day):
+        import gravel
+        g, s = [], []
+        for minutes, on_gravel, stands in day:
+            g += [5.0 if on_gravel else 1.0] * int(minutes * 6)
+            s += [stands] * int(minutes * 6)
+        got = gravel.find([k * gravel.STEP_SEC for k in range(len(g))], g, np.array(s))
+        return {k: v if k == "why" else round(v / 60) for k, v in got.items()}
+
+    ROAD, STOP = (60, False, False), (10, False, True)
+
+    def test_up_a_long_stop_and_down(self):
+        assert self.find(self.ROAD, (5, True, False), self.STOP, (4, True, False), self.ROAD) == {
+            "from": 60, "start": 60, "stop": 65, "go": 75, "end": 79}
+
+    def test_short_breaks_and_stops_do_not_divide_it(self):
+        got = self.find(self.ROAD, (1, True, False), (4, True, True), (3, True, False), (0.7, False, False), (3, True, False),
+                        (9, True, True), (4, True, False), self.ROAD)
+        assert got["from"] == 60 and got["start"] == 65 and got["stop"] == 72 and got["go"] == 81
+
+    def test_what_is_no_climb(self):
+        assert "no gravel" in self.find(self.ROAD, self.STOP, self.ROAD)["why"]
+        assert "no gravel" in self.find(self.ROAD, (1, True, False), self.STOP, (0.5, True, False), self.ROAD)["why"]      # a yard
+        assert "no long stop" in self.find(self.ROAD, (15, True, False), self.ROAD)["why"]
+        assert "no long stop" in self.find(self.ROAD, (6, True, False), self.STOP, self.ROAD)["why"]
+        assert "much of the day" in self.find((50, True, False), self.STOP, (30, True, False))["why"]
+        assert "why" in self.find()
+
+    def test_time_without_the_camera_is_not_ridden(self):
+        import gravel
+        times = [10.0 * k for k in range(6)] + [5000 + 10.0 * k for k in range(6)]
+        assert "0 min" not in gravel.find(times, [5.0] * 12, np.zeros(12, bool))["why"]
+        assert "(2 min" in gravel.find(times, [5.0] * 12, np.zeros(12, bool))["why"]
+
+    def test_kept_by_recording_so_a_new_clock_moves_it(self):
+        import gravel
+        ride = {"start": 130.0, "stop": 250.0}
+        saved = {"ride": gravel.anchored(ride, {"A": 100.0, "B": 200.0}, {"A": [0, 50], "B": [0, 60]})}
+        assert gravel.ride_of(saved, {"A": 100.0, "B": 200.0}) == ride
+        assert gravel.ride_of(saved, {"A": 107.0, "B": 207.0}) == {"start": 137.0, "stop": 257.0}
+        assert "gone" in gravel.ride_of(saved, {"A": 100.0})["why"] and "Analyze" in gravel.ride_of({}, {})["why"]
+
+    def test_clips_are_added_only_where_there_are_too_few(self):
+        import gravel
+        ride = {"from": 0, "start": 0.0, "stop": 600.0, "go": 900.0, "end": 1100}
+        scored = [(float(t), t % 50) for t in range(0, 1200, 4)]
+        new = gravel.more_moments(ride, scored, [50.0, 100.0, 150.0, 700.0], 12.0)
+        where = gravel.parts(ride)
+        count = {n: sum(a <= t <= b for t in new) for n, (a, b) in where.items()}
+        assert count == {"start": 0, "climb": 3, "arrival": 1, "summit": 1}
+        assert all(abs(a - b) >= gravel.PART_GAP_SEC for i, a in enumerate(new) for b in [*new[:i], 700.0])
+
+
+    RIDE = {"from": 0.0, "start": 0.0, "stop": 200.0, "go": 500.0, "end": 700.0}
+
+    def test_the_way_back_and_a_parked_bike_do_not_tell_it(self):
+        import gravel
+        def clips(*what):
+            return [{"scene": f"{at}", "time": float(at), "end": at + 10.0, "duration": 10.0, "role": "ab"[i % 2],
+                     "static": kind == "static", "way_360": "left" if kind == "360" else ""} for i, (at, kind) in enumerate(what)]
+        def tell(*what):
+            return [s["clip"]["scene"] for s in gravel.tell(self.RIDE, clips(*what), [4.0] * 4, ["a", "b", "a", "b"], lambda c, d: (0.5, 1.0))]
+        assert tell((10, ""), (90, ""), (150, ""), (250, "static")) == ["10", "90", "150", "250"]
+        assert not tell((10, ""), (90, ""), (150, ""), (600, ""))                       # down again
+        assert not tell((10, "static"), (90, ""), (150, ""), (250, ""))
+        assert tell((10, ""), (90, ""), (150, ""), (250, "360"), (30, "static"))
+        still = clips((10, ""), (90, "360"), (150, ""), (250, ""))
+        still[1]["static"] = True                                                       # far hills move little
+        assert gravel.tell(self.RIDE, still, [4.0] * 4, ["a", "b", "a", "b"], lambda c, d: (0.5, 1.0))
+        assert not tell((10, ""), (90, ""), (93, ""), (250, ""))                         # one moment twice
+
+    def test_on_gravel_a_rider_may_sit_in_another_way(self):
+        import insta360_scan as i
+        rows = [(float(t), v, 0.1) for t in range(1, 700, 2) for v in ("rear", "left", "right")]
+        seated = [(t, 0.9 if t > 200 else 0.4 if t > 60 else 0.0) for t in np.arange(1.0, 700, 2)]      # cut off at first
+        got = i.windows_of_the_climb(self.RIDE, 0.0, {"rows": rows, "seated": seated}, 700.0, 6.0, 2.0,
+                                     lambda view, start: "wall" if view == "right" else "", [])
+        assert got and all(60 < w["ts"] < 500 for w in got)
+        assert {w["view"] for w in got if w["ts"] < 200} == {"rear", "left"} and {w["view"] for w in got if w["ts"] >= 200} == {"rear"}
+        assert sum(200 <= w["ts"] <= 224 for w in got) == 1
+
+
+class TestClimbStory:
+    """Twelve recordings of 1000 s by two cameras side by side; in a and b number 2 the gravel."""
+    RIDE = {"from": 2100, "start": 2100, "stop": 2500, "go": 2800, "end": 2950}
+
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        def make(ride=True, option="", chronology=False, music=None):
+            import json
+            p = _Project(tmp_path, monkeypatch, n=1, music=music, config=(
+                f"[music_driven]\ndedup_similarity = 0\ncam_pattern = ab\nchronology = {chronology}\n{option}\n[job]\ncameras = a,b\n"))
+            p.rows.clear()
+            p.times = {f"{c}{k}": 1000.0 * k for c in "ab" for k in range(6)}
+            p.cams = {s: s[0] for s in p.times}
+            for c in "ab":
+                for k in range(6):
+                    for n in range(16):
+                        self.clip(p, f"{c}{k}-clip-{n + 1:03d}", n * 60 + 7 * (c == "b"), 0.3 + (n * 7 + k) % 11 / 100)
+            if ride:
+                for c in "ab":
+                    for n, at in enumerate((130, 210, 330, 420, 520, 640)):
+                        self.clip(p, f"{c}2-clip-{501 + n}", at + 20 * (c == "b"), 0.35, 1.0 if at > 500 else 20.0)
+            (p.auto / "gravel.json").write_text(json.dumps({"ride": (
+                {k: ["a2", v - 2000] for k, v in self.RIDE.items()} if ride else {"why": "no gravel road in the day"})}))
+            return p
+        return make
+
+    @staticmethod
+    def clip(p, scene, at, score, motion=20.0):
+        p.rows[scene] = {"score": score, "avg_brightness": 120, "offset_sec": at}
+        p.durs[scene], p.motion[scene] = 10.0, motion
+
+    def story(self, seq):
+        """How many shots at the end are of the climb; none of its material may play before them."""
+        there = [self.RIDE["from"] <= (s["shot_at"] or 0) < self.RIDE["end"] for s in seq]
+        n = there[::-1].index(False)
+        assert not any(there[4:len(seq) - n]), "gravel outside of the story"
+        return n
+
+    @pytest.mark.parametrize("chronology", [False, True])
+    def test_closes_the_film_in_the_order_of_the_ride(self, project, capsys, chronology):
+        seq = project(chronology=chronology).run()
+        _check_film(seq)
+        n = self.story(seq)
+        times = [s["shot_at"] for s in seq[-n:]]
+        assert 4 <= n <= 6 and times == sorted(times) and times[0] < 2300 < 2500 <= times[-1] < 2800
+        assert sum(t >= 2500 for t in times) <= 2 and any(2260 <= t < 2500 for t in times)
+        assert all(b - a >= 5 for a, b in zip(times, times[1:]))
+        assert "".join(s["camera"] for s in seq) == ("ab" * len(seq))[:len(seq)]          # also where the story begins
+        assert not any(2440 < s["shot_at"] < 2860 for s in seq[:4])                      # the opening gives nothing away
+        lines = [x for x in capsys.readouterr().out.splitlines() if "Gravel climb" in x]
+        assert len(lines) == 1 and f"{n} shots close the film, summit at" in lines[0]
+
+    def test_a_pattern_written_out_is_the_same_pattern(self, project):
+        p = project()
+        config = p.root / "config.ini"
+
+        def shots():
+            return [(s["scene"], round(s["duration"], 3)) for s in p.run()]
+        short = shots()
+        config.write_text(config.read_text().replace("cam_pattern = ab\n", "cam_pattern = ababab\n"))
+        assert shots() == short and max(d for _, d in short) < 7
+
+    def test_a_render_plays_the_same(self, project):
+        p = project()
+        assert [s["scene"] for s in p.run()] == [s["scene"] for s in p.run(dry_run=False)]
+
+    def test_no_gravel_the_film_of_before(self, project, capsys):
+        p = project(ride=False)
+        without = p.run()
+        assert "Gravel climb: none, no gravel road in the day" in capsys.readouterr().out
+        (p.auto / "gravel.json").unlink()
+        assert p.run() == without
+
+    @pytest.mark.parametrize("why", ["off", "too few"])
+    def test_clips_cut_for_a_story_that_is_not_told_change_nothing(self, project, tmp_path, capsys, why):
+        import json
+        p = project(option="climb_story = false" if why == "off" else "")
+        if why != "off":
+            (p.auto / "gravel.json").write_text(json.dumps({"ride": {
+                k: ["a2", v] for k, v in {"from": 500, "start": 500, "stop": 930, "go": 995, "end": 999}.items()}}))
+        got = p.run()
+        assert "Gravel climb: none, " + ("climb_story is off" if why == "off" else "the one from") in capsys.readouterr().out
+        assert not any("clip-5" in s["scene"] for s in got)
+        for s in [s for s in p.rows if "clip-5" in s]:
+            del p.rows[s]
+        assert p.run() == got
+
+    def test_a_ban_and_a_star(self, project):
+        p = project()
+        told = [s["scene"] for s in p.run()[-4:]]
+        again = p.run({told[1]: "ban"})
+        assert told[1] not in {s["scene"] for s in again} and self.story(again) >= 4
+        star = "b2-clip-504"
+        seq = p.run({star: "include"})
+        assert star in [s["scene"] for s in seq[-self.story(seq):]]
+        descent = "a2-clip-015"                                            # 2840, on the way down: starred, so it plays
+        assert descent in {s["scene"] for s in p.run({descent: "include"})}
+
+    def test_one_photo_of_the_summit_before_the_last_shot(self, project, tmp_path, monkeypatch):
+        import json
+        from PIL import Image
+        p = project(music=_music(240))
+        taken = {"top1.jpg": 2600.0, "top2.jpg": 2650.0, "sea.jpg": 4100.0}
+        for name in taken:
+            Image.new("RGB", (160, 90)).save(tmp_path / name)
+        (p.auto / "photo_selection.json").write_text(json.dumps({"photos": [str(tmp_path / n) for n in taken]}))
+        monkeypatch.setattr("media_probe.photo_epoch", lambda f: taken[f.name])
+        seq = p.run()
+        kinds = [s.get("type") == "photo" for s in seq]
+        assert sum(kinds) == 2 and kinds[-2] and "top" in seq[-2]["path"] and seq[-1]["shot_at"] >= 2500
+        ridden = [s["camera"] for s in seq if s.get("type") != "photo"]
+        assert "".join(ridden) == ("ab" * len(ridden))[:len(ridden)]
+        assert self.story(seq) >= 5
