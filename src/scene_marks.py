@@ -18,8 +18,13 @@ RENAMED_FILE = "renamed_scenes.json"     # {old: new}, left by insta360_scan.ren
 MIN_SHARED = 0.5     # of the shorter scene
 _TOLERANCE_S = 0.1   # offset_sec is stored with 1-3 decimals
 
-# {scene: (start, length)}; a value is None when unknown
-Positions = dict[str, tuple[float | None, float | None]]
+# {scene: (start, length[, view])}; a value is None when unknown. view: which way a clip of
+# the 360 camera looks, the same moment in another view is another clip.
+Positions = dict[str, tuple]
+
+
+def _view(position: tuple) -> str:
+    return position[2] if len(position) > 2 else ""
 
 
 def _num(value) -> float | None:
@@ -47,18 +52,19 @@ def read_positions(auto_dir: Path) -> Positions:
     if not scores.exists():
         return {}
     with open(scores, newline="") as fh:
-        offsets = {r["scene"]: _num(r.get("offset_sec"))
-                   for r in csv.DictReader(fh) if r.get("scene")}
+        rows = {r["scene"]: r for r in csv.DictReader(fh) if r.get("scene")}
     lengths = {k.removesuffix(".mp4"): _num(v)
                for k, v in _read_json(auto_dir / "duration_cache.json").items()}
     detected = _read_scene_times(auto_dir / "csv")
     positions: Positions = {}
-    for scene, start in offsets.items():
+    for scene, row in rows.items():
         if is_photo(scene):
             continue
+        start = _num(row.get("offset_sec"))
         csv_start, csv_length = detected.get(scene, (None, None))
         positions[scene] = (csv_start if start is None else start,
-                            lengths.get(scene) if csv_length is None else csv_length)
+                            lengths.get(scene) if csv_length is None else csv_length,
+                            *([row["view"]] if row.get("view") else []))
     return positions
 
 
@@ -74,26 +80,26 @@ def snapshot(auto_dir: Path) -> None:
 
 
 def _same(a, b) -> bool:
-    """Same start and, where both are known, same length."""
-    (start_a, len_a), (start_b, len_b) = a, b
-    return (start_a is not None and start_b is not None
+    """Same start and view and, where both are known, same length."""
+    (start_a, len_a), (start_b, len_b) = a[:2], b[:2]
+    return (_view(a) == _view(b) and start_a is not None and start_b is not None
             and abs(start_a - start_b) < _TOLERANCE_S
             and (len_a is None or len_b is None or abs(len_a - len_b) < _TOLERANCE_S))
 
 
 def _find(scene: str, old: Positions, new: Positions, by_source: dict) -> str | None:
     """The scene that now shows what `scene` showed, or None."""
-    start, length = old.get(scene, (None, None))
+    start, length = old.get(scene, (None, None))[:2]
     if start is None:
         return None
-    if scene in new and _same(new[scene], (start, length)):
+    if scene in new and _same(new[scene], old[scene]):
         return scene
     if not length:
         return None
     shared = []
     for name in by_source.get(source_of(scene), ()):
-        n_start, n_length = new[name]
-        if n_start is None or not n_length:
+        n_start, n_length = new[name][:2]
+        if n_start is None or not n_length or _view(new[name]) != _view(old[scene]):
             continue
         common = min(start + length, n_start + n_length) - max(start, n_start)
         if common > 0 and common >= MIN_SHARED * min(length, n_length):

@@ -20,6 +20,7 @@ Output:
 from __future__ import annotations
 
 import csv
+from collections import Counter
 from datetime import datetime
 import json as _json
 import os
@@ -377,6 +378,7 @@ def last_shot_end(music_path: Path, duration: float, card: float,
     return end
 
 
+from cameras import CAMERA_360, film_roles, recordings
 from picture import camera_looks, picture_info, shot_vf
 from media_probe import (exact_frames, snap_frames, title_card_sec,
                          load_motion_cache, motion_cache_lookup)
@@ -668,6 +670,12 @@ def main_session(starts: dict[str, float], duration_of, max_gap: float = 86400.0
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+def ways_of_360(edit: list[dict]) -> str:
+    """How many shots look which way, '' when no 360 clip knows its view."""
+    ways = [e["clip"].get("way_360") for e in edit if e.get("camera") == CAMERA_360]
+    return ", ".join(f"{n} {way or 'of no known view'}" for way, n in Counter(ways).most_common()) if any(ways) else ""
+
+
 def assemble(
     work_dir:       Path,
     music_path:     Path,
@@ -842,7 +850,6 @@ def assemble(
             except ValueError: pass
     _src_cam_map: dict[str, str] = {}
     _cam_src_path = auto_dir / "camera_sources.csv"
-    from cameras import CAMERA_360, film_roles, recordings
     _sources = recordings(work_dir)
     if _cam_src_path.exists():
         with open(_cam_src_path) as _csf:
@@ -981,7 +988,7 @@ def assemble(
                 continue
             _rng = _clip_range(scene)
             clips.append({
-                "scene": scene, "score": score, "path": path, "duration": dur, "camera": _cam, "role": _roles.get(_cam, _cam),
+                "scene": scene, "score": score, "path": path, "duration": dur, "camera": _cam, "role": _roles.get(_cam, _cam), "way_360": row.get("view") or "",
                 "source": _clip_source(scene), "aesthetic": _num(row, "aesthetic_score"),
                 "motion_peak": motion["peak"] if motion else dur / 2,
                 "motion_level": motion["lvl"] if motion else float("nan"),
@@ -1386,6 +1393,8 @@ def assemble(
     _b = _roles.get(CAMERA_360)
     if _b and _b != CAMERA_360:
         print(f"  Second camera: {_cams.get(_b, 0)} shots from {_b}, {_cams.get(CAMERA_360, 0)} from {CAMERA_360}")
+    if _ways := ways_of_360(edit):
+        print(f"  360 shots: {_ways}")
     if _pattern:
         print(f"  Pattern '{_cam_pattern}': " + (f"{len(_departures)} departure(s)" if _departures else "kept in every shot"))
         for d in _departures:
