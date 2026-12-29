@@ -14,6 +14,7 @@ Pipeline zamienia surowy materiał z całego dnia w highlight reel bez ręcznego
 | 4 | Ekstrakcja 3 klatek per klip (_f0/_f1/_f2 = 25/50/75%) → `_autoframe/frames/` |
 | 5 | Scoring CLIP na GPU — CLIP-first: model z `[clip_scan]` (domyślnie SigLIP2 SO400M); Traditional: model z `[clip_scoring]` → `scene_scores.csv` / `scene_scores_allcam.csv` |
 | 5b | GPS annotation (opcjonalne) — exiftool extraktuje ścieżkę GPS z plików Insta360; prędkość i kąt obrotu per scena dodawane do CSV jako `gps_speed_max`, `gps_turn_max`; blendowane ze score CLIP gdy `gps_weight > 0` |
+| 5c | Szuter (CLIP-first) — klatka co 10 s z pierwszej kamery porównana z opisami szutru i asfaltu (`gravel.py`); szutrowy podjazd na szczyt dostaje dodatkowe klipy do historii na końcu filmu → `gravel.json` |
 
 Wyniki kroków 1–5 są cache'owane — ponowne uruchomienie pomija już przetworzone etapy.
 
@@ -238,6 +239,7 @@ The pipeline turns a full day of raw footage into a highlight reel without manua
 | 4 | Key frame extraction — 3 frames per clip (_f0/_f1/_f2 = 25/50/75%) → `_autoframe/frames/` |
 | 5 | CLIP scoring on GPU — CLIP-first: `[clip_scan]` model (default SigLIP2 SO400M); Traditional: `[clip_scoring]` model → `scene_scores.csv` / `scene_scores_allcam.csv` |
 | 5b | GPS annotation (optional) — exiftool extracts GPS track from Insta360 MP4s; per-scene speed + turn rate added to CSV; blended into CLIP score when `gps_weight > 0` |
+| 5c | Gravel (CLIP-first) — a frame every 10 s of the first camera compared with texts about gravel and asphalt (`gravel.py`); a gravel road up to a summit gets more clips for the story that closes the film → `gravel.json` |
 
 Steps 1–5 results are cached — rerunning skips already-processed stages.
 

@@ -63,6 +63,13 @@ def sampled_frame_ts(i: int, interval: float, dur: float) -> float:
     return min((i + 0.5) * interval, dur)
 
 
+def preview_of(video: Path) -> Path:
+    """The small copy the camera records beside a video (Insta360 .lrv, DJI .LRF), or itself."""
+    names = {video.stem.replace("VID_", "LRV_").replace("_00_", "_11_").lower() + ".lrv",
+             video.stem.lower() + ".lrv", video.stem.lower() + ".lrf"}
+    return next((f for f in sorted(video.parent.iterdir()) if f.name.lower() in names), video)
+
+
 def keyframe_times(path, ffmpeg: str = "ffmpeg") -> list[float]:
     """Times of the video keyframes, read without decoding. [] on failure."""
     r = subprocess.run(

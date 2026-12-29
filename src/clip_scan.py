@@ -31,9 +31,11 @@ Environment variables:
   CLIP_SCAN_MIN_GAP_SEC    minimum seconds between clips (default 30)
   CLIP_SCAN_SMOOTH         rolling-average window in frames (default 3)
   CLIP_SCAN_THRESHOLD      minimum score to consider as a peak (default 0.0)
-  CLIP_SCAN_PHASE          all | reselect | reextract | frames | taste (default: all)
+  CLIP_SCAN_PHASE          all | reselect | reextract | gravel | frames | taste (default: all)
                            frames: only score several frames of every clip in
                            autocut/ → frame_scores.json (cached per clip)
+                           gravel: look for the gravel road up to a summit and cut
+                           the clips the film needs of it, see gravel.py
 """
 import configparser
 import csv
@@ -62,9 +64,10 @@ import torch
 import open_clip
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
-from media_probe import expr_sum, keyframe_times, nearest_keyframes, sampled_frame_ts
+from media_probe import expr_sum, keyframe_times, nearest_keyframes, preview_of, sampled_frame_ts
 from picture import sdr_vf
 import frame_store
+import gravel
 
 # ── Config ────────────────────────────────────────────────────────────────────
 _script_dir = Path(__file__).resolve().parent
@@ -92,7 +95,7 @@ MIN_GAP_SEC   = float(_e("CLIP_SCAN_MIN_GAP_SEC",  "30"))
 SMOOTH_WIN    = int(_e("CLIP_SCAN_SMOOTH", "3"))
 SCORE_FLOOR   = float(_e("CLIP_SCAN_THRESHOLD", "0.0"))
 NEG_WEIGHT    = _cfg.getfloat("clip_scoring", "neg_weight", fallback=0.5)
-CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract | frames | taste
+CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract | gravel | frames | taste
 GPS_PEAK_WEIGHT  = float(_cfg.get("scene_selection", "gps_weight",               fallback="0.0") or "0.0")
 GPS_ALT_THRESH_M = float(_cfg.get("scene_selection", "gps_altitude_threshold_m", fallback="400.0") or "400.0")
 
@@ -590,7 +593,7 @@ def _write_motion_cache(auto_dir: Path, autocut_dir: Path, clips: list[dict],
             if res:
                 _mcache[res[0]] = res[1]
                 _new += 1
-    _valid = {c["scene"] for c in clips}
+    _valid = {n for n in _mcache if (autocut_dir / f"{n}.mp4").exists()}
     save_motion_cache(_mc_path, _mcache, _valid)
     print(f"  Motion cache: {_new} new, {len(clips) - _new} reused ({len(clips)} clips)")
 
@@ -767,7 +770,7 @@ else:
 print(f"Source files: {len(source_files)}")
 
 # Write camera_sources.csv
-if CAMERAS:
+if CAMERAS and CLIP_SCAN_PHASE != "gravel":
     with open(CAM_SOURCES, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(["source", "camera"])
         for sf in source_files:
@@ -780,6 +783,164 @@ autocut_dir.mkdir(parents=True, exist_ok=True)
 frames_dir.mkdir(parents=True, exist_ok=True)
 
 all_clips: list[dict] = []
+
+
+# ── Phase: gravel ────────────────────────────────────────────────────────────
+
+def _measure_road(road: list[Path], saved: dict, key: str) -> dict[str, dict]:
+    """{recording: {"t", "gravel", "riding", …}} of the camera that looks ahead; only new and
+    changed recordings are looked at."""
+    from concurrent.futures import ThreadPoolExecutor
+    from media_probe import motion_cache_fingerprint
+    prints = {src.stem: list(motion_cache_fingerprint(src) or (0, 0)) for src in road}
+    known = saved.get("files", {}) if saved.get("key") == key else {}
+    files = {n: f for n, f in known.items() if f["file"] == prints.get(n)}
+    todo = [src for src in road if src.stem not in files]
+    if not todo:
+        return files
+
+    def pictures(src: Path, folder: Path) -> tuple[list[Path], float]:
+        folder.mkdir()
+        small = preview_of(src)
+        subprocess.run([FFMPEG, "-v", "error", *_hw(small), "-threads", "2", "-skip_frame", "nokey", "-i", str(small),
+                        "-an", "-vf", f"fps=1/{gravel.STEP_SEC},scale=960:-2", "-q:v", "4", f"{folder}/%05d.jpg"],
+                       capture_output=True)
+        return sorted(folder.glob("*.jpg")), _probe_duration(src)
+
+    texts, t0 = None, time.time()
+    with tempfile.TemporaryDirectory(prefix="gravel_") as tmp, ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(pictures, src, Path(tmp) / src.stem) for src in todo]
+        for n, (src, job) in enumerate(zip(todo, jobs), 1):
+            (found, dur), seen = job.result(), {}
+            _score_frames(found, seen)
+            if not seen:
+                print(f"  ! {src.name}: no pictures, the road cannot be told")
+                continue
+            if texts is None:
+                with torch.no_grad():
+                    rows = {k: _model.encode_text(_tokenizer(list(v)).to(DEVICE)) for k, v in gravel.TEXTS.items()}
+                texts = {k: (r / r.norm(dim=-1, keepdim=True)).float().cpu().numpy() for k, r in rows.items()}
+            like_gravel, riding = gravel.measures(np.stack(list(seen.values())).astype(np.float32), texts)
+            times = [round(sampled_frame_ts(int(Path(p).stem) - 1, gravel.STEP_SEC, dur), 1) for p in seen]
+            files[src.stem] = {"file": prints[src.stem], "t": times, "gravel": like_gravel, "riding": riding}
+            print(f"  [{n}/{len(todo)}] {src.name}: {len(times)} pictures of the road, {time.time() - t0:.0f}s so far", flush=True)
+    return files
+
+
+def _cut_for_the_story(ride: dict, epochs: dict[str, float]) -> dict[str, dict]:
+    """{scene: {"start", "dur", "score"}} of the clips every camera lacks to tell the ride;
+    those that are not there yet are cut."""
+    by_camera: dict[str, list[Path]] = {}
+    for src in source_files:
+        if src.stem in epochs:
+            by_camera.setdefault(src.parent.name, []).append(src)
+    extra = {}
+    for files in by_camera.values():
+        scored, have, of = [], [], {}
+        for src in files:
+            begun = epochs[src.stem]
+            try:
+                raw = _json.loads((_raw_scores_dir / f"{src.stem}.json").read_text())
+                peaks = _json.loads((_peaks_dir / f"{src.stem}.json").read_text())["peaks"]
+            except (OSError, ValueError, KeyError):
+                continue
+            last = max(raw["timestamps"], default=0) - CLIP_DUR_SEC / 2
+            for t, score in zip(raw["timestamps"], _smooth(raw["scores"], SMOOTH_WIN)):
+                if CLIP_DUR_SEC / 2 <= t <= last:
+                    scored.append((begun + t, score))
+                    of[begun + t] = (src, t, score)
+            have += [begun + _peak_clip_start(p) + CLIP_DUR_SEC / 2 for p in peaks]
+        numbers: dict[str, int] = {}
+        for at in gravel.more_moments(ride, scored, have, CLIP_DUR_SEC):
+            src, t, score = of[at]
+            n = numbers[src.stem] = numbers.get(src.stem, gravel.FIRST_NUMBER - 1) + 1
+            extra[f"{src.stem}-clip-{n:03d}"] = {"src": src, "ts": t, "score": score, "dur": CLIP_DUR_SEC,
+                                                 "start": round(t - CLIP_DUR_SEC / 2, 3)}
+    return extra
+
+
+def _gravel_road() -> None:
+    from media_probe import motion_cache_fingerprint
+    print("Gravel road up to a summit:")
+    saved = gravel.read(AUTO_DIR)
+    key = f"{_SCAN_MODEL}|{_SCAN_PRETRAINED}|{gravel.STEP_SEC}|{_json.dumps(gravel.TEXTS, sort_keys=True)}"
+    epochs = gravel.clock(WORK_DIR, FFPROBE)
+    road = [f for f in source_files if f.stem in epochs and (not CAMERAS or f.parent.name == AUDIO_CAM)]
+    files = saved.get("files", {})
+    if not _cfg.getboolean("music_driven", "climb_story", fallback=True):
+        ride = {"why": "climb_story is off"}
+    elif not road:
+        ride = {"why": "no camera looks at the road"}
+    else:
+        files = _measure_road(road, saved, key)
+        if _active_scan_model != _SCAN_MODEL:
+            key = "fallback model"
+        rows = sorted((epochs[stem] + t, g, r) for stem, f in files.items()
+                      for t, g, r in zip(f["t"], f["gravel"], f["riding"]))
+        times = [r[0] for r in rows]
+        stands = gravel.stands_in([r[2] for r in rows])
+        for i, known in gravel.standing(WORK_DIR, times, epochs).items():
+            stands[i] |= known
+        ride = gravel.find(times, [r[1] for r in rows], stands)
+    extra = {} if "why" in ride else _cut_for_the_story(ride, epochs)
+
+    before = saved.get("extra", {})
+    made = {}
+    for scene, e in extra.items():
+        clip, src = autocut_dir / f"{scene}.mp4", e.pop("src")
+        old = before.get(scene, {})
+        if (all(old.get(k) == e[k] for k in ("ts", "start", "dur"))
+                and old.get("file") == list(motion_cache_fingerprint(clip) or ())
+                and (frames_dir / f"{scene}_f0.jpg").exists()):
+            made[scene] = old
+        elif _extract_clip(src, e["start"], e["dur"], clip):
+            _extract_single_frame(src, e["ts"], frames_dir / f"{scene}_f0.jpg", _probe_duration(src))
+            made[scene] = {**e, "file": list(motion_cache_fingerprint(clip))}
+    for scene in before.keys() - made.keys():
+        for f in (autocut_dir / f"{scene}.mp4", frames_dir / f"{scene}_f0.jpg"):
+            f.unlink(missing_ok=True)
+    _list_clips(made, before.keys() | made.keys())
+    _write_motion_cache(AUTO_DIR, autocut_dir, [{"scene": n, "dur": c["dur"]} for n, c in made.items()], FFMPEG)
+
+    part = (AUTO_DIR / gravel.FILE).with_suffix(".tmp")
+    part.write_text(_json.dumps({
+        "key": key, "files": files, "extra": made,
+        "ride": ride if "why" in ride else gravel.anchored(ride, epochs, {n: f["t"] for n, f in files.items()})}))
+    part.replace(AUTO_DIR / gravel.FILE)
+    if "why" in ride:
+        print(f"  none: {ride['why']}")
+    else:
+        clock = {k: time.strftime("%H:%M", time.localtime(v)) for k, v in ride.items()}
+        print(f"  {clock['start']}-{clock['end']}, at the summit {clock['stop']}-{clock['go']}; "
+              f"{len(made)} more clip(s) of it ({len(made.keys() - before.keys())} new)")
+
+
+def _list_clips(clips: dict[str, dict], replace) -> None:
+    """Put the clips cut for the story into the scores of all cameras and the length cache."""
+    import cv2
+    path = Path(OUTPUT_CSV_ALLCAM)
+    if not path.exists() or not replace:
+        return
+    with open(path) as f:
+        reader = csv.DictReader(f)
+        cols, rows = reader.fieldnames or [], [r for r in reader if r["scene"] not in replace]
+    for scene, c in clips.items():
+        picture = cv2.imread(str(frames_dir / f"{scene}_f0.jpg"))
+        light = "" if picture is None else round(float(np.median(cv2.cvtColor(picture, cv2.COLOR_BGR2YUV)[:, :, 0])), 1)
+        rows.append({"scene": scene, "score": c["score"], "offset_sec": c["start"], "avg_brightness": light})
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore", restval="")
+        w.writeheader()
+        w.writerows(rows)
+    lengths = AUTO_DIR / "duration_cache.json"
+    known = _json.loads(lengths.read_text()) if lengths.exists() else {}
+    known = {k: v for k, v in known.items() if k.removesuffix(".mp4") not in replace}
+    lengths.write_text(_json.dumps(known | {f"{s}.mp4": c["dur"] for s, c in clips.items()}))
+
+
+if CLIP_SCAN_PHASE == "gravel":
+    _gravel_road()
+    sys.exit(0)
 
 
 # ── Phase: reextract — re-cut clips only, keep frames + CSVs ─────────────────

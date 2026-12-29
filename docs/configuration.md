@@ -81,6 +81,7 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 | `min_motion_score` | `5.0` | Klipy z mniejszym ruchem grają tylko, gdy nie ma nic innego. `0` = wyłączone. |
 | `cam_pattern` | *(puste)* | Kolejność kamer, np. `ababab`: `a` = kamera do przodu (helmet), `b` = kamera w bok i w tył (back razem z 360). Obowiązuje w każdym zwykłym ujęciu i w otwarciu; zdjęcia i telefon nie zużywają litery. Ważniejsze niż `max_consecutive_cam`. Odstępstwa z powodem są w logu Build Timeline. Puste = automatycznie. |
 | `chronology` | `false` | `true`: film idzie według godzin nagrania, zdjęcia i telefon o swojej porze dnia. `false`: godzina nie ma znaczenia, każde ujęcie wybierane jest z całego dnia pod muzykę. W Studio: Project > Render > Chronology. |
+| `climb_story` | `true` | Szutrowy podjazd na szczyt zamyka film jako historia: 4-6 ujęć w kolejności jazdy (początek szutru, podjazd, szczyt), także przy wyłączonej chronologii. Ostatnie ujęcie to wideo ze szczytu, a tuż przed nim jest jedno zdjęcie ze szczytu, jeśli jakieś wybrano. Nagrania z tego odcinka nie pojawiają się w innym miejscu filmu poza otwarciem (gwiazdka wygrywa). Odcinek znajduje Analyze w obrazie z pierwszej kamery i docina brakujące klipy z obu kamer (numery od 501). Podjazd to 1,5 min szutru, postój co najmniej 3 min i znowu 1,5 min szutru. Gdy szutru jest w dniu ponad godzina, gdy nie ma postoju albo klipów jest za mało, film powstaje bez historii, a log podaje powód. |
 
 ### `[insta360]`
 
@@ -237,6 +238,7 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
 | `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. A shot is never longer than most clips of the camera whose turn it is. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
 | `chronology` | `false` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
+| `climb_story` | `true` | A gravel road up to a summit closes the film as a story: 4-6 shots in the order of the ride (start of the gravel, climb, summit), also without chronology. The last shot is a video of the summit, right before it plays one photo taken there, if any is selected. Footage of that road plays nowhere else but in the opening (a star wins). Analyze finds the road in the pictures of the first camera and cuts the clips both cameras lack (numbers from 501). A climb is 1.5 min of gravel, a stop of 3 min or more and 1.5 min of gravel again. With more than an hour of gravel in the day, no such stop or too few clips the film goes without the story, and the log says why. |
 
 ### `[insta360]`
 

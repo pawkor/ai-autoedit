@@ -1309,6 +1309,29 @@ async def run(params: dict, work_dir: Path,
         else:
             _scan_phase = "all"  # fallback
 
+        scan_env = {
+            **_safe_env_cs,
+            "WORK_DIR":              str(work_dir),
+            "AUTO_DIR":              str(auto_dir),
+            "CAMERAS":               ",".join(cameras_scan),
+            # cam_a may itself be no-trim (excluded from the scan) — then
+            # no scanned clip would ever count as "main" and the main CSV
+            # would hold only injected rows. Fall back to the first
+            # scanned camera as the is_main reference.
+            "FFMPEG":                ffmpeg,
+            "FFPROBE":               ffprobe,
+            "OUTPUT_CSV":            str(auto_dir / "scene_scores.csv"),
+            "OUTPUT_CSV_ALLCAM":     str(auto_dir / "scene_scores_allcam.csv"),
+            "CAM_SOURCES":           str(_cam_src_csv),
+            "AUDIO_CAM":             (cam_a if (not cameras or cam_a in cameras_scan)
+                                      else (cameras_scan[0] if cameras_scan else cam_a)),
+            "CLIP_SCAN_INTERVAL_SEC":_p_interval,
+            "CLIP_SCAN_CLIP_DUR_SEC":_p_dur,
+            "CLIP_SCAN_MIN_GAP_SEC": _p_gap,
+            **({"CLIP_BATCH_SIZE":  str(params["batch_size"])}  if params.get("batch_size")  else {}),
+            **({"CLIP_NUM_WORKERS": str(params["clip_workers"])} if params.get("clip_workers") else {}),
+        }
+
         yield ""
         if _scan_phase is None:
             scene_files = sorted((auto_dir / "autocut").glob("*.mp4"))
@@ -1344,30 +1367,6 @@ async def run(params: dict, work_dir: Path,
                 if _stale_frames:
                     for _sf in _stale_frames: _sf.unlink()
                     yield f"  Cleared {len(_stale_frames)} old frame(s)"
-            scan_env = {
-                **_safe_env_cs,
-                "WORK_DIR":              str(work_dir),
-                "AUTO_DIR":              str(auto_dir),
-                "CAMERAS":               ",".join(cameras_scan),
-                # cam_a may itself be no-trim (excluded from the scan) — then
-                # no scanned clip would ever count as "main" and the main CSV
-                # would hold only injected rows. Fall back to the first
-                # scanned camera as the is_main reference.
-                "FFMPEG":                ffmpeg,
-                "FFPROBE":               ffprobe,
-                "OUTPUT_CSV":            str(auto_dir / "scene_scores.csv"),
-                "OUTPUT_CSV_ALLCAM":     str(auto_dir / "scene_scores_allcam.csv"),
-                "CAM_SOURCES":           str(_cam_src_csv),
-                "AUDIO_CAM":             (cam_a if (not cameras or cam_a in cameras_scan)
-                                          else (cameras_scan[0] if cameras_scan else cam_a)),
-                "CLIP_SCAN_INTERVAL_SEC":_p_interval,
-                "CLIP_SCAN_CLIP_DUR_SEC":_p_dur,
-                "CLIP_SCAN_MIN_GAP_SEC": _p_gap,
-                # Its cache keeps every clip that is there and cuts only the others
-                "CLIP_SCAN_PHASE":       "all" if _scan_phase in ("repair", "cameras") else _scan_phase,
-                **({"CLIP_BATCH_SIZE":  str(params["batch_size"])}  if params.get("batch_size")  else {}),
-                **({"CLIP_NUM_WORKERS": str(params["clip_workers"])} if params.get("clip_workers") else {}),
-            }
             # No camera subdirs configured (footage in project root) still needs
             # scanning — only skip when cameras exist and all are no-trim.
             _scan_enabled = bool(cameras_scan) or not cameras
@@ -1377,7 +1376,8 @@ async def run(params: dict, work_dir: Path,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     cwd=str(work_dir),
-                    env=scan_env,
+                    # "all" keeps every clip that is there and cuts only the others
+                    env={**scan_env, "CLIP_SCAN_PHASE": "all" if _scan_phase in ("repair", "cameras") else _scan_phase},
                     start_new_session=True,
                 )
                 async for raw in _stream(scan_proc):
@@ -2361,6 +2361,20 @@ async def run(params: dict, work_dir: Path,
         (auto_dir / "analyze_result.json").write_text(json.dumps(_ar, indent=2))
     except Exception as _ar_err:
         yield f"  [warn] analyze_result.json not written: {_ar_err}"
+
+    # Before the 360 scan, which cuts its clips of the climb by what this finds
+    if analyze_only and clip_first and (cameras_scan or not cameras):
+        yield ""
+        _gr_proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(SCRIPT_DIR / "clip_scan.py"),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            cwd=str(work_dir), start_new_session=True, env={**scan_env, "CLIP_SCAN_PHASE": "gravel"})
+        async for raw in _stream(_gr_proc):
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            if line:
+                yield f"  {line}"
+        if _gr_proc.returncode != 0:
+            yield f"  ! Looking for a gravel road failed (exit {_gr_proc.returncode}), the film goes without its story"
 
     # Auto 360 scan: a 360/ dir with stitchable .insv pairs and a configured
     # MediaSDK runs insta360_scan.py as part of analyze, so the 360 clips

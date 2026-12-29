@@ -95,12 +95,14 @@ class Loudness:
 
 
 def build_schedule(points: list[tuple[float, bool]], loud: Loudness, downbeats: list[float],
-                   min_shot: float, max_shot: tuple[float, ...] = (99.0,), turn: int = 0) -> list[dict]:
+                   min_shot: float, max_shot: tuple[float, ...] = (99.0,), turn: int = 0,
+                   next_turn: int | None = None) -> list[dict]:
     """Cut points[0]..points[-1] into shots that together fit the music best:
     loud 3-3.5 s, middle 4-5 s, calm 5-6 s (for min_shot = 3), cuts on beats and
     preferably on the first beat of a bar. Never shorter than min_shot, unless the
     whole range is. max_shot: how long the clips of each camera in the pattern are; the
-    first shot is the turn-th of the film."""
+    first shot is the turn-th of the film. next_turn: the camera of the pattern whose turn
+    it has to be afterwards, if the range can be cut that way."""
     t = np.array([p[0] for p in points])
     if len(t) < 2 or t[-1] <= t[0]:
         return []
@@ -113,6 +115,7 @@ def build_schedule(points: list[tuple[float, bool]], loud: Loudness, downbeats: 
            for j in range(len(t))]
     slots: list[dict] = []
     n = len(max_shot)
+    after = slice(None) if next_turn is None else slice((next_turn - turn) % n, (next_turn - turn) % n + 1)
     for limits in ([max(max_shot[(turn + k) % n], min_shot + 0.5) for k in range(n)], [np.inf] * n):
         # best[j, k]: cheapest way to cut up to t[j] when k more shots than a multiple of n are made
         best = np.full((len(t), n), np.inf)
@@ -131,14 +134,36 @@ def build_schedule(points: list[tuple[float, bool]], loud: Loudness, downbeats: 
                     cost = best[i, k] + dur * (4 * miss ** 2 + off[j])
                     if dur <= limits[k] + 1e-6 and cost < best[j, (k + 1) % n]:
                         best[j, (k + 1) % n], prev[j, (k + 1) % n] = cost, i
-        if np.isfinite(best[-1]).any():
-            j, k = len(t) - 1, int(best[-1].argmin())
+        if np.isfinite(best[-1][after]).any():
+            j, k = len(t) - 1, (after.start or 0) + int(best[-1][after].argmin())
             while j > 0:
                 i = prev[j, k]
                 slots.append(_slot(t[i], t[j], loud))
                 j, k = i, (k - 1) % n
             return slots[::-1]
     return [_slot(t[0], t[-1], loud)]
+
+
+def closing_schedule(points: list[tuple[float, bool]], loud: Loudness, downbeats: list[float],
+                     min_shot: float, max_shot: tuple[float, ...], longest: float) -> list[dict]:
+    """build_schedule() of the end of points with one shot per max_shot, in at most longest
+    seconds; it begins on the beat that lets those shots fit the music best. [] = no way."""
+    best: tuple[float, list[dict]] = (np.inf, [])
+    n = len(max_shot)
+    for i, (t, on_beat) in enumerate(points):
+        length = points[-1][0] - t
+        if not on_beat or length > min(longest, sum(max_shot)) + 1e-6 or length < n * min_shot - 1e-6:
+            continue
+        slots = build_schedule(points[i:], loud, downbeats, min_shot, max_shot, 0, 0)
+        if len(slots) != n or any(s["duration"] > m + 1e-6 for s, m in zip(slots, max_shot)):
+            continue
+        # Lengths the music asks for, see build_schedule(), and a start on the bar
+        ideal = {"loud": 0.25, "mid": 1.5, "calm": 2.5}
+        miss = sum(abs(s["duration"] - min_shot - ideal[s["level"]]) for s in slots) / n
+        miss += 0.5 * (len(downbeats) > 0 and min(abs(d - t) for d in downbeats) > 0.08)
+        if miss < best[0] - 1e-9:
+            best = (miss, slots)
+    return best[1]
 
 
 def _slot(a: float, b: float, loud: Loudness) -> dict:
@@ -661,7 +686,7 @@ def _fit_mood(clip: dict, energy: float, gps_weight: float) -> float:
 def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] = frozenset(),
               max_cam_run: int = 2, cam_pattern: list | None = None, same_moment_sec: float = 15.0,
               neighbour_gap_sec: float = 180.0, gps_weight: float = 0.0,
-              rounds: int | None = None, seed: int = 0, n_open: int = 0,
+              rounds: int | None = None, seed: int = 0, n_open: int = 0, n_close: int = 0,
               same: np.ndarray | None = None, uniform: set[str] = frozenset(),
               chronology: bool = True, departures: list[dict] | None = None) -> list[int]:
     """
@@ -671,7 +696,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     clips: {"scene", "duration", "camera", "source", "q_t", "q", "time", "end",
     "static", "emb", ...}; camera None = photo. Clips outside "fixed" with
     "reserved" set are not used. The first n_open slots are the opening: decided
-    already, and outside the order of the day.
+    already, and outside the order of the day; so are the last n_close ones.
     same: same_place() of the clips; a place gets PLACE_SHOTS shots, PLACE_GAP_SEC
     apart. uniform: cameras that get _UNIFORM_SHARE of the film at most, with a
     different background in every shot; the others may then run one shot longer.
@@ -687,7 +712,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     n, m = len(slots), len(clips)
     fixed = {i: s["fixed"] for i, s in enumerate(slots) if s.get("fixed") is not None}
     free = [i for i in range(n) if i not in fixed]
-    opening = np.arange(n) < n_open
+    opening = (np.arange(n) < n_open) | (np.arange(n) >= n - n_close)
     finale = np.arange(n) >= n - min(_FINALE_SHOTS, max(1, n // 6))
 
     # Clip against slot
@@ -697,7 +722,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     where = day_position([t for t, c in zip(time[known], np.array(clips, object)[known])
                           if not c.get("reserved")])
     pos = np.array([where(t) if k else np.nan for t, k in zip(time, known)])
-    t0, t1 = slots[min(n_open, n - 1)]["start"], slots[-1]["start"]
+    t0, t1 = slots[min(n_open, n - 1)]["start"], slots[max(n - n_close, 1) - 1]["start"]
     roles = np.array([role(c) or "" for c in clips])
     usable = np.array([not c.get("reserved") and bool(c["camera"]) for c in clips])
     moving = np.array([not c.get("static") or c["scene"] in included for c in clips])

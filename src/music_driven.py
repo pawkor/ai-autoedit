@@ -20,6 +20,7 @@ Output:
 from __future__ import annotations
 
 import csv
+import functools
 from collections import Counter
 from datetime import datetime
 import json as _json
@@ -35,6 +36,7 @@ import numpy as np
 
 import edit_plan
 import frame_store
+import gravel
 import taste_model
 
 _WORKERS = min(os.cpu_count() or 4, 12)
@@ -676,6 +678,45 @@ def ways_of_360(edit: list[dict]) -> str:
     return ", ".join(f"{n} {way or 'of no known view'}" for way, n in Counter(ways).most_common()) if any(ways) else ""
 
 
+def _close_with(ride: dict, there: list[dict], points: list, loud, downbeats: list[float], min_shot: float, longest: tuple,
+                pattern: list | None, photo: dict | None, starred: set[str], worst_share: float, film_sec: float) -> tuple[list[dict], int, dict]:
+    """
+    The slots that close a film with the ride up to a summit, see gravel.tell(): as many shots
+    as make it best, a photo of the summit before the last one. Returns (slots with "clip" or
+    "photo", which letter of the pattern the first one takes, ride); without slots the ride
+    says why.
+    """
+    window = functools.cache(lambda i, dur: edit_plan.best_window(there[i], dur, worst_share))
+    at = {id(c): i for i, c in enumerate(there)}
+    letters = pattern or [None]
+    best: tuple[tuple, list, int] = ((-1, 0.0), [], 0)
+    for n in range(gravel.SHOTS[0], gravel.SHOTS[1] + 1):
+        for phase in range(len(letters)):
+            turns = [(phase + i) % len(letters) for i in range(n)]
+            limits = [longest[k] for k in turns]
+            if photo:
+                limits.insert(n - 1, max(edit_plan.PHOTO_SEC[2], min_shot + 1))
+            slots = edit_plan.closing_schedule(points, loud, downbeats, min_shot, tuple(limits), gravel.FILM_SHARE * film_sec)
+            if not slots:
+                continue
+            slots = [{**s, "story": True} for s in slots]
+            filmed = [s for i, s in enumerate(slots) if not (photo and i == n - 1)]
+            shots = gravel.tell(ride, there, [s["duration"] for s in filmed], [letters[k] for k in turns],
+                                lambda c, dur: window(at[id(c)], dur), starred)
+            worth = (sum(s["clip"]["scene"] in starred for s in shots),
+                     float(np.mean([s["quality"] for s in shots])) + gravel.SHOT_MORE * n) if shots else (-1, 0.0)
+            if worth > best[0]:
+                for slot, shot in zip(filmed, shots):
+                    slot |= shot
+                if photo:
+                    slots[n - 1]["photo"] = photo
+                best = (worth, slots, phase)
+    if best[1]:
+        return best[1], best[2], ride
+    begun = datetime.fromtimestamp(ride["start"])
+    return [], 0, {"why": f"the one from {begun:%H:%M} has too few clips to tell it ({len(there)} there)"}
+
+
 def assemble(
     work_dir:       Path,
     music_path:     Path,
@@ -1017,6 +1058,14 @@ def assemble(
         if c["source"] not in _in_chron:
             c["time"] = c["end"] = None
 
+    # The ride up to a summit; clips cut only for it play nowhere else, unless starred
+    _ride = (gravel.ride_of(gravel.read(auto_dir), _src_epoch)
+             if _cp.getboolean("music_driven", "climb_story", fallback=True) else {"why": "climb_story is off"})
+    _extra = [c for c in clips if gravel.is_extra(c["scene"]) and c["scene"] not in _manual_included]
+    clips = [c for c in clips if not any(c is x for x in _extra)]
+    if not clips:
+        raise RuntimeError("No usable clips — run Analyze, or loosen bans and filters")
+
     # How good and what kind each clip is
     _by_frame = frame_store.load(auto_dir)
     _taste_share = min(1.0, max(0.0, _cpfloat("taste_share", 0.5)))
@@ -1031,33 +1080,43 @@ def assemble(
         return {scene: taste_model.rate_with(_taste, {**rated, "emb": emb, "motion": motion})}
 
     _liked: dict[str, np.ndarray] = {}
-    for c in clips:
+    for c in [*clips, *_extra]:
         _liked |= _liking(c["scene"], _frames.get(c["scene"]), c["motion_level"])
     if _taste and not _liked:
         _taste, _why_not = None, "no clip has frame embeddings, run Analyze"
-    print(f"  Taste: used, share {_taste_share:.0%}, {len(_liked)} of {len(clips)} clips rated" if _taste
+    print(f"  Taste: used, share {_taste_share:.0%}, {sum(c['scene'] in _liked for c in clips)} of {len(clips)} clips rated" if _taste
           else f"  Taste: not used — {_why_not}")
-    if _liked:
-        for n, r in _fcache.items():
-            if is_photo(n):
-                _liked |= _liking(n, r, None)
-        _ends = np.cumsum([len(v) for v in _liked.values()])[:-1]
-        _liked = dict(zip(_liked, np.split(edit_plan._scale(np.concatenate(list(_liked.values()))), _ends)))
-    _unscored = edit_plan.rate_frames(clips, _frames, _phones, _weights["aesthetic_share"], _liked, _taste_share)
-    if _unscored:
-        print(f"  ! {_unscored} of {len(clips)} clips have one score for the whole clip — "
-              f"run Analyze to rate them along their length")
-    _speed = edit_plan._scale(np.array([c["gps_speed"] for c in clips]))
-    _turn  = edit_plan._scale(np.array([c["gps_turn"] for c in clips]))
-    for key, src in (("action_n", "action_score"), ("scenic_n", "scenic_score"), ("motion_n", "motion_level")):
-        for c, v in zip(clips, edit_plan._scale(np.array([c[src] for c in clips]))):
-            c[key] = v
     # Static clips: >1.0 = absolute frame difference, up to 1.0 = relative.
     # Clips without a measurement are never treated as static.
     _min_motion = _cpfloat("min_motion_score", 5.0)
-    for c, sp, tu in zip(clips, _speed, _turn):
-        c["gps_n"] = 0.7 * sp + 0.3 * tu
-        c["static"] = c["motion_n" if _min_motion <= 1.0 else "motion_level"] < _min_motion
+
+    def _rate(group: list[dict]) -> tuple[dict, int]:
+        """What sets the clips of a group apart from each other; (values of the taste model, clips without frame scores)."""
+        liked: dict[str, np.ndarray] = {}
+        if _liked:
+            liked = {c["scene"]: _liked[c["scene"]] for c in group if c["scene"] in _liked}
+            for n, r in _fcache.items():
+                if is_photo(n):
+                    liked |= _liking(n, r, None)
+            ends = np.cumsum([len(v) for v in liked.values()])[:-1]
+            liked = dict(zip(liked, np.split(edit_plan._scale(np.concatenate(list(liked.values()))), ends)))
+        unscored = edit_plan.rate_frames(group, _frames, _phones, _weights["aesthetic_share"], liked, _taste_share)
+        speed = edit_plan._scale(np.array([c["gps_speed"] for c in group]))
+        turn = edit_plan._scale(np.array([c["gps_turn"] for c in group]))
+        for key, src in (("action_n", "action_score"), ("scenic_n", "scenic_score"), ("motion_n", "motion_level")):
+            for c, v in zip(group, edit_plan._scale(np.array([c[src] for c in group]))):
+                c[key] = v
+        for c, sp, tu in zip(group, speed, turn):
+            c["gps_n"] = 0.7 * sp + 0.3 * tu
+            c["static"] = c["motion_n" if _min_motion <= 1.0 else "motion_level"] < _min_motion
+        return liked, unscored
+
+    if _extra:
+        _rate([*clips, *_extra])
+    _liked, _unscored = _rate(clips)       # the others are rated as if there were no extra ones
+    if _unscored:
+        print(f"  ! {_unscored} of {len(clips)} clips have one score for the whole clip — "
+              f"run Analyze to rate them along their length")
     _gps_weight = float(_cp.get("scene_selection", "gps_weight", fallback="0.0") or "0.0")
 
     print(f"\n[music-driven] {len(clips)} clips  music={music_path.name}  "
@@ -1093,10 +1152,11 @@ def assemble(
     except (OSError, ValueError, KeyError) as _de:
         print(f"  Embeddings not loaded, similar shots are not told apart: {_de}")
         _emb_map = {}
-    for c in clips:
+    for c in [*clips, *_extra]:
         _e = _emb_map.get(c["scene"])
         _norm = float(np.linalg.norm(_e)) if _e is not None else 0.0
         c["emb"] = _e / _norm if np.isfinite(_norm) and _norm > 1e-6 else None
+    _on_climb = [c for c in [*clips, *_extra] if "why" not in _ride and c["camera"] not in _phones]
     _dedup_raw = _cp.get("music_driven", "dedup_similarity", fallback="auto").strip().lower()
     try:
         _dedup_thr = float(_dedup_raw)
@@ -1134,7 +1194,7 @@ def assemble(
     _part_of_day = edit_plan.day_position([c["time"] for c in _riding])
 
     def _where(t: float) -> float:
-        return _body + _part_of_day(t) * (_last_shot - _body)
+        return _body + _part_of_day(t) * (_body_end - _body)
 
     _photo_paths: list[str] = []
     try:
@@ -1191,14 +1251,41 @@ def assemble(
         # A letter that stands for the phone or an empty camera leaves the choice open.
         _pattern = [c if c in _ride_roles else None for c in _pattern]
         print(f"  Camera pattern: '{_cam_pattern}' → {_pattern[:8]}")
+        # Its shortest period: "ababab" asks for the same turns as "ab"
+        _pattern = next(_pattern[:k] for k in range(1, len(_pattern) + 1)
+                        if all(c == _pattern[i % k] for i, c in enumerate(_pattern)))
+
+    # The ride up to a summit closes the film; what is recorded there plays nowhere else
+    _length = lambda pool: float(np.percentile([c["duration"] for c in pool], 40))
+    _longest = tuple(_length([c for c in _riding if c["role"] == x] or _riding or clips) for x in _pattern or [None])
+    _summit_photos = [p for p in _photos if "why" not in _ride and p["time"] is not None
+                      and _ride["stop"] <= p["time"] <= _ride["go"]]
+    _story, _phase, _summit_photo = [], 0, None
+    if "why" not in _ride:
+        _summit_photo = max(_summit_photos, default=None,
+                            key=lambda p: (not p["upright"], np.nan_to_num(p.get("open", p["aes"]), nan=-1.0)))
+        _story, _phase, _ride = _close_with(_ride, gravel.climb_of(_ride, _on_climb), _points, _loud, downbeat_times, _min_shot, _longest,
+                                     _pattern, _summit_photo, _manual_included, _weights["worst_frame_share"], _film_sec)
+    if _story and sum(gravel.leaves(_ride, c) for c in _riding) < (_story[0]["start"] - _start) / (_min_shot + 1):
+        _story, _ride = [], {"why": "without its clips there would be too few for the rest of the film"}
+    _body_end = _story[0]["start"] if _story else _last_shot
+    if _story:
+        for s in _story:
+            if "clip" in s:
+                s["clip"]["reserved"] = True
+        for c in clips:
+            c["on_climb"] = not gravel.leaves(_ride, c)
+            if c["on_climb"] and c["scene"] not in _manual_included:
+                c["reserved"] = True
+        _photos = [p for p in _photos if gravel.leaves(_ride, p) and p is not _summit_photo]
 
     # Its slots are those of the whole film cut in one go, before anything has a place
     # and none is longer than most clips of the camera whose turn it is
-    _length = lambda pool: float(np.percentile([c["duration"] for c in pool], 40))
-    _longest = tuple(_length([c for c in _riding if c["role"] == x] or _riding or clips) for x in _pattern or [None])
     _first = edit_plan.build_schedule(_points, _loud, downbeat_times, _min_shot, (min(_longest),))
     _first = _first[:min(edit_plan.OPENING_SHOTS, max(1, len(_first) // 4))]
-    _opening = edit_plan.choose_opening([s["duration"] for s in _first], clips, _photos, _phones,
+    _for_opening = [c for c in clips if not _story or not (
+        gravel.shows_summit(_ride, c) or any(gravel.one_moment(c, s["clip"]) for s in _story if "clip" in s))]
+    _opening = edit_plan.choose_opening([s["duration"] for s in _first], _for_opening, _photos, _phones,
                                         _manual_included, _weights["worst_frame_share"], _pattern)
     _first = _first[:len(_opening)]
     for s, o in zip(_first, _opening):
@@ -1213,7 +1300,7 @@ def assemble(
     _lo, _ideal, _hi = edit_plan.PHOTO_SEC
     for i, p in enumerate(_photos):
         t = p["time"]
-        part = (_last_shot - _body) / len(_photos)
+        part = (_body_end - _body) / len(_photos)
         events.append({"kind": "photo", **p, "photo": p, "calm": 1.0,
                        "want": _where(t) if t else _body + (i + 0.5) * part,
                        "radius": 15.0 if t else part / 2,
@@ -1222,7 +1309,7 @@ def assemble(
     def _own_place(c: dict, kind: str) -> dict:
         return {"kind": kind, "name": c["scene"], "clip": c, "time": c["time"], "calm": 0.1,
                 "score": _rough(c), "radius": 10.0,
-                "want": _where(c["time"]) if c["time"] else (_body + _last_shot) / 2,
+                "want": _where(c["time"]) if c["time"] else (_body + _body_end) / 2,
                 "lo": _min_shot, "ideal": min(_min_shot + 1, c["duration"]),
                 "hi": min(_min_shot + 2, c["duration"])}
 
@@ -1260,18 +1347,20 @@ def assemble(
     _name_of = lambda x: x.get("name") or x["scene"]
     _twin_log = [f"  Left out: {_name_of(a)} ({datetime.fromtimestamp(a['time']):%H:%M}) shows nearly the same as "
                  f"{_name_of(b)}, which looks better" for a, b in _twins_out]
+    # Before the story there has to be room to end on the right camera of the pattern
+    _event_end = _body_end - (2 * _min_shot + 1 if _story else 0)
     if not _chronology:
         # Any place will do: spread them out, a calm passage decides the rest
         random.Random(0).shuffle(events)
-        _part = (_last_shot - _body) / max(len(events), 1)
+        _part = (_body_end - _body) / max(len(events), 1)
         for i, e in enumerate(events):
             e |= {"want": _body + (i + 0.5) * _part, "radius": _part, "calm": 1.0}
         _shown = edit_plan.same_place([e.get("clip") or e["photo"] for e in events] + _seen, _phones)
         edit_plan.spread_places(events, _shown[:len(events), :len(events)],
-                                *edit_plan.event_range(_start, _last_shot, _min_shot, _body),
+                                *edit_plan.event_range(_start, _event_end, _min_shot, _body),
                                 {i: _first[int(np.flatnonzero(row)[-1])]["start"]
                                  for i, row in enumerate(_shown[:len(events), len(events):]) if row.any()})
-    events, _event_log = edit_plan.place_events(events, [t for t, _ in _points], _loud, _min_shot, _body)
+    events, _event_log = edit_plan.place_events(events, [t for t, _ in _points if t <= _event_end + 1e-6], _loud, _min_shot, _body)
     _event_log = _twin_log + _event_log
 
     # 3. Everything between them is cut into shots
@@ -1279,19 +1368,21 @@ def assemble(
     _letter = lambda c: c["camera"] is not None and c["role"] in _pattern      # takes a turn in the pattern
     _turn = sum(_letter(x) for x in _seen) if _pattern else 0
     _at = _body
-    for ev in [*events, {"start": _last_shot, "end": None}]:
+    for ev in [*events, {"start": _body_end, "end": None}]:
         _between = edit_plan.build_schedule([p for p in _points if _at - 1e-6 <= p[0] <= ev["start"] + 1e-6],
-                                            _loud, downbeat_times, _min_shot, _longest, _turn)
+                                            _loud, downbeat_times, _min_shot, _longest, _turn,
+                                            _phase if _story and ev["end"] is None else None)
         slots += _between
         _turn += len(_between)
         if ev["end"] is not None:
             _turn += bool(_pattern and "clip" in ev and _letter(ev["clip"]))
             slots.append({**edit_plan._slot(ev["start"], ev["end"], _loud), "event": ev})
             _at = ev["end"]
+    slots += _story
 
     _usable = [c for c in clips if not c.get("reserved")]
     def _ordinary() -> int:
-        return sum("event" not in s and "opening" not in s for s in slots)
+        return sum(not {"event", "opening", "story"} & s.keys() for s in slots)
 
     _free = _ordinary()
     _low_pool = None
@@ -1304,7 +1395,7 @@ def assemble(
     if len(_usable) < _free:
         print(f"  ⚠ Only {len(_usable)} unique clips for {_free} slots — film shortened (no reuse)")
         while _ordinary() > len(_usable):
-            slots.pop()
+            slots.pop(len(slots) - 1 - len(_story))
         if not slots:
             raise RuntimeError("No clips left for ordinary shots")
     _inc = [c for c in _usable if c["scene"] in _manual_included]
@@ -1321,9 +1412,9 @@ def assemble(
           + f"  on the bar: {_on_bar}")
 
     # 4. One plan for the whole film
-    pool = list(clips)
+    pool = clips + [s["clip"] for s in _story if "clip" in s and not any(s["clip"] is c for c in clips)]
     for s in slots:
-        own = s.get("event") or s.get("opening")
+        own = s.get("event") or s.get("opening") or s.get("story") and s
         if own and "clip" in own:
             s["fixed"] = next(i for i, c in enumerate(pool) if c is own["clip"])
         elif own:
@@ -1341,12 +1432,15 @@ def assemble(
         _gaps = [b - a for a, b in zip(_file_starts, _file_starts[1:]) if b - a > 1.0]
         _adjacent_gap = float(np.clip(np.median(_gaps) * 1.2, 120, 900)) if len(_gaps) >= 3 else 180.0
     _departures: list[dict] = []
+    _same = edit_plan.same_place(pool, _phones)
+    _told = [s["fixed"] for s in _story]
+    _same[_told] = _same[:, _told] = False      # the story stays in one place on purpose
     plan = edit_plan.plan_film(
         slots, pool, _weights, included=_manual_included,
         max_cam_run=int(_cpfloat("max_consecutive_cam", 2)), cam_pattern=_pattern,
         same_moment_sec=_cpfloat("temporal_exclusion_sec", 15), neighbour_gap_sec=_adjacent_gap,
-        gps_weight=_gps_weight, n_open=len(_first),
-        same=edit_plan.same_place(pool, _phones), uniform=_uniform,
+        gps_weight=_gps_weight, n_open=len(_first), n_close=len(_story),
+        same=_same, uniform=_uniform,
         chronology=_chronology, departures=_departures)
 
     _t_known = [c["time"] for c in clips if c["time"] is not None]
@@ -1355,7 +1449,7 @@ def assemble(
     for i, (s, k) in enumerate(zip(slots, plan)):
         c = pool[k]
         entry = {"duration": s["duration"], "energy": s["energy"], "level": s["level"], "clip": c,
-                 "shot_at": c["time"], "opening": "opening" in s}
+                 "shot_at": c["time"], "opening": "opening" in s, "story": "story" in s}
         if c["camera"] is None:
             edit.append({**entry, "type": "photo", "path": c["path"],
                          "clip_score": 1.0, "scene": f"photo_{i}"})
@@ -1364,6 +1458,8 @@ def assemble(
         if "opening" in s:
             ss = s["opening"]["clip_ss"]
             q = edit_plan.window_value(c["q_t"], c["q"], ss, s["duration"], _weights["worst_frame_share"])
+        elif "story" in s:
+            q, ss = s["quality"], s["clip_ss"]
         edit.append({**entry, "scene": c["scene"], "clip_path": str(c["path"]),
                      "duration": min(s["duration"], c["duration"]),
                      "clip_ss": ss, "clip_score": round(c["score"], 4), "quality": round(q, 3),
@@ -1387,10 +1483,10 @@ def assemble(
     for i in range(0, len(edit), 10):
         print("  " + ("Shot at: " if i == 0 else "         ") + "  ".join(
             f"{t} {(e.get('camera') or 'photo')[:6]}" for t, e in zip(_clock[i:i + 10], edit[i:i + 10])))
-    _same = edit_plan.same_place([e["clip"] for e in edit], _phones)
+    _same = edit_plan.same_place([e["clip"] for e in edit if not e["story"]], _phones)
     _again = [" + ".join(f"{_clock[j]} {edit[j].get('camera') or 'photo'} (at {edit[j]['music_start']:.0f}s)"
                          for j in [i, *np.flatnonzero(_same[i]).tolist()])
-              for i in range(len(edit)) if _same[i].any() and np.flatnonzero(_same[i])[0] > i]
+              for i in range(len(_same)) if _same[i].any() and np.flatnonzero(_same[i])[0] > i]
     print(f"  Places shown more than once: {len(_again)}" + "".join(f"\n    {a}" for a in _again))
     for _cam in sorted(_uniform):
         _n = sum(n for c, n in _cams.items() if _roles.get(c) == _cam)
@@ -1407,6 +1503,9 @@ def assemble(
         for d in _departures:
             e = edit[d["slot"]]
             print(f"    at {e['music_start']:.0f}s (shot at {_clock[d['slot']]}) {e['camera']} instead of {d['want']}: {d['why']}")
+    _hm = lambda t: f"{datetime.fromtimestamp(t):%H:%M}"
+    print("  Gravel climb: " + (f"{_hm(_ride['start'])}-{_hm(_ride['end'])}, {sum('clip' in s for s in _story)} shots close the film, "
+                                f"summit at {_hm(_ride['stop'])}" if _story else f"none, {_ride['why']}"))
     if _photo_paths:
         print(f"  Photos: {_cams.get('photo', 0)} of {len(_photo_paths)} placed: " + ", ".join(
             f"{e['music_start']:.0f}s" for e in edit if e.get("type") == "photo"), flush=True)
