@@ -80,7 +80,7 @@ python3 src/insta360_scan.py <work_dir> \
 
 1. **Scan** — where ahead is and where the rider sits is found in the low-res LRV (see
    below). It is then decoded on the GPU (or the CPU), and every 2 s the three views are cut
-   out as the clips will show them (same direction, angle and level) and CLIP-scored with
+   out as the clips will show them (same direction, tilt, angle and level) and CLIP-scored with
    your `[clip_prompts]` plus anti-helmet negatives. Cached per file
    (`_autoframe/insta360/raw/`).
 2. **Select** — the best moments of every view, `clips` of each, at least `min-gap` apart
@@ -137,8 +137,17 @@ nearest one. Kept in `_autoframe/insta360/bike/`.
 
 | View | Angle | Direction |
 |------|-------|-----------|
-| `rear` | 117° | Camera ahead of the rider: turned towards them so that helmet and shoulders are whole, the road behind beside them. Camera behind the rider: straight back. Locked to the bike. |
+| `rear` | 117° | Camera ahead of the rider: turned towards them so that helmet and shoulders are whole, the road behind beside them, and tilted 8° down so that a mirror and the hand show (`REAR_PITCH`). Camera behind the rider: straight back, level. Locked to the bike. |
 | `left`, `right` | 100° | 90° to the ride. Turned away from the rider, at most 15° past that line, and if that is not enough narrowed, down to 85°. A bit of the bike at the lower edge may stay. |
+
+The tilt is a choice, not a measurement: InstaStudio exports of the same recordings look 5.2°
+down in 12 of 14, but turned more towards the handlebar. Scoring, the check that the rider is whole and the clip all use it, and another value
+scores and makes the clips again.
+
+A rider who stands on the pegs would be cut off at the top, and the usual picture does not tell
+that reliably. So the scan also looks for the person in the rear view (`cut_off()`, YOLO,
+`src/yolo11n.pt`): a moment with the helmet at the upper edge does not count as seated and no
+clip, of any view, is taken there. Without the detector the scan goes on and says so in the log.
 
 A side that cannot be shown without the rider is dropped and its clips go to the other views.
 The view of a clip counts for bans and stars: a clip of the same moment in another view is

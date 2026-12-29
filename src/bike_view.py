@@ -24,6 +24,7 @@ RIDING_MS, LEAN_SETTLES_S = 16.0, 12.0
 SHAKES = 0.14               # rad/s: 99% of moments of a ride have more, 95% of the stops less
 
 FOV = {"rear": 117.0, "left": 100.0, "right": 100.0}
+REAR_PITCH = -8.0           # degrees to the horizon with the rider in the picture: the user's choice, mirror and hand show
 MIN_SIDE_FOV = 85.0
 MAX_TURN = 15.0             # of a side view, away from 90 degrees to the ride
 MAX_TRACK_BACK = 40.0       # how far behind 90 degrees tracking may take it
@@ -313,9 +314,10 @@ UPRIGHT = (np.eye(3),)
 _small_rays = functools.cache(lambda fov: view_rays(fov, 160, 90))
 
 
-def seen_in(outline: np.ndarray, yaw: float, fov: float, pose: np.ndarray = UPRIGHT[0]) -> np.ndarray:
+def seen_in(outline: np.ndarray, yaw: float, fov: float, pose: np.ndarray = UPRIGHT[0],
+            pitch: float = 0.0) -> np.ndarray:
     """bool 90 x 160: where a level view shows the outline of the bike in that pose."""
-    return _sample(outline.astype(np.uint8), _small_rays(fov) @ facing(yaw) @ pose.T, nearest=True) > 0
+    return _sample(outline.astype(np.uint8), _small_rays(fov) @ facing(yaw, pitch) @ pose.T, nearest=True) > 0
 
 
 def clean(shown: np.ndarray) -> bool:
@@ -351,10 +353,11 @@ def rear(outline: np.ndarray, poses=UPRIGHT) -> dict:
     yaw, part = rider_of(outline) or (0.0, None)
     off = yaw % 360 - 180
     if abs(off) > 70:
-        return {"yaw": 180.0, "fov": FOV["rear"], "low": 180.0, "high": 180.0, "rider": False}
+        return PLAIN["rear"]
     ways = [180 + off * share for share in (0.75, 0.85, 1.0, 0.6, 0.5)]
-    yaw = next((y for y in ways if all(whole(seen_in(part, y, FOV["rear"], p)) for p in poses)), ways[0])
-    return {"yaw": round(yaw, 1), "fov": FOV["rear"], "low": round(yaw, 1), "high": round(yaw, 1), "rider": True}
+    yaw = next((y for y in ways if all(whole(seen_in(part, y, FOV["rear"], p, REAR_PITCH)) for p in poses)), ways[0])
+    yaw = round(yaw, 1)
+    return {"yaw": yaw, "pitch": REAR_PITCH, "fov": FOV["rear"], "low": yaw, "high": yaw, "rider": True}
 
 
 def _with_room(outline: np.ndarray) -> np.ndarray:
@@ -395,18 +398,19 @@ def side(outline: np.ndarray, name: str, poses=UPRIGHT) -> dict | None:
                 while last + 1 <= MAX_TRACK_BACK and ok(last + 1, fov):
                     last += 1
                 low, high = sorted((out + back * first, out + back * last))
-                return {"yaw": float(out + back * turn), "fov": float(fov), "low": float(low), "high": float(high)}
+                return {"yaw": float(out + back * turn), "pitch": 0.0, "fov": float(fov),
+                        "low": float(low), "high": float(high)}
     return None
 
 
 # Without an outline: straight back and straight to the sides
-PLAIN = {"rear": {"yaw": 180.0, "fov": FOV["rear"], "low": 180.0, "high": 180.0, "rider": False},
-         "left": {"yaw": 270.0, "fov": FOV["left"], "low": 230.0, "high": 285.0},
-         "right": {"yaw": 90.0, "fov": FOV["right"], "low": 75.0, "high": 130.0}}
+PLAIN = {"rear": {"yaw": 180.0, "pitch": 0.0, "fov": FOV["rear"], "low": 180.0, "high": 180.0, "rider": False},
+         "left": {"yaw": 270.0, "pitch": 0.0, "fov": FOV["left"], "low": 230.0, "high": 285.0},
+         "right": {"yaw": 90.0, "pitch": 0.0, "fov": FOV["right"], "low": 75.0, "high": 130.0}}
 
 
 def view(outline: np.ndarray | None, name: str, poses=UPRIGHT) -> dict | None:
-    """yaw from the way ahead, fov and how far (low, high) tracking may turn it; None for a
+    """yaw from the way ahead, pitch to the horizon, fov and how far (low, high) tracking may turn it; None for a
     side that cannot be shown clean in all of the poses."""
     if outline is None:
         return PLAIN[name]

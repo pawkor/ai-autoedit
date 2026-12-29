@@ -262,6 +262,31 @@ def _in_order(pool, work, items):
         yield waiting.popleft().result()
 
 
+@functools.cache
+def _person_finder():
+    """pictures -> the box (left, top, right, bottom, 0-1) of the largest person in each, or
+    None; None instead of that when the model cannot be had."""
+    os.environ.setdefault("YOLO_OFFLINE", "true")          # no usage statistics
+    try:
+        from ultralytics import YOLO
+        model = YOLO(Path(__file__).with_name("yolo11n.pt"))
+    except Exception as e:
+        log(f"  ! no person detector ({e}): a rider who stands up may be cut off at the top")
+        return None
+
+    def find(pictures: list) -> list:
+        found = model(pictures, classes=[0], conf=0.3, imgsz=VIEW_W, verbose=False)
+        return [max(r.boxes.xyxyn.tolist(), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
+                for r in found]
+    return find
+
+
+def cut_off(pictures: list) -> list[bool]:
+    """Whether the rider reaches the upper edge, as one who stands on the pegs does."""
+    find = _person_finder()
+    return [bool(box) and box[1] < bike_view.EDGE for box in find(pictures)] if find else [False] * len(pictures)
+
+
 def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
              ffmpeg: str, scorer, dur: float) -> dict | None:
     """The score of every view of mount["views"] and whether the rider is on the bike, every
@@ -272,10 +297,16 @@ def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
     if known:
         return known
     framers = {name: Reframer(VIEW_W, VIEW_H, v["fov"]) for name, v in mount["views"].items()}
-    faces = {name: bike_view.facing(v["yaw"]) for name, v in mount["views"].items()}
+    faces = {name: bike_view.facing(v["yaw"], v["pitch"]) for name, v in mount["views"].items()}
     lean = bike_view.leans(bike_view.sensors(lrv), mount["axes"])
     mark = bike_view.rider_mark(mount["outline"], mount["usual"]) if mount["outline"] is not None else None
-    seated = []
+    seated, rider_views = [], []
+
+    def stand_up():
+        """One whose helmet is cut off does not sit as usual."""
+        for moment, cut in zip(seated[-len(rider_views):], cut_off(rider_views) if rider_views else []):
+            moment[1] = 0.0 if cut else moment[1]
+        rider_views.clear()
 
     def look(n: int, panorama):
         ts, like = sampled_frame_ts(n, interval, dur), None
@@ -290,7 +321,11 @@ def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
             for ts, like, views in _in_order(pool, look, enumerate(_panoramas(ffmpeg, lrv, interval))):
                 if like is not None:
                     seated.append([ts, like])
+                    rider_views.extend(p for p, _, name in views if mount["views"][name].get("rider"))
+                    if len(rider_views) >= BATCH:
+                        stand_up()
                 yield from views
+        stand_up()
 
     rows = scorer(items())
     if not rows:
@@ -1374,7 +1409,8 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         else:
             log(f"  the rider is {'in the rear view' if mount['views']['rear']['rider'] else 'not in the rear view, the camera sits behind them'}"
                 f" ({'seen' if mount['seen'] == 'here' else mount['seen']})")
-        log("  views: " + ", ".join(f"{name} at {v['yaw']:.0f}° ({v['fov']:.0f}° wide)" for name, v in views.items()))
+        log("  views: " + ", ".join(f"{name} at {v['yaw']:.0f}° ({v['fov']:.0f}° wide"
+                                        + (f", tilted {v['pitch']:+.1f}°)" if v["pitch"] else ")") for name, v in views.items()))
         for name in a.clips:
             if a.clips[name] and name not in views:
                 log(f"  ! no {name} view: the rider or the bike cannot be kept out of it, its clips go to the others")
@@ -1386,7 +1422,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         # A: scan (lazy model load — cache hits need no GPU)
         cache = i360_dir / "raw" / f"{pair['lrv'].stem}.json"
         key = {"interval": a.interval, "prompts": phash, "view": VIEW, "ahead": round(mount["forward"], 1),
-               "views": {name: [v["yaw"], v["fov"]] for name, v in views.items()}}
+               "views": {name: [v["yaw"], v["pitch"], v["fov"]] for name, v in views.items()}}
         if scorer is None and not cached_scan(cache, key):
             log("  loading SigLIP2 …")
             scorer = make_scorer(pos, neg, neg_w)
@@ -1410,13 +1446,14 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
                       "made": {"windows": wins, "clip length": a.clip_dur, "clip size": a.clip_size,
                                "stitch size": a.stitch_size, "stitch type": a.stitch_type,
                                "tracking": a.track, "direction ahead": round(mount["forward"]),
-                               "views": {name: [v["yaw"], v["fov"], v["low"], v["high"]] for name, v in views.items()},
+                               "views": {name: [v["yaw"], v["pitch"], v["fov"], v["low"], v["high"]] for name, v in views.items()},
                                "view": VIEW}})
 
     # Free the SigLIP model BEFORE stitching — it would otherwise hold VRAM
     # while the SDK (Vulkan) and NVENC need the same GPU.
     if scorer is not None:
         scorer = None
+        _person_finder.cache_clear()
         try:
             import gc
             import torch
@@ -1627,7 +1664,7 @@ def _process_pair_inner(plan: dict, ctx: dict):
             path = track_window(stitch_dir, idxs, fps, view["fov"], yaws, (heading + view["low"]).tolist(),
                                 (heading + view["high"]).tolist())
             how = "tracked" if path else how
-        path = path or [(y, 0.0) for y in yaws]
+        path = path or [(y, view["pitch"]) for y in yaws]
         fresh = stitch_dir / clip.name
         with enc_sem:
             made = assemble_clip(ffmpeg, stitch_dir, idxs, fps, path, view["fov"], fresh,
