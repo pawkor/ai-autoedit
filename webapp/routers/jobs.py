@@ -92,6 +92,7 @@ _JOB_CONFIG_MAP = {
     "chron_weight":          ("music_driven", "chron_weight"),
     "dedup_similarity":      ("music_driven", "dedup_similarity"),
     "cam_pattern":         ("music_driven", "cam_pattern"),
+    "forward_yaw":         ("insta360", "forward_yaw_deg"),
     "gps_weight":               ("scene_selection", "gps_weight"),
     "gps_altitude_threshold_m": ("scene_selection", "gps_altitude_threshold_m"),
     "photos_dir":            ("photos", "dir"),
@@ -178,7 +179,7 @@ def read_job_config(work_dir: Path) -> dict:
                 raw = cp.get(section, key)
                 if not raw.strip():
                     continue
-                if field in ("no_intro", "no_music", "clip_first", "chronology"):
+                if field in ("no_intro", "no_music", "clip_first"):
                     result[field] = raw.strip().lower() in ("true", "1", "yes")
                 elif field == "sd_min_scene":
                     v = float(raw.rstrip('s').strip())
@@ -199,9 +200,8 @@ def read_job_config(work_dir: Path) -> dict:
                 break
             except (configparser.NoSectionError, configparser.NoOptionError):
                 continue
-    if (local_cp.get("music_driven", "ui_timeline_method", fallback="") == "traditional"
-            and not local_cp.has_option("music_driven", "chronology")):
-        result["chronology"] = True     # that window setting is gone; it stood for the order of the day
+    from edit_plan import follows_the_day
+    result["chronology"] = follows_the_day(local_cp, global_cp)
     if not result.get("cameras"):
         legacy = [c for c in [result.get("cam_a"), result.get("cam_b")] if c]
         if legacy:
@@ -1393,7 +1393,12 @@ async def insta360_info(work_dir: str):
         for f in d.glob("VID_*_00_*.insv"):
             if (d / f.name.replace("_00_", "_10_")).exists():
                 pairs += 1
-    return {"sdk_available": insta360_sdk_path() is not None, "pairs": pairs}
+    try:
+        measured = json.loads((wd / "_autoframe" / "insta360" / "forward.json").read_text())
+    except (OSError, ValueError):
+        measured = {}
+    return {"sdk_available": insta360_sdk_path() is not None, "pairs": pairs,
+            "forward": sorted({round(v) for v in measured.values() if v is not None})}
 
 
 @router.post("/api/jobs/{job_id}/insta360-scan")

@@ -924,7 +924,9 @@ def assemble(
         _phones = set()
     # 360 footage counts as the second camera: pattern, runs and limits go by role
     _roles = film_roles(_cam_order + sorted(set(_src_cam_map.values()) - set(_cam_order)), _phones)
-    _chronology = _cp.getboolean("music_driven", "chronology", fallback=True)
+    _own_cp = _cp_mod.ConfigParser()
+    _own_cp.read(str(work_dir / "config.ini"))
+    _chronology = edit_plan.follows_the_day(_own_cp, _cp)
     print(f"  Chronology: {'on' if _chronology else 'off, shots go where they suit the music best'}")
 
     _weights = {k: _cpfloat(k, v) for k, v in edit_plan.WEIGHTS.items()}

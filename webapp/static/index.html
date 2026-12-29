@@ -337,7 +337,7 @@
                style="max-height:180px"></div>
         </div>
         <div id="m-analyze-cam-list" class="m-analyze-cams"></div>
-        <div id="m-analyze-360" style="display:none;margin-top:6px;align-items:center;gap:8px">
+        <div id="m-analyze-360" style="display:none;margin-top:6px;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="m-section-meta">
             <span data-i18n="m.lbl_360">360 camera:</span>
             <span id="m-analyze-360-count"></span>
@@ -346,6 +346,11 @@
                   onclick="runInsta360Scan()"
                   data-i18n="m.btn_360_scan" data-i18n-title="m.title_360_scan"
                   title="AI-reframe the 360 recordings: CLIP picks the moments and the view direction, MediaSDK stitches with FlowState, clips land in the pool as camera '360'">⚈ Scan 360</button>
+          <span class="m-section-meta" data-i18n="m.lbl_360_forward">Ahead at</span>
+          <input id="m-settings-forward-yaw" class="m-input" type="number"
+                 min="0" max="359" step="1" style="width:64px;flex:none" placeholder="auto">
+          <span id="m-analyze-360-forward" class="m-section-meta"></span>
+          <div class="m-field-help" style="flex-basis:100%" data-i18n-help="m.help.360_forward"></div>
         </div>
         <div style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <button class="m-btn m-btn-ghost m-btn-sm" onclick="analyzeAddCam()"
@@ -498,7 +503,7 @@
              data-i18n="m.sec_render">Render</div>
         <div class="m-settings-row">
           <label class="m-analyze-check">
-            <input type="checkbox" id="m-settings-chronology" checked>
+            <input type="checkbox" id="m-settings-chronology">
             <span data-i18n="m.lbl_chronology">Chronology</span>
           </label>
         </div>

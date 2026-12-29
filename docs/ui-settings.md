@@ -144,11 +144,17 @@ Examples:
 - `aabaab` — two Cam A shots then one Cam B, repeating
 - `aabb` — pairs of two
 
+### 360 camera: Ahead at
+
+Pole **Przód pod kątem** (Project, przy kamerze 360) mówi, gdzie kamera 360 widzi drogę przed motocyklem. Puste = mierzone w każdym nagraniu; obok widać zmierzone wartości. Liczbę wpisuje się tylko wtedy, gdy klipy patrzą w złą stronę. Zmiana robi klipy 360 od nowa przy następnym Analyze lub Skanuj 360.
+
+**Ahead at** (Project, next to the 360 camera) is where that camera has the road ahead. Empty = measured in every recording; the measured values are shown next to it. A number is only needed when the clips look the wrong way. A change makes the 360 clips again at the next Analyze or Scan 360.
+
 ### Chronology
 
-**Chronology** (Project > Render) włączone: film idzie według godzin nagrania, zdjęcia i telefon są o swojej porze dnia. Wyłączone: godzina nie ma znaczenia, każde ujęcie, zdjęcie i film z telefonu trafia tam, gdzie pasuje do muzyki. Zapisywane dla projektu jako `[music_driven] chronology`. Zastępuje dawną listę Timeline (Music-driven / Traditional).
+**Chronology** (Project > Render), domyślnie wyłączone. Włączone: film idzie według godzin nagrania, zdjęcia i telefon są o swojej porze dnia. Wyłączone: godzina nie ma znaczenia, każde ujęcie, zdjęcie i film z telefonu trafia tam, gdzie pasuje do muzyki. Zapisywane dla projektu jako `[music_driven] chronology`. Zastępuje dawną listę Timeline (Music-driven / Traditional).
 
-**Chronology** (Project > Render) on: the film follows the hours of recording, with photos and phone clips at their time of day. Off: the hour has no say, every shot, photo and phone clip goes where it suits the music. Saved per project as `[music_driven] chronology`. It replaces the Timeline list (Music-driven / Traditional).
+**Chronology** (Project > Render), off by default. On: the film follows the hours of recording, with photos and phone clips at their time of day. Off: the hour has no say, every shot, photo and phone clip goes where it suits the music. Saved per project as `[music_driven] chronology`. It replaces the Timeline list (Music-driven / Traditional).
 
 ---
 

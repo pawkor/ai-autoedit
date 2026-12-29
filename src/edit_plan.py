@@ -5,6 +5,7 @@ functions, no ffmpeg; music_driven.py loads the data and renders the result.
 """
 from __future__ import annotations
 
+import configparser
 import itertools
 import random
 from collections import Counter
@@ -258,6 +259,16 @@ def event_range(start: float, end: float, min_shot: float, opening_end: float) -
     """First and last moment of the film where a photo or phone clip may start."""
     return (max(start + EVENT_LEAD_SEC, opening_end + min_shot),
             end - _EVENT_TAIL_SEC - max(PHOTO_SEC[1], min_shot + 1))
+
+
+def follows_the_day(project: configparser.ConfigParser, common: configparser.ConfigParser) -> bool:
+    """[music_driven] chronology: the project's own value, else the common one. A project
+    left on the former "traditional" setting stood for the order of the day."""
+    if project.has_option("music_driven", "chronology"):
+        return project.getboolean("music_driven", "chronology")
+    if project.get("music_driven", "ui_timeline_method", fallback="") == "traditional":
+        return True
+    return common.getboolean("music_driven", "chronology", fallback=False)
 
 
 def place_events(events: list[dict], points: list[float], loud: Loudness,

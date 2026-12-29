@@ -25,8 +25,8 @@ function _resetProjectModalFields() {
   ['m-settings-title', 'm-settings-intro-card', 'm-settings-cam-pattern',
    'm-settings-shorts-music', 'm-analyze-photos-dir',
    'm-settings-gps-weight', 'm-settings-gps-alt-threshold',
-   'm-settings-adjacent-gap'].forEach(id => set(id, ''));
-  document.getElementById('m-settings-chronology').checked = true;
+   'm-settings-adjacent-gap', 'm-settings-forward-yaw'].forEach(id => set(id, ''));
+  document.getElementById('m-settings-chronology').checked = false;
 }
 
 // The settings fields are shared with the live Render/Build controls of the
@@ -41,7 +41,7 @@ async function _restoreProjectSettingsFields() {
   if (!cfg) return;
   const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
   set('m-settings-cam-pattern', cfg.cam_pattern ?? '');
-  document.getElementById('m-settings-chronology').checked = cfg.chronology ?? true;
+  document.getElementById('m-settings-chronology').checked = cfg.chronology ?? false;
 }
 
 // ── Open / close ──────────────────────────────────────────────────────────────
@@ -136,7 +136,8 @@ async function openProjectModal(mode = 'edit') {
       set('m-settings-gps-weight',        cfg?.gps_weight                 ?? '');
       set('m-settings-gps-alt-threshold', cfg?.gps_altitude_threshold_m   ?? '');
       set('m-settings-adjacent-gap',      cfg?.adjacent_time_gap_sec      ?? '');
-      document.getElementById('m-settings-chronology').checked = cfg?.chronology ?? true;
+      set('m-settings-forward-yaw',       cfg?.forward_yaw                ?? '');
+      document.getElementById('m-settings-chronology').checked = cfg?.chronology ?? false;
       // Saving with an empty form after a failed prefill would wipe the
       // project's config — allow edit-mode saves only when cfg loaded.
       _projectModalPrefillOk = !!cfg;
@@ -469,6 +470,8 @@ async function _refresh360Section(dir) {
   if (!info || !info.sdk_available || !info.pairs) return;
   const cnt = document.getElementById('m-analyze-360-count');
   if (cnt) cnt.textContent = `${info.pairs} recording(s)`;
+  document.getElementById('m-analyze-360-forward').textContent =
+    info.forward?.length ? `° (${_tm('m.360_measured')}: ${info.forward.map(v => v + '°').join(', ')})` : '°';
   box.style.display = 'flex';
 }
 
@@ -480,6 +483,11 @@ async function runInsta360Scan() {
   const jobId = _jobId;
   const btn = document.getElementById('m-analyze-360-btn');
   if (btn) btn.disabled = true;
+  // The scan reads the direction from the project's config, not from the form.
+  if (_projectModalMode === 'edit') {
+    await _putProjectConfig(document.getElementById('m-analyze-dir').value.trim(),
+                            { forward_yaw: _collectOutputConfig().forward_yaw });
+  }
   const r = await window._modernApi.post(`/api/jobs/${jobId}/insta360-scan`, {})
     .catch(() => null);
   if (btn) btn.disabled = false;
@@ -739,6 +747,7 @@ function _collectOutputConfig() {
     shorts_music_dir:      document.getElementById('m-settings-shorts-music')?.value.trim() || null,
     photos_dir:            document.getElementById('m-analyze-photos-dir')?.value.trim()    || null,
     cam_pattern:           document.getElementById('m-settings-cam-pattern')?.value.trim()  || '',
+    forward_yaw:           document.getElementById('m-settings-forward-yaw').value.trim(),
     chronology:            document.getElementById('m-settings-chronology').checked,
     gps_weight:                 parseFloat(document.getElementById('m-settings-gps-weight')?.value) || null,
     gps_altitude_threshold_m:   parseFloat(document.getElementById('m-settings-gps-alt-threshold')?.value) || null,
