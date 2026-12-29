@@ -1,7 +1,7 @@
 # Insta360 360° support / Obsługa nagrań 360
 
 AI-reframing of Insta360 X-series 360° recordings: CLIP scans the footage,
-picks the best moments **and the best view direction**, the Insta360 MediaSDK
+picks the best moments of **three views chosen by where the rider is**, the Insta360 MediaSDK
 stitches only those fragments (FlowState stabilization), and flat 16:9 clips
 land in the project pool as camera `"360"` — no manual keyframing.
 
@@ -26,15 +26,17 @@ insta360_mediasdk = insta360-sdk/opt-extract/opt/MediaSDK-3.1.5-linux/bin/MediaS
 
 ```ini
 [insta360]
+clips = rear 4, left 2, right 2
 jobs = 2
-stitch_size = 3840x1920
-clip_size = 1920x1080
+stitch_size = 5760x2880
+clip_size = 2560x1440
 forward_yaw_deg = auto
 auto_scan = true
 ```
 
 | Key | Meaning |
 |-----|---------|
+| `clips` | Clips of a recording by view, see below. A view that is not named or has 0 is not used. |
 | `jobs` | Recordings stitched at once (1-8). |
 | `stitch_size` | Size of the stitched panorama, 2:1. |
 | `clip_size` | Size of the clips cut out of it, 16:9. |
@@ -70,19 +72,22 @@ run it manually:
 
 ```
 python3 src/insta360_scan.py <work_dir> \
-    [--interval 2] [--yaws 8] [--clip-dur 6] [--min-gap 30] [--per-file 8] \
-    [--jobs 2] [--stitch-size 3840x1920] [--clip-size 1920x1080]
+    [--interval 2] [--clip-dur 6] [--min-gap 30] [--clips "rear 4, left 2, right 2"] \
+    [--jobs 2] [--stitch-size 5760x2880] [--clip-size 2560x1440]
 ```
 
 ## How it works
 
-1. **Scan** — the low-res LRV is decoded on the GPU (or the CPU) and projected to equirect (ffmpeg `v360`) and
-   the views out of 8 directions that do not look ahead (4 or 5 of them) are
-   CLIP-scored every 2 s with your `[clip_prompts]` plus anti-helmet
-   negatives. Cached per file (`_autoframe/insta360/raw/`); another direction
-   ahead only scores the views that are missing.
-2. **Select** — top windows per file (score peaks, min gap), each with its
-   winning yaw.
+1. **Scan** — where ahead is and where the rider sits is found in the low-res LRV (see
+   below). It is then decoded on the GPU (or the CPU), and every 2 s the three views are cut
+   out as the clips will show them (same direction, angle and level) and CLIP-scored with
+   your `[clip_prompts]` plus anti-helmet negatives. Cached per file
+   (`_autoframe/insta360/raw/`).
+2. **Select** — the best moments of every view, `clips` of each, at least `min-gap` apart
+   whatever the view. Scores are compared within a view only: a side always beats a picture
+   with the rider in it. A short recording gets fewer clips in the same proportion. Moments
+   without the rider on the bike are not used, nor a side while the bike leans so far that
+   they would come into it.
 3. **Stitch** — one `MediaSDKTest` call per pair exports the frames of all
    selected windows (the SDK seeks, so cost scales with window count, not
    file length) in `stitch_size` with FlowState. The horizon
@@ -90,17 +95,17 @@ python3 src/insta360_scan.py <work_dir> \
    from the gyro.
 4. **Assemble** — each window becomes an NVENC clip of `clip_size` (BT.709, 4:2:0) with audio from
    the source `.insv` and `creation_time` metadata, so multicam sync and the
-   chronological arc work exactly like for any other camera. By default an
-   **object-lock tracker** (reproject–track–recenter, CSRT/MIL) follows the
-   scan-chosen subject through the window — a hill or landmark stays in
-   frame while the bike moves — with an angular-velocity clamp (40°/s) and a
-   smoothed trajectory. FlowState gives the stitched picture a heading of its
-   own, so the direction the scan picked is first found again by matching it
-   with the preview (`heading_shift()`). The centre of the view never turns into the
-   hemisphere ahead. When tracking is unreliable the clip falls back to a
-   fixed yaw. Disable with `--no-track`. The views are cut out on the GPU,
+   chronological arc work exactly like for any other camera. How the bike
+   sits in the stitched picture is first found by matching it with the preview five times a
+   second (`attitude()`), because FlowState levels it and gives it a heading of its own.
+   The rear view is locked to the bike and follows nothing. In the side views an
+   **object-lock tracker** (reproject–track–recenter, CSRT/MIL) keeps a hill or landmark in
+   frame, with a speed limit (40°/s), a smoothed path, and never outside the limits that keep
+   the rider out. When it is unreliable the side is locked to the bike as well. Disable with
+   `--no-track`. If the bike turns out to lean too far for a side, the same moment is shown in
+   another view and the log says so. The views are cut out on the GPU,
    or with OpenCV on the CPU when there is no CUDA.
-5. **Merge** — `scene_scores_allcam.csv`, `camera_sources.csv`
+5. **Merge** — `scene_scores_allcam.csv` (column `view`: rear, left or right), `camera_sources.csv`
    (camera=`360`), `duration_cache.json` and a pool thumbnail per clip.
 
 Several recordings are worked on at once (`jobs`). Every line of the log about one of
@@ -121,11 +126,29 @@ changing prompts or parameters invalidates exactly the affected phase.
   the film it counts as the second camera (`b` in the camera pattern) together
   with `back`; without `back` it is the second camera itself (`film_roles()`).
 
+## The three views
+
+`src/bike_view.py` finds the bike and its rider in every recording: while riding they stay in
+place in the picture and everything else moves. 40 moments are compared; the level comes from
+the accelerometer in the `.insv`. All recordings of a day show the same bike, so they vote on
+the outline, and one whose outline is only turned had its direction ahead measured wrong: it is
+corrected, and the log says so. A recording that stands or is too dark takes the outline of the
+nearest one. Kept in `_autoframe/insta360/bike/`.
+
+| View | Angle | Direction |
+|------|-------|-----------|
+| `rear` | 117° | Camera ahead of the rider: turned towards them so that helmet and shoulders are whole, the road behind beside them. Camera behind the rider: straight back. Locked to the bike. |
+| `left`, `right` | 100° | 90° to the ride. Turned away from the rider, at most 15° past that line, and if that is not enough narrowed, down to 85°. A bit of the bike at the lower edge may stay. |
+
+A side that cannot be shown without the rider is dropped and its clips go to the other views.
+The view of a clip counts for bans and stars: a clip of the same moment in another view is
+another clip and does not take over the mark. Build Timeline logs how many 360 shots of each
+view are in the film.
+
 ## Where "ahead" is
 
-The value of the 360 camera is the views the helmet camera does not have, so the
-half of the sphere around the direction of travel is never used
-(`FORWARD_EXCLUDE_HALF_DEG`). Yaw 0 of the camera is an axis of its body, not the
+The value of the 360 camera is the views the helmet camera does not have, so nothing
+looks ahead. Yaw 0 of the camera is an axis of its body, not the
 road, and the camera gets turned on its mount: in one trip (2025/04-Grecja) the road
 lies anywhere from 15° to 80°, and on four of ten days it moved by 25-40° after a stop.
 
@@ -145,12 +168,12 @@ clips clearly look the wrong way.
 
 The marker of a finished recording (`_autoframe/insta360/done/`) holds everything its
 clips depend on: the windows, the length and size of the clips, the size of the
-stitched picture, the stitching method, tracking, the direction ahead and the way view
-directions are translated (`VIEW` in `src/insta360_scan.py`). When any of it
+stitched picture, the stitching method, tracking, the direction ahead, the three views and
+the way they are made (`VIEW` in `src/insta360_scan.py`). When any of it
 changes, the next scan makes the clips again and the log says how many and why:
 
 ```
-106 clip(s) of 14 recording(s) to make: made before the view direction and proportions were corrected
+106 clip(s) of 14 recording(s) to make: made before there were views by where the rider is
 ```
 
 The old clips stay until the new ones are ready. Bans and stars move to the new clips

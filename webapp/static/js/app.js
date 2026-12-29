@@ -177,7 +177,7 @@ const TRANS = {
       'm.busy_review':'🧠 Reviewing…', 'm.busy_deep':'🎬 Rendering+watching…',
       'm.lbl_360_forward':'Ahead at', 'm.360_measured':'measured',
       'm.lbl_360':'360 camera:', 'm.btn_360_scan':'⚈ Scan 360',
-      'm.title_360_scan':'AI-reframe the 360 recordings: CLIP picks the moments and the view direction, MediaSDK stitches with FlowState, clips land in the pool as camera “360”',
+      'm.title_360_scan':'AI-reframe the 360 recordings: CLIP picks the best moments of three views (back, left, right) set by where the rider is, MediaSDK stitches with FlowState, clips land in the pool as camera “360”',
       'm.lbl_insta360':'Insta360 SDK',
       'm.title_insta360':'Optional: AI reframing of Insta360 360° recordings. Free SDK — apply at insta360.com/sdk/apply, then set [paths] insta360_mediasdk in config.ini. See README, “360 support”.',
       'm.i360_missing':'✗ not configured — see README “360 support”',
@@ -275,7 +275,8 @@ const TRANS = {
       'm.help.score_all':
         'Scores clips from every camera with the AI model, not just the main one. Required for multicam music-driven renders — allows selecting the best angle for each beat.',
       'm.help.360_forward':
-        'Where the 360 camera has the road ahead, in degrees of its own picture. Views ahead are never used, the helmet camera has them.\n' +
+        'Where the 360 camera has the road ahead, in degrees of its own picture. The three views follow from it: back over the bike, left and right. ' +
+        'Nothing looks ahead, the helmet camera has that.\n' +
         'Empty = measured in every recording from the motion of the picture. This also notices a camera that was turned during a stop.\n' +
         'Type a number only when the clips look the wrong way; it then holds for the whole project. ' +
         'After a change, the next Analyze or Scan 360 makes the clips again.',
@@ -532,7 +533,7 @@ const TRANS = {
       'm.busy_review':'🧠 Recenzowanie…', 'm.busy_deep':'🎬 Renderuje i ogląda…',
       'm.lbl_360_forward':'Przód pod kątem', 'm.360_measured':'zmierzone',
       'm.lbl_360':'Kamera 360:', 'm.btn_360_scan':'⚈ Skanuj 360',
-      'm.title_360_scan':'Automatyczne kadrowanie nagrań 360: CLIP wybiera momenty i kierunek patrzenia, MediaSDK skleja z FlowState, klipy trafiają do puli jako kamera „360”',
+      'm.title_360_scan':'Automatyczne kadrowanie nagrań 360: CLIP wybiera najlepsze chwile z trzech widoków (w tył, w lewo, w prawo) dobranych do miejsca kierowcy, MediaSDK skleja z FlowState, klipy trafiają do puli jako kamera „360”',
       'm.lbl_insta360':'Insta360 SDK',
       'm.title_insta360':'Opcjonalne: automatyczne kadrowanie nagrań 360° z Insta360. Darmowe SDK — wniosek na insta360.com/sdk/apply, potem [paths] insta360_mediasdk w config.ini. Patrz README, „360 support”.',
       'm.i360_missing':'✗ nieskonfigurowane — patrz README „360 support”',
@@ -630,7 +631,8 @@ const TRANS = {
       'm.help.score_all':
         'Ocenia klipy z każdej kamery modelem AI, nie tylko głównej. Wymagane dla multicam music-driven — pozwala wybrać najlepszy kąt dla każdego beatu.',
       'm.help.360_forward':
-        'Pod jakim kątem własnego obrazu kamera 360 widzi drogę przed motocyklem. Widoki do przodu nie są używane, bo ma je kamera z kasku.\n' +
+        'Pod jakim kątem własnego obrazu kamera 360 widzi drogę przed motocyklem. Od tego zależą trzy widoki: w tył, w lewo i w prawo. ' +
+        'Żaden nie patrzy do przodu, bo to ma kamera z kasku.\n' +
         'Puste = mierzone w każdym nagraniu z ruchu obrazu. Pomiar zauważy też kamerę obróconą na postoju.\n' +
         'Wpisz liczbę tylko wtedy, gdy klipy patrzą w złą stronę; obowiązuje wtedy w całym projekcie. ' +
         'Po zmianie następne Analyze lub Skanuj 360 robi klipy od nowa.',

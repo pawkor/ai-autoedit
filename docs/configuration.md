@@ -87,8 +87,9 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje ca艂y cache skanu 鈥
 | Klucz | Domy艣lnie | Opis |
 |-------|-----------|------|
 | `jobs` | `2` | Ile nagra艅 360 skleja膰 naraz. |
-| `stitch_size` | `3840x1920` | Rozmiar sklejonej panoramy (2:1). Zmiana = wszystkie klipy 360 od nowa przy nast臋pnym skanie. |
-| `clip_size` | `1920x1080` | Rozmiar gotowych klip贸w 360 (16:9). Zmiana jak wy偶ej. |
+| `clips` | `rear 4, left 2, right 2` | Ile klip贸w z nagrania z ka偶dego widoku: w ty艂, w lewo, w prawo. Kr贸tkie nagranie dostaje mniej, w podobnych proporcjach. Zmiana robi klipy od nowa. |
+| `stitch_size` | `5760x2880` | Rozmiar sklejonej panoramy (2:1). Zmiana = wszystkie klipy 360 od nowa przy nast臋pnym skanie. |
+| `clip_size` | `2560x1440` | Rozmiar gotowych klip贸w 360 (16:9). Zmiana jak wy偶ej. |
 | `forward_yaw_deg` | `auto` | Gdzie kamera 360 widzi drog臋 przed motocyklem. `auto` = mierzone w ka偶dym nagraniu; liczba = sta艂y k膮t. W Studio: Project, przy kamerze 360. |
 | `auto_scan` | `true` | Skan nagra艅 360 w czasie Analyze. |
 
@@ -242,8 +243,9 @@ Changing the model (or a missing model hash) invalidates the whole scan cache 鈥
 | Key | Default | Description |
 |-----|---------|-------------|
 | `jobs` | `2` | 360 recordings stitched at once. |
-| `stitch_size` | `3840x1920` | Size of the stitched panorama (2:1). A change makes all 360 clips again at the next scan. |
-| `clip_size` | `1920x1080` | Size of the finished 360 clips (16:9). A change works the same way. |
+| `clips` | `rear 4, left 2, right 2` | Clips of a recording by view. A short recording gets fewer in the same proportion. A change makes the clips again. |
+| `stitch_size` | `5760x2880` | Size of the stitched panorama (2:1). A change makes all 360 clips again at the next scan. |
+| `clip_size` | `2560x1440` | Size of the finished 360 clips (16:9). A change works the same way. |
 | `forward_yaw_deg` | `auto` | Where the 360 camera has the road ahead. `auto` = measured in every recording; a number = fixed angle. In Studio: Project, next to the 360 camera. |
 | `auto_scan` | `true` | Scan the 360 recordings during Analyze. |
 
