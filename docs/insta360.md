@@ -160,17 +160,31 @@ through the picture faster (`src/roadside.py`). Once a second two frames 1/30 s 
 compared after taking out the shaking of the camera (gyroscope). The road below the horizon
 tells how fast the bike goes, and everything nearer than ten times the height of the lens,
 about 13 m, counts as near. A side is refused when near things take, on average over the clip,
-half of the band 8-30° above the horizon, where an open view shows sky or something far. So a
+45% of the band 8-30° above the horizon, where an open view shows sky or something far. So a
 tree or a pole passing by does no harm, and neither does a barrier.
 
-Judged on 262 moments of 15 days seen by eye: 2 of 60 hidden sides get through, 11 of 165
+Judged on 262 moments of 15 days seen by eye: 2 of 60 hidden sides get through, 16 of 165
 good ones are refused; 37 were neither. What gets through are slopes some 15 m away. At
 walking pace and in the dark the movement says less.
+
+A side that looks against the sun shows a slope or a wood without light. It is refused when the
+sun, or the brightest cloud, is within 45° of the middle of the view and at least 10% of the band
+from 8° below to 30° above the horizon is land that is nearly black and has no colour but the
+blue of the haze. The sea, a plain or a valley under the same sun stay. Of the 262 moments this
+refuses 10 that were hidden as well, 1 of the unclear ones and 2 of the 165 good ones.
 
 A side that cannot be shown without the rider is dropped and its clips go to the other views.
 The view of a clip counts for bans and stars: a clip of the same moment in another view is
 another clip and does not take over the mark. Build Timeline logs how many 360 shots of each
 view are in the film.
+
+### A gravel road up to a summit
+
+When Analyze has found one (`src/gravel.py`, `[music_driven] climb_story`), the scan adds clips
+for the end of the film: every view of the first part and of the rest of the climb, the arrival
+and two moments of the summit in the rear view, where the bike may stand and nobody has to sit
+on it. They are numbered from 501, do not count in `clips` and change no other clip. When the
+road is not found any more, they are removed.
 
 ## Where "ahead" is
 
@@ -195,14 +209,14 @@ clips clearly look the wrong way.
 
 `_autoframe/insta360/done/<recording>.json` holds the moment, view and score of every clip and
 everything it depends on: its length and size, the size of the stitched picture, the stitching
-method, tracking, the direction ahead, the angles of its view, the rule for open sides and the
+method, tracking, the direction ahead, the angles of its view and the
 way views are made (`VIEW` in `src/insta360_scan.py`). A clip for which all of that still holds
-stays, with its score and marks, whatever happens to the others; new moments are chosen around
+stays, unless it shows a side that is refused by now (see "Open sides"), with its score and marks, whatever happens to the others; new moments are chosen around
 it and only those go through the MediaSDK. The log says how many stay and why the others are made:
 
 ```
 52 clip(s) stay as they are
-52 clip(s) of 13 recording(s) to make: changed: view angles, tracking, rule for sides
+52 clip(s) of 13 recording(s) to make: changed: view angles, tracking
 ```
 
 When `clips`, the prompts, the interval or the gap change, all moments are chosen again, and a

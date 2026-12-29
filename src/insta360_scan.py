@@ -57,6 +57,7 @@ from pathlib import Path
 import bike_view
 import frame_store
 import picture
+import gravel
 import roadside
 from cameras import CAMERA_360, SUFFIX_360, source_name
 from media_probe import (INSV_EXT, creation_epoch, motion_cache_fingerprint,
@@ -551,11 +552,25 @@ def select_windows(rows, seated, dur: float, clip_dur: float, min_gap: float,
 STANDS = "the bike stands"
 NEAR = "something close to the road hides the view"
 RIDER = "the rider gets into the picture"
+DARK = "the sun is behind a dark slope"
 
 
-def refusals(mount: dict, readings, near: dict[str, list], clip_dur: float):
+def panoramas_of(ffmpeg: str, lrv: Path, start: float, dur: float) -> list:
+    """[(ts, BGR panorama)] once a second."""
+    import numpy as np
+    raw = subprocess.run(
+        [ffmpeg, "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(lrv), "-vf",
+         f"fps=1,{LRV_EQUIRECT}:w={PANO_W}:h={PANO_H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        capture_output=True).stdout
+    size = PANO_W * PANO_H * 3
+    return [(start + k + 0.5, np.frombuffer(raw, np.uint8, size, k * size).reshape(PANO_H, PANO_W, 3))
+            for k in range(len(raw) // size)]
+
+
+def refusals(mount: dict, readings, near: dict[str, list], clip_dur: float, pictures):
     """For select_windows(): the bike has to ride all through a clip, and a side has to be
-    open and stay clean however the bike leans."""
+    open, stay clean however the bike leans and have light on it. pictures(start): see
+    panoramas_of(), asked last because it takes a second."""
     lean = bike_view.leans(readings, mount["axes"])
     on_the_move = functools.cache(lambda start: bike_view.moving(readings, start, start + clip_dur))
 
@@ -564,6 +579,18 @@ def refusals(mount: dict, readings, near: dict[str, list], clip_dur: float):
         poses = [bike_view.leaning(d) for d in {low, (low + high) // 2, high}]
         return bike_view.view(mount["outline"], view, poses) is not None
 
+    @functools.cache
+    def light(start: float) -> tuple[list, dict[str, list]]:
+        """The yaw of the sun and the dark share of both sides, once a second."""
+        suns, dark = [], {view: [] for view in mount["views"] if view != "rear"}
+        for ts, panorama in pictures(start):
+            level = bike_view.leaning(bike_view.lean_at(lean, ts)).T @ mount["axes"]
+            suns.append(roadside.sun_yaw(panorama, level))
+            for view, shares in dark.items():
+                shares.append(roadside.dark_share(panorama, bike_view.facing(mount["views"][view]["yaw"]) @ level))
+        return suns, dark
+
+    @functools.cache
     def refused(view: str, start: float) -> str:
         if not on_the_move(start):
             return STANDS
@@ -572,7 +599,10 @@ def refusals(mount: dict, readings, near: dict[str, list], clip_dur: float):
         if roadside.blocked(near.get(view, []), start, start + clip_dur):
             return NEAR
         there = [bike_view.lean_at(lean, start + clip_dur * k / 12) for k in range(13)]
-        return "" if clean(view, 3 * round(min(there) / 3), 3 * round(max(there) / 3)) else RIDER
+        if not clean(view, 3 * round(min(there) / 3), 3 * round(max(there) / 3)):
+            return RIDER
+        suns, dark = light(start)
+        return DARK if roadside.against_the_sun(dark[view], suns, mount["views"][view]["yaw"]) else ""
     return refused
 
 
@@ -1414,6 +1444,8 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     ahead = forward_yaws(a.forward, pairs, i360_dir / "forward.json", ffmpeg, ffprobe)
     seats = mounts(pairs, ahead, i360_dir / "bike", ffmpeg, ffprobe, a.forward is not None)
 
+    begun = gravel.clock(work_dir, ffprobe)
+    ride = gravel.ride_of(gravel.read(auto_dir), begun)
     done_dir = i360_dir / "done"
     # ── Pass 1: scan + select every pair (holds the CUDA model) ─────────────
     scorer = None
@@ -1445,7 +1477,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 
         # A: scan (lazy model load — cache hits need no GPU)
         cache = i360_dir / "raw" / f"{pair['lrv'].stem}.json"
-        key = {"interval": a.interval, "prompts": phash, "view": VIEW, "near": roadside.RULE[:2], "ahead": round(mount["forward"], 1),
+        key = {"interval": a.interval, "prompts": phash, "view": VIEW, "near": roadside.MEASURE, "ahead": round(mount["forward"], 1),
                "views": {name: [v["yaw"], v["pitch"], v["fov"]] for name, v in views.items()}}
         if scorer is None and not cached_scan(cache, key):
             log("  loading SigLIP2 …")
@@ -1463,15 +1495,22 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
             log("  hidden by something close to the road: " + ", ".join(
                 f"{name} {statistics.fmean(roadside.blocked(x, t - a.clip_dur / 2, t + a.clip_dur / 2) for t, _ in x):.0%}"
                 for name, x in near.items() if x) + " of the time")
-        refused, tally = refusals(mount, bike_view.sensors(pair["lrv"]), near, a.clip_dur), Counter()
+        refused, tally = refusals(mount, bike_view.sensors(pair["lrv"]), near, a.clip_dur,
+                                  functools.partial(panoramas_of, ffmpeg, pair["lrv"], dur=a.clip_dur)), Counter()
         chosen = {"clips": a.clips, "prompts": phash, "min gap": a.min_gap, "interval": a.interval}
-        wins = choose(record, chosen, made_of, lambda kept: select_windows(
+        usual, of_the_climb = ({**record, "clips": {n: c for n, c in record["clips"].items()
+                                                    if (int(n) >= gravel.FIRST_NUMBER) == own}} for own in (False, True))
+        wins = choose(usual, chosen, made_of, refused, lambda kept: select_windows(
             found["rows"], found["seated"], dur, a.clip_dur, a.min_gap, a.clips, a.interval, refused, kept, tally))
         for view, wanted in a.clips.items() if wins else ():
             why = ", ".join(f"{n} x {reason}" for (v, reason), n in tally.most_common() if v == view)
             if (got := sum(w["view"] == view for w in wins)) < wanted and view in views:
                 log(f"  {view}: {got} clip(s) instead of {wanted}, the other views take over"
                     + (f"; moments refused: {why}" if why else ""))
+        if "why" not in ride and stem in begun:
+            wins += choose({**of_the_climb, "chosen": {}}, chosen, made_of, lambda view, start: "",
+                           lambda _: windows_of_the_climb(ride, begun[stem], found, dur, a.clip_dur, a.interval, refused, wins),
+                           gravel.FIRST_NUMBER)
         if not wins:
             log("  · no windows selected: the rider is not on the bike for long enough")
             if forget_recording(auto_dir, stem):
@@ -1479,7 +1518,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
                 emptied.append(stem)
             continue
         plan = {"pair": pair, "wins": wins, "fps": fps, "ct": ct, "mount": {**mount, "views": views},
-                "record": record, "chosen": chosen, "made_of": made_of}
+                "record": record, "chosen": chosen, "made_of": made_of, "refused": refused}
         plan["todo"] = to_make(plan, autocut)
         log(f"  windows: {len(wins)}  " + " ".join(
             f"{w['ts']:.0f}s/{w['view']}{'' if w in plan['todo'] else ' (stays)'}" for w in wins))
@@ -1586,8 +1625,7 @@ def settings_of(a, mount: dict):
             "view": VIEW, "clip length": a.clip_dur, "clip size": a.clip_size, "stitch size": a.stitch_size,
             "stitch type": a.stitch_type, "direction ahead": round(mount["forward"]),
             "view angles": [v["yaw"], v["pitch"], v["fov"], v["low"], v["high"]],
-            "tracking": MAX_DEG_PER_SEC if a.track and v["low"] < v["high"] else 0.0,
-            "rule for sides": None if view == "rear" else roadside.RULE}
+            "tracking": MAX_DEG_PER_SEC if a.track and v["low"] < v["high"] else 0.0}
     return made_of
 
 
@@ -1600,6 +1638,8 @@ def read_record(done_dir: Path, stem: str) -> dict:
     """
     record = _read_json(done_dir / f"{stem}.json", None)
     if record:
+        for c in record["clips"].values():
+            c["made"].pop("rule for sides", None)          # until 2026-12-29, now choose() asks refusals()
         return record
     record = {"chosen": None, "clips": {}}
     for marker in done_dir.glob(f"{stem}.*"):               # until 2026-12-29: one for the whole set
@@ -1612,19 +1652,20 @@ def read_record(done_dir: Path, stem: str) -> dict:
             angles = old["views"][shown]
             record["clips"][str(n)] = {**w, "shown": shown, "out": n in old["left out"], "made": {
                 **{k: old[k] for k in ("view", "clip length", "clip size", "stitch size", "stitch type", "direction ahead")},
-                "view angles": angles, "tracking": 40.0 if old["tracking"] and angles[3] < angles[4] else 0.0,
-                "rule for sides": None}}
+                "view angles": angles, "tracking": 40.0 if old["tracking"] and angles[3] < angles[4] else 0.0}}
     return record
 
 
-def choose(record: dict, chosen: dict, made_of, select) -> list[dict]:
+def choose(record: dict, chosen: dict, made_of, refused, select, first: int = 1) -> list[dict]:
     """
     The windows of a recording, those that stay or are made again under their old number
     with "n". select(kept): select_windows(). When the moments are chosen as before, the
-    clips whose settings hold stay whatever the others become; else all moments are
-    chosen again and a clip stays when its own is among them.
+    clips whose settings hold and that refusals() still allows stay whatever the others
+    become; else all moments are chosen again and a clip stays when its own is among them.
+    first: number of the first new one.
     """
-    holds = [{**c, "n": n} for n, c in record["clips"].items() if c["made"] == made_of(c["shown"])]
+    holds = [{**c, "n": n} for n, c in record["clips"].items()
+             if c["made"] == made_of(c["shown"]) and not refused(c["shown"], c["ts"])]
     if record["chosen"] in (None, chosen):
         wins = select(holds)
     else:
@@ -1634,8 +1675,35 @@ def choose(record: dict, chosen: dict, made_of, select) -> list[dict]:
                          and abs(c["ts"] - w["ts"]) <= chosen["interval"] / 2), None)
             wins.append({**same, "score": w["score"]} if same else w)
     used = {w.get("n") for w in wins}
-    free = (str(n) for n in itertools.count(1) if str(n) not in used)
+    free = (str(n) for n in itertools.count(first) if str(n) not in used)
     return [w if "n" in w else {**w, "n": next(free)} for w in wins]
+
+
+def windows_of_the_climb(ride: dict, begun: float, found: dict, dur: float, clip_dur: float, interval: float,
+                         refused, there: list[dict]) -> list[dict]:
+    """select_windows() of what the ride up to a summit still lacks, see gravel.parts(): every
+    view of the start and of the climb, and the view back from the summit, where the bike may
+    stand and nobody has to sit on it. there: windows that are made anyway; begun: when the
+    recording did."""
+    wins = []
+    # On gravel a rider sits in another way than on the road; only a helmet cut off counts
+    seated = [(t, 0.0 if like == 0 else 1.0) for t, like in found["seated"]]
+    for part, (first, last) in gravel.parts(ride).items():
+        first, last = max(first - begun, 0.0), min(last - begun, dur)
+        rows = [r for r in found["rows"] if first + clip_dur / 2 <= r[0] <= last - clip_dur / 2]
+        has = [w for w in there if first <= w["ts"] and w["ts"] + clip_dur <= last]
+        summit = part in ("arrival", "summit")
+        views = {"rear": gravel.PART_MOMENTS[part]} if summit else dict.fromkeys(("rear", "left", "right"), 1)
+        near = [w for w in [*there, *wins] if w not in has and first - gravel.PART_GAP_SEC < w["ts"] < last + gravel.PART_GAP_SEC]
+
+        def not_now(view: str, start: float) -> str:
+            if any(abs(start - w["ts"]) < gravel.PART_GAP_SEC for w in near):
+                return "shown already"
+            return "" if summit else refused(view, start)
+        new = select_windows(rows, [] if summit else seated, dur, clip_dur, gravel.PART_GAP_SEC, views,
+                             interval, not_now, has)
+        wins += [w for w in new if w not in has]
+    return wins
 
 
 def to_make(plan: dict, autocut: Path) -> list[dict]:
@@ -1654,7 +1722,7 @@ def reasons_of(plans: list[dict]) -> dict[str, list[str]]:
             now = p["made_of"](c["shown"]) or {}
             if n not in stay:
                 gone.append("changed: " + ", ".join(k for k in now if c["made"].get(k) != now[k])
-                            if c["made"] != now else "other moments chosen")
+                            if c["made"] != now else p["refused"](c["shown"], c["ts"]) or "other moments chosen")
         for w in p["todo"]:
             reason = ("some of the files are gone" if "made" in w else gone.pop(0) if gone
                       else BEFORE if p["record"].get("before") else "new")
