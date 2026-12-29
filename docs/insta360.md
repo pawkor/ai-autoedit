@@ -81,13 +81,15 @@ python3 src/insta360_scan.py <work_dir> \
 1. **Scan** — where ahead is and where the rider sits is found in the low-res LRV (see
    below). It is then decoded on the GPU (or the CPU), and every 2 s the three views are cut
    out as the clips will show them (same direction, tilt, angle and level) and CLIP-scored with
-   your `[clip_prompts]` plus anti-helmet negatives. Cached per file
+   your `[clip_prompts]` plus anti-helmet negatives. Every second it is measured how much of
+   the side views something close to the road hides (see "Open sides"). Cached per file
    (`_autoframe/insta360/raw/`).
 2. **Select** — the best moments of every view, `clips` of each, at least `min-gap` apart
    whatever the view. Scores are compared within a view only: a side always beats a picture
    with the rider in it. A short recording gets fewer clips in the same proportion. Moments
    without the rider on the bike are not used, nor a side while the bike leans so far that
-   they would come into it.
+   they would come into it, nor a side hidden by something close. A side without enough good
+   moments leaves its clips to the other views; the log says how many and why.
 3. **Stitch** — one `MediaSDKTest` call per pair exports the frames of all
    selected windows (the SDK seeks, so cost scales with window count, not
    file length) in `stitch_size` with FlowState. The horizon
@@ -99,9 +101,10 @@ python3 src/insta360_scan.py <work_dir> \
    sits in the stitched picture is first found by matching it with the preview five times a
    second (`attitude()`), because FlowState levels it and gives it a heading of its own.
    The rear view is locked to the bike and follows nothing. In the side views an
-   **object-lock tracker** (reproject–track–recenter, CSRT/MIL) keeps a hill or landmark in
-   frame, with a speed limit (40°/s), a smoothed path, and never outside the limits that keep
-   the rider out. When it is unreliable the side is locked to the bike as well. Disable with
+   **object-lock tracker** (reproject–track–recenter, CSRT/MIL) follows a hill or landmark,
+   sideways only, with a smoothed path and never outside the limits that keep the rider out.
+   It turns at most 5° a second (`MAX_DEG_PER_SEC`), 30° in a clip: what is close goes by much
+   faster, and following it threw the view from one limit to the other within a second. When it is unreliable the side is locked to the bike as well. Disable with
    `--no-track`. If the bike turns out to lean too far for a side, the same moment is shown in
    another view and the log says so. The views are cut out on the GPU,
    or with OpenCV on the CPU when there is no CUDA.
@@ -112,8 +115,8 @@ Several recordings are worked on at once (`jobs`). Every line of the log about o
 them starts with its name, and `[ 5/14] recordings ready` counts the finished ones. A
 recording that fails does not stop the others; the next scan tries it again.
 
-Re-runs are incremental: scan results and assembled window sets are cached;
-changing prompts or parameters invalidates exactly the affected phase.
+Re-runs are incremental: scan results are cached and only missing clips are stitched, see
+"Clips that stay and clips that are made again".
 
 ## Names, clock and role in the film
 
@@ -138,7 +141,7 @@ nearest one. Kept in `_autoframe/insta360/bike/`.
 | View | Angle | Direction |
 |------|-------|-----------|
 | `rear` | 117° | Camera ahead of the rider: turned towards them so that helmet and shoulders are whole, the road behind beside them, and tilted 8° down so that a mirror and the hand show (`REAR_PITCH`). Camera behind the rider: straight back, level. Locked to the bike. |
-| `left`, `right` | 100° | 90° to the ride. Turned away from the rider, at most 15° past that line, and if that is not enough narrowed, down to 85°. A bit of the bike at the lower edge may stay. |
+| `left`, `right` | 100° | 90° to the ride. Turned away from the rider, at most 15° past that line, and if that is not enough narrowed, down to 85°. A bit of the bike at the lower edge may stay. Always tilted 4° up (`SIDE_PITCH`): the horizon a little below the middle, less asphalt. |
 
 The tilt is a choice, not a measurement: InstaStudio exports of the same recordings look 5.2°
 down in 12 of 14, but turned more towards the handlebar. Scoring, the check that the rider is whole and the clip all use it, and another value
@@ -148,6 +151,21 @@ A rider who stands on the pegs would be cut off at the top, and the usual pictur
 that reliably. So the scan also looks for the person in the rear view (`cut_off()`, YOLO,
 `src/yolo11n.pt`): a moment with the helmet at the upper edge does not count as seated and no
 clip, of any view, is taken there. Without the detector the scan goes on and says so in the log.
+
+### Open sides
+
+A rock, a wall, bushes or a lorry right beside the road make a side worthless, a cliff across
+the valley does not. The scores cannot tell them apart, the movement can: what is close goes
+through the picture faster (`src/roadside.py`). Once a second two frames 1/30 s apart are
+compared after taking out the shaking of the camera (gyroscope). The road below the horizon
+tells how fast the bike goes, and everything nearer than ten times the height of the lens,
+about 13 m, counts as near. A side is refused when near things take, on average over the clip,
+half of the band 8-30° above the horizon, where an open view shows sky or something far. So a
+tree or a pole passing by does no harm, and neither does a barrier.
+
+Judged on 262 moments of 15 days seen by eye: 2 of 60 hidden sides get through, 11 of 165
+good ones are refused; 37 were neither. What gets through are slopes some 15 m away. At
+walking pace and in the dark the movement says less.
 
 A side that cannot be shown without the rider is dropped and its clips go to the other views.
 The view of a clip counts for bans and stars: a clip of the same moment in another view is
@@ -173,19 +191,28 @@ A number in **Project > 360 camera > Ahead at** (or `[insta360] forward_yaw_deg`
 replaces the measurement for all recordings of the project. It is only needed when
 clips clearly look the wrong way.
 
-## Clips that are made again
+## Clips that stay and clips that are made again
 
-The marker of a finished recording (`_autoframe/insta360/done/`) holds everything its
-clips depend on: the windows, the length and size of the clips, the size of the
-stitched picture, the stitching method, tracking, the direction ahead, the three views and
-the way they are made (`VIEW` in `src/insta360_scan.py`). When any of it
-changes, the next scan makes the clips again and the log says how many and why:
+`_autoframe/insta360/done/<recording>.json` holds the moment, view and score of every clip and
+everything it depends on: its length and size, the size of the stitched picture, the stitching
+method, tracking, the direction ahead, the angles of its view, the rule for open sides and the
+way views are made (`VIEW` in `src/insta360_scan.py`). A clip for which all of that still holds
+stays, with its score and marks, whatever happens to the others; new moments are chosen around
+it and only those go through the MediaSDK. The log says how many stay and why the others are made:
 
 ```
-106 clip(s) of 14 recording(s) to make: made before there were views by where the rider is
+52 clip(s) stay as they are
+52 clip(s) of 13 recording(s) to make: changed: view angles, tracking, rule for sides
 ```
 
-The old clips stay until the new ones are ready. Bans and stars move to the new clips
+When `clips`, the prompts, the interval or the gap change, all moments are chosen again, and a
+clip stays when its own is among them. Records of the older kind, one for the whole recording,
+are read as well.
+
+The record is written after every clip, and a finished recording goes to the pool at once. So a
+scan may be stopped at any point: the next one makes only what is missing.
+
+An old clip stays until its new one is ready. Bans and stars move to the new clips
 by their place in the recording, like after any other scan.
 
 ## Licensing note

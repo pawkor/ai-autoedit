@@ -22,8 +22,9 @@ The Insta360 MediaSDK is a licensed, user-supplied dependency (EULA forbids
 redistribution): [paths] insta360_mediasdk in config.ini must point at the
 MediaSDKTest binary. Nothing from the SDK ships with this repo.
 
-Caches in _autoframe/insta360/: raw scores per LRV (interval/yaws/prompts
-hash) and a done-marker per stitched window set — re-runs are incremental.
+Caches in _autoframe/insta360/: raw scores per LRV (interval/views/prompts
+hash) and done/{recording}.json with the moment, view and settings of every
+clip. A clip whose settings still hold stays; only the others are stitched.
 
 Usage:
   python3 insta360_scan.py <work_dir> [--interval 2] [--clip-dur 6] [--min-gap 30]
@@ -48,7 +49,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,7 @@ from pathlib import Path
 import bike_view
 import frame_store
 import picture
+import roadside
 from cameras import CAMERA_360, SUFFIX_360, source_name
 from media_probe import (INSV_EXT, creation_epoch, motion_cache_fingerprint,
                          parse_creation_time)
@@ -219,20 +221,20 @@ def probe_fps_dur_ct(ffprobe: str, path: Path) -> tuple[float, float, float | No
 # ── phase A: scan ────────────────────────────────────────────────────────────
 
 def cached_scan(cache: Path, key: dict) -> dict | None:
-    """{"rows": [[ts, view, score]], "seated": [[ts, likeness]]} when made with key."""
+    """{"rows": [[ts, view, score]], "seated": [[ts, likeness]], "near": {view: [[ts, share]]}} when made with key."""
     data = _read_json(cache, {})
     return data if data.get("key") == key else None
 
 
-def _panoramas(ffmpeg: str, lrv: Path, interval: float):
-    """BGR panorama (camera coordinates) from the middle of every interval."""
+def _panoramas(ffmpeg: str, lrv: Path, step: int):
+    """BGR panoramas (camera coordinates) of the frames 0, 1, step, step + 1, 2 step, …"""
     import numpy as np
     size = PANO_W * PANO_H * 3
     for decoder in (["-hwaccel", "cuda"], []):       # decoding takes nearly all the time
         with tempfile.TemporaryFile() as errors:
             proc = subprocess.Popen(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", *decoder, "-i", str(lrv), "-vf",
-                 f"fps=1/{interval},{LRV_EQUIRECT}:w={PANO_W}:h={PANO_H}",
+                 f"select=lt(mod(n\\,{step})\\,2),{LRV_EQUIRECT}:w={PANO_W}:h={PANO_H}", "-fps_mode", "passthrough",
                  "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE, stderr=errors)
             some = False
             try:
@@ -288,17 +290,22 @@ def cut_off(pictures: list) -> list[bool]:
 
 
 def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
-             ffmpeg: str, scorer, dur: float) -> dict | None:
+             ffmpeg: str, scorer, fps: float) -> dict | None:
     """The score of every view of mount["views"] and whether the rider is on the bike, every
-    interval, levelled like the clips by how far the bike leans."""
+    interval, levelled like the clips by how far the bike leans; and how much of the side
+    views is taken by something near, see roadside. fps: of the preview."""
     import cv2
-    from media_probe import sampled_frame_ts
     known = cached_scan(cache, key)
     if known:
         return known
     framers = {name: Reframer(VIEW_W, VIEW_H, v["fov"]) for name, v in mount["views"].items()}
     faces = {name: bike_view.facing(v["yaw"], v["pitch"]) for name, v in mount["views"].items()}
-    lean = bike_view.leans(bike_view.sensors(lrv), mount["axes"])
+    readings = bike_view.sensors(lrv)
+    lean = bike_view.leans(readings, mount["axes"])
+    step = max(2, round(fps * roadside.EVERY_S))
+    every = max(1, round(interval * fps / step))      # pairs of frames to a scored one, the middle of them
+    sides = {name: bike_view.facing(v["yaw"]) for name, v in mount["views"].items() if name != "rear"}
+    near: dict[str, list] = {name: [] for name in sides}
     mark = bike_view.rider_mark(mount["outline"], mount["usual"]) if mount["outline"] is not None else None
     seated, rider_views = [], []
 
@@ -308,17 +315,28 @@ def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
             moment[1] = 0.0 if cut else moment[1]
         rider_views.clear()
 
-    def look(n: int, panorama):
-        ts, like = sampled_frame_ts(n, interval, dur), None
-        if mark is not None:
-            gray = bike_view.to_bike(cv2.cvtColor(panorama, cv2.COLOR_BGR2GRAY), mount["axes"])
-            like = round(bike_view.rider_there(gray, mount["usual"], mark), 3)
+    def look(n: int, one, two):
+        ts, like, views = round(n * step / fps, 3), None, []
         level = bike_view.leaning(bike_view.lean_at(lean, ts)).T @ mount["axes"]
-        return ts, like, [(framer.view(panorama, faces[name] @ level), ts, name) for name, framer in framers.items()]
+        turning = bike_view.turning_at(readings, ts, 1 / fps)
+        shares = {name: round(roadside.near_share(one, two, face @ level, turning, 1 / fps), 3)
+                  for name, face in sides.items()}
+        if n % every == every // 2:
+            if mark is not None:
+                gray = bike_view.to_bike(cv2.cvtColor(one, cv2.COLOR_BGR2GRAY), mount["axes"])
+                like = round(bike_view.rider_there(gray, mount["usual"], mark), 3)
+            views = [(framer.view(one, faces[name] @ level), ts, name) for name, framer in framers.items()]
+        return ts, like, views, shares
+
+    def pairs():
+        frames = _panoramas(ffmpeg, lrv, step)
+        return ((n, *pair) for n, pair in enumerate(zip(frames, frames)))
 
     def items():
         with ThreadPoolExecutor(READ_AHEAD) as pool:
-            for ts, like, views in _in_order(pool, look, enumerate(_panoramas(ffmpeg, lrv, interval))):
+            for ts, like, views, shares in _in_order(pool, look, pairs()):
+                for name, share in shares.items():
+                    near[name].append([ts, share])
                 if like is not None:
                     seated.append([ts, like])
                     rider_views.extend(p for p, _, name in views if mount["views"][name].get("rider"))
@@ -331,7 +349,7 @@ def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
     if not rows:
         return None
     cache.parent.mkdir(parents=True, exist_ok=True)
-    found = {"key": key, "rows": rows, "seated": seated}
+    found = {"key": key, "rows": rows, "seated": seated, "near": near}
     _rewrite(cache, json.dumps(found))
     return found
 
@@ -469,15 +487,17 @@ def make_scorer(pos: list[str], neg: list[str], neg_w: float):
 # ── phase B: select ──────────────────────────────────────────────────────────
 
 def select_windows(rows, seated, dur: float, clip_dur: float, min_gap: float,
-                   clips: dict[str, int], interval: float, possible=lambda view, start: True) -> list[dict]:
+                   clips: dict[str, int], interval: float, refused=lambda view, start: "",
+                   kept: list[dict] = (), tally: Counter | None = None) -> list[dict]:
     """
     The best moments of every view: [{ts, view, score, instead}], ts = window START, by
-    time; instead: the other views, the best at that moment first.
+    time; instead: the other views that can be shown then, the best first.
     rows: (ts, view, score). Scores are compared within a view only: a side has a higher
     one by nature than a view with the rider in it. clips: how many of each view; a
     recording too short for all of them gets fewer in the same proportion, and a view
     that runs out or has no scores leaves its share to the others. seated: (ts, rider_there()).
-    possible(view, start): whether that view can be shown then.
+    refused(view, start): why that view cannot be shown then, "" when it can; tally counts
+    {(view, reason): moments}. kept: windows that stay, the new ones go around them.
     """
     if dur < clip_dur:
         return []
@@ -485,12 +505,12 @@ def select_windows(rows, seated, dur: float, clip_dur: float, min_gap: float,
     def start_of(ts: float) -> float:
         return max(0.0, min(ts - clip_dur / 2, dur - clip_dur))
 
+    middle = lambda ts: start_of(ts) + clip_dur / 2
     enough = bike_view.seated([like for _, like in seated])
 
     def riding(ts: float) -> bool:
-        middle = start_of(ts) + clip_dur / 2
         return all(like >= enough for t, like in seated
-                   if abs(t - middle) <= (clip_dur + interval) / 2)
+                   if abs(t - middle(ts)) <= (clip_dur + interval) / 2)
 
     left, usual = {}, {}
     for view, wanted in clips.items():
@@ -499,32 +519,43 @@ def select_windows(rows, seated, dur: float, clip_dur: float, min_gap: float,
             left[view] = sorted(((sc, ts) for ts, v, sc in rows if v == view and riding(ts)), reverse=True)
             usual[view] = statistics.fmean(scores), statistics.pstdev(scores) or 1.0
     picked: list[tuple[float, str, float]] = []
-    while len(picked) < sum(clips.values()):
+    taken = [(w["ts"] + clip_dur / 2, w["view"]) for w in kept]           # the middle of every window
+    while len(taken) < sum(clips.values()):
         for view in list(left):
-            left[view] = [x for x in left[view] if all(abs(x[1] - ts) >= min_gap for ts, _, _ in picked)]
-            while left[view] and not possible(view, start_of(left[view][0][1])):      # slow, so only of the best
+            left[view] = [x for x in left[view] if all(abs(middle(x[1]) - at) >= min_gap for at, _ in taken)]
+            while left[view] and (why := refused(view, start_of(left[view][0][1]))):      # slow, so only of the best
                 left[view].pop(0)
+                if tally is not None:
+                    tally[view, why] += 1
             if not left[view]:
                 del left[view]
         if not left:
             break
 
         def due(view: str) -> tuple[float, float]:
-            had = sum(v == view for _, v, _ in picked)
+            had = sum(v == view for _, v in taken)
             mean, spread = usual[view]
             return clips[view] / (2 * had + 1), (left[view][0][0] - mean) / spread
         view = max(left, key=due)
         score, ts = left[view][0]
         picked.append((ts, view, score))
+        taken.append((middle(ts), view))
     then = {(ts, v): (sc - usual[v][0]) / usual[v][1] for ts, v, sc in rows if v in usual}
-    return [{"ts": round(start_of(ts), 3), "view": view, "score": round(score, 5),
-             "instead": sorted((v for v in usual if v != view), key=lambda v: -then.get((ts, v), 0.0))}
-            for ts, view, score in sorted(picked)]
+    new = [{"ts": round(start_of(ts), 3), "view": view, "score": round(score, 5),
+            "instead": sorted((v for v in usual if v != view and not refused(v, start_of(ts))),
+                              key=lambda v: -then.get((ts, v), 0.0))}
+           for ts, view, score in picked]
+    return sorted([*kept, *new], key=lambda w: w["ts"])
 
 
-def possible_views(mount: dict, readings, clip_dur: float):
-    """For select_windows(): whether the bike rides all through a clip, and whether a side
-    stays clean however it leans."""
+STANDS = "the bike stands"
+NEAR = "something close to the road hides the view"
+RIDER = "the rider gets into the picture"
+
+
+def refusals(mount: dict, readings, near: dict[str, list], clip_dur: float):
+    """For select_windows(): the bike has to ride all through a clip, and a side has to be
+    open and stay clean however the bike leans."""
     lean = bike_view.leans(readings, mount["axes"])
     on_the_move = functools.cache(lambda start: bike_view.moving(readings, start, start + clip_dur))
 
@@ -533,14 +564,16 @@ def possible_views(mount: dict, readings, clip_dur: float):
         poses = [bike_view.leaning(d) for d in {low, (low + high) // 2, high}]
         return bike_view.view(mount["outline"], view, poses) is not None
 
-    def possible(view: str, start: float) -> bool:
+    def refused(view: str, start: float) -> str:
         if not on_the_move(start):
-            return False
-        if view == "rear" or mount["outline"] is None:
-            return True
+            return STANDS
+        if view == "rear":
+            return ""
+        if roadside.blocked(near.get(view, []), start, start + clip_dur):
+            return NEAR
         there = [bike_view.lean_at(lean, start + clip_dur * k / 12) for k in range(13)]
-        return clean(view, 3 * round(min(there) / 3), 3 * round(max(there) / 3))
-    return possible
+        return "" if clean(view, 3 * round(min(there) / 3), 3 * round(max(there) / 3)) else RIDER
+    return refused
 
 
 # ── phase C: stitch ──────────────────────────────────────────────────────────
@@ -653,9 +686,10 @@ def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
 # parallax objects the lock cannot follow anyway.
 
 TRACK_W, TRACK_H = 960, 540
-MAX_DEG_PER_SEC = 40.0
+# To the ride. What is close goes by at 40 and more: followed, it threw the view from one
+# limit to the other within a second. Slower than this it is a calm turn, 30 degrees a clip.
+MAX_DEG_PER_SEC = 5.0
 READ_AHEAD = 5                    # 22 MB each
-PITCH_LIMIT = 25.0
 TRACK_OK_RATIO = 0.9
 ATTITUDE_HZ = 5
 POSE_STEP = 12               # every how many frames a view is checked for the rider
@@ -837,22 +871,21 @@ def _make_tracker():
 
 
 def track_window(jpg_dir: Path, idxs: list, fps: float, fov: float, yaws: list[float],
-                 low: list[float], high: list[float], gpu: bool = True):
+                 low: list[float], high: list[float], pitch: float, gpu: bool = True):
     """(trajectory [(yaw,pitch)] aligned with idxs) or None when tracking
-    is unavailable/unreliable — caller falls back to yaws.
+    is unavailable/unreliable — caller falls back to yaws. The pitch stays.
     Per frame: yaws is the view locked to the bike, low and high its limits, in the
     stitched picture and on the same turn."""
     if _make_tracker() is None:
         return None
     reframer = Reframer(TRACK_W, TRACK_H, fov, gpu)
-    v_fov = math.degrees(2 * math.atan(math.tan(math.radians(fov / 2)) * TRACK_H / TRACK_W))
-    within = lambda yaw, k: max(low[k], min(high[k], yaw))
+    within = lambda turn, k: max(low[k] - yaws[k], min(high[k] - yaws[k], turn))
     max_step = MAX_DEG_PER_SEC / fps
 
-    def _run(order):                  # positions in idxs
-        yawp, pitchp = float(yaws[order[0]]), 0.0
+    def _run(order):                  # positions in idxs; the turn away from yaws at each
+        turn = 0.0
         tracker, out, ok_ct = None, [], 0
-        views = reframer.views([jpg_dir / f"{idxs[k]}.jpg" for k in order], lambda _: (yawp, pitchp))
+        views = reframer.views([jpg_dir / f"{idxs[k]}.jpg" for k in order], lambda n: (yaws[order[n]] + turn, pitch))
         for k, view in zip(order, views):
             if view is None:
                 return None, 0
@@ -861,21 +894,15 @@ def track_window(jpg_dir: Path, idxs: list, fps: float, fov: float, yaws: list[f
                 tracker = _make_tracker()
                 tracker.init(view, (TRACK_W // 2 - bw // 2,
                                     TRACK_H // 2 - bh // 2, bw, bh))
-                out.append((yawp, pitchp))
                 ok_ct += 1
-                continue
-            ok, box = tracker.update(view)
-            if ok and box[2] > 4 and box[3] > 4:
-                cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
-                dyaw = (cx - TRACK_W / 2) / TRACK_W * fov
-                dpitch = -(cy - TRACK_H / 2) / TRACK_H * v_fov
-                yawp += max(-max_step, min(max_step, dyaw))
-                pitchp = max(-PITCH_LIMIT,
-                             min(PITCH_LIMIT,
-                                 pitchp + max(-max_step, min(max_step, dpitch))))
-                ok_ct += 1
-            yawp = within(yawp, k)
-            out.append((yawp, pitchp))
+            else:
+                ok, box = tracker.update(view)
+                if ok and box[2] > 4 and box[3] > 4:
+                    aside = (box[0] + box[2] / 2 - TRACK_W / 2) / TRACK_W * fov
+                    turn += max(-max_step, min(max_step, aside))
+                    ok_ct += 1
+            turn = within(turn, k)
+            out.append(turn)
         return out, ok_ct
 
     mid = len(idxs) // 2          # window is centred on the scan peak
@@ -891,8 +918,7 @@ def track_window(jpg_dir: Path, idxs: list, fps: float, fov: float, yaws: list[f
                 / (min(len(vals), i + w // 2 + 1) - max(0, i - w // 2))
                 for i in range(len(vals))]
 
-    return list(zip(map(within, _smooth([t[0] for t in traj]), range(len(traj))),
-                    _smooth([t[1] for t in traj])))
+    return [(yaws[k] + within(turn, k), pitch) for k, turn in enumerate(_smooth(traj))]
 
 
 def assemble_clip(ffmpeg: str, jpg_dir: Path, idxs: list, fps: float,
@@ -1008,7 +1034,7 @@ def save_manifest(auto_dir: Path, rows: list[dict], cam_sources: list[str],
                            for s in _run_stems)}
     for r in rows:
         by_scene[r["scene"]] = r
-    p.write_text(json.dumps({
+    _rewrite(p, json.dumps({
         "rows": list(by_scene.values()),
         "cam_sources": sorted(set(old.get("cam_sources", []) + cam_sources)),
         "durations": {k: v for k, v in {**old.get("durations", {}), **durations}.items() if k in by_scene},
@@ -1181,14 +1207,11 @@ def _read_json(path: Path, default):
 
 
 def protected_scenes(auto_dir: Path) -> set:
-    """Scene names owned by the 360 scan — pipeline cleanup must skip them."""
-    p = _manifest_path(auto_dir)
-    if not p.exists():
-        return set()
-    try:
-        return {r["scene"] for r in json.loads(p.read_text()).get("rows", [])}
-    except Exception:
-        return set()
+    """Scene names owned by the 360 scan — pipeline cleanup must skip them. Those of a
+    recording that a broken scan did not finish are only in its record."""
+    done = _manifest_path(auto_dir).parent / "done"
+    return {r["scene"] for r in _read_json(_manifest_path(auto_dir), {}).get("rows", [])} | {
+        clip_name(f.stem, n) for f in done.glob("*.json") for n in _read_json(f, {}).get("clips", {})}
 
 
 def reintegrate(auto_dir: Path) -> int:
@@ -1252,7 +1275,7 @@ def _write_motion_cache(auto_dir: Path, scenes: list[str], durations: dict,
 
 def merge_outputs(auto_dir: Path, new_rows: list[dict],
                   cam_sources: list[str], durations: dict,
-                  ffmpeg: str = "ffmpeg") -> None:
+                  ffmpeg: str = "ffmpeg", motion: bool = True) -> None:
     csv_path = auto_dir / "scene_scores_allcam.csv"
     existing: list[dict] = []
     cols = list(CSV_COLS)
@@ -1302,7 +1325,7 @@ def merge_outputs(auto_dir: Path, new_rows: list[dict],
     dc.update(durations)
     dc_path.write_text(json.dumps(dc, indent=1))
 
-    if new_rows:
+    if new_rows and motion:
         _write_motion_cache(auto_dir, [r["scene"] for r in new_rows], durations, ffmpeg)
 
 
@@ -1391,6 +1414,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     ahead = forward_yaws(a.forward, pairs, i360_dir / "forward.json", ffmpeg, ffprobe)
     seats = mounts(pairs, ahead, i360_dir / "bike", ffmpeg, ffprobe, a.forward is not None)
 
+    done_dir = i360_dir / "done"
     # ── Pass 1: scan + select every pair (holds the CUDA model) ─────────────
     scorer = None
     plans: list[dict] = []
@@ -1421,33 +1445,45 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 
         # A: scan (lazy model load — cache hits need no GPU)
         cache = i360_dir / "raw" / f"{pair['lrv'].stem}.json"
-        key = {"interval": a.interval, "prompts": phash, "view": VIEW, "ahead": round(mount["forward"], 1),
+        key = {"interval": a.interval, "prompts": phash, "view": VIEW, "near": roadside.RULE[:2], "ahead": round(mount["forward"], 1),
                "views": {name: [v["yaw"], v["pitch"], v["fov"]] for name, v in views.items()}}
         if scorer is None and not cached_scan(cache, key):
             log("  loading SigLIP2 …")
             scorer = make_scorer(pos, neg, neg_w)
-        found = scan_lrv(pair["lrv"], cache, key, a.interval, {**mount, "views": views}, ffmpeg, scorer, dur)
+        found = scan_lrv(pair["lrv"], cache, key, a.interval, {**mount, "views": views}, ffmpeg, scorer,
+                         probe_fps_dur_ct(ffprobe, pair["lrv"])[0])
         if not found:
             continue
 
         # B: select
-        wins = select_windows(found["rows"], found["seated"], dur, a.clip_dur, a.min_gap,
-                              a.clips, a.interval, possible_views(
-                                  mount, bike_view.sensors(pair["lrv"]), a.clip_dur))
+        made_of = settings_of(a, {**mount, "views": views})
+        record = read_record(done_dir, stem)
+        near = found.get("near", {})
+        if near:
+            log("  hidden by something close to the road: " + ", ".join(
+                f"{name} {statistics.fmean(roadside.blocked(x, t - a.clip_dur / 2, t + a.clip_dur / 2) for t, _ in x):.0%}"
+                for name, x in near.items() if x) + " of the time")
+        refused, tally = refusals(mount, bike_view.sensors(pair["lrv"]), near, a.clip_dur), Counter()
+        chosen = {"clips": a.clips, "prompts": phash, "min gap": a.min_gap, "interval": a.interval}
+        wins = choose(record, chosen, made_of, lambda kept: select_windows(
+            found["rows"], found["seated"], dur, a.clip_dur, a.min_gap, a.clips, a.interval, refused, kept, tally))
+        for view, wanted in a.clips.items() if wins else ():
+            why = ", ".join(f"{n} x {reason}" for (v, reason), n in tally.most_common() if v == view)
+            if (got := sum(w["view"] == view for w in wins)) < wanted and view in views:
+                log(f"  {view}: {got} clip(s) instead of {wanted}, the other views take over"
+                    + (f"; moments refused: {why}" if why else ""))
         if not wins:
             log("  · no windows selected: the rider is not on the bike for long enough")
             if forget_recording(auto_dir, stem):
                 log("  its clips from an earlier scan are removed")
                 emptied.append(stem)
             continue
-        log(f"  windows: {len(wins)}  "
-            + " ".join(f"{w['ts']:.0f}s/{w['view']}" for w in wins))
-        plans.append({"pair": pair, "wins": wins, "fps": fps, "ct": ct, "mount": {**mount, "views": views},
-                      "made": {"windows": wins, "clip length": a.clip_dur, "clip size": a.clip_size,
-                               "stitch size": a.stitch_size, "stitch type": a.stitch_type,
-                               "tracking": a.track, "direction ahead": round(mount["forward"]),
-                               "views": {name: [v["yaw"], v["pitch"], v["fov"], v["low"], v["high"]] for name, v in views.items()},
-                               "view": VIEW}})
+        plan = {"pair": pair, "wins": wins, "fps": fps, "ct": ct, "mount": {**mount, "views": views},
+                "record": record, "chosen": chosen, "made_of": made_of}
+        plan["todo"] = to_make(plan, autocut)
+        log(f"  windows: {len(wins)}  " + " ".join(
+            f"{w['ts']:.0f}s/{w['view']}{'' if w in plan['todo'] else ' (stays)'}" for w in wins))
+        plans.append(plan)
 
     # Free the SigLIP model BEFORE stitching — it would otherwise hold VRAM
     # while the SDK (Vulkan) and NVENC need the same GPU.
@@ -1463,14 +1499,10 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         except Exception:
             pass
 
-    done_dir = i360_dir / "done"
-    todo: dict[str, list[int]] = {}
-    for p in plans:
-        why = why_again(done_dir, autocut, p)
-        if why:
-            todo.setdefault(why, []).append(len(p["wins"]))
-    for why, counts in todo.items():
-        log(f"  {sum(counts)} clip(s) of {len(counts)} recording(s) to make: {why}")
+    stay = sum(len(p["wins"]) - len(p["todo"]) for p in plans)
+    log(f"  {stay} clip(s) stay as they are")
+    for why, stems in reasons_of(plans).items():
+        log(f"  {len(stems)} clip(s) of {len(set(stems))} recording(s) to make: {why}")
 
     # ── Pass 2: stitch + assemble (optionally N pairs in parallel) ──────────
     # NVENC sessions are the scarce resource (consumer GPUs allow ~5):
@@ -1479,35 +1511,35 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     ctx = {"a": a, "ffmpeg": ffmpeg, "sdk": sdk, "auto_dir": auto_dir,
            "autocut": autocut, "i360_dir": i360_dir, "enc_sem": enc_sem,
            "out_w": out_w, "out_h": out_h}
-    results, failed = [], []
+    rows_of, durations, failed, n_clips = {}, {}, [], 0
+
+    def merge(stems: list[str], **how) -> None:
+        rows = [row for stem in stems for row in rows_of.get(stem, [])]
+        merge_outputs(auto_dir, rows, stems, durations, ffmpeg=ffmpeg, **how)
+        save_manifest(auto_dir, rows, stems, durations)
+
     log(f"[ 0/{len(plans)}] recordings ready, {a.jobs} at once")
     with ThreadPoolExecutor(max_workers=a.jobs) as ex:
         running = {ex.submit(_process_pair, p, ctx): p for p in plans}
         for i, fut in enumerate(as_completed(running), 1):
-            results.append(fut.result())
-            if results[-1][3] is None:
-                failed.append(running[fut]["pair"]["stem"])
+            stem = running[fut]["pair"]["stem"]
+            rows, lengths, n_new, complete = fut.result()
+            n_clips += n_new
+            if not complete:
+                failed.append(stem)
+            if rows:
+                rows_of[stem] = rows
+                durations.update(lengths)
+                merge([stem], motion=False)        # at once: a scan stopped later loses nothing
             log(f"[{i:2d}/{len(plans)}] recordings ready"
                 + (f", {len(failed)} failed" if failed else ""))
     if failed:
         log(f"! Not all clips made, the next scan will try again: {', '.join(sorted(failed))}")
 
-    new_rows: list[dict] = []
-    cam_sources: list[str] = list(emptied)
-    durations: dict = {}
-    n_clips = 0
-    for rows_r, stem_r, durs_r, n_r in sorted(results, key=lambda x: x[1] or ""):
-        new_rows += rows_r
-        durations.update(durs_r)
-        n_clips += n_r or 0
-        if stem_r:
-            cam_sources.append(stem_r)
-
-    if cam_sources:
-        merge_outputs(auto_dir, new_rows, cam_sources, durations, ffmpeg=ffmpeg)
-        save_manifest(auto_dir, new_rows, cam_sources, durations)
-        log(f"Done: {n_clips} new clip(s), {len(new_rows)} pool entries "
-            f"({len(cam_sources) - len(emptied)} source file(s), camera=360)")
+    if rows_of or emptied:
+        merge([*emptied, *sorted(rows_of)])
+        log(f"Done: {n_clips} new clip(s), {sum(map(len, rows_of.values()))} pool entries "
+            f"({len(rows_of)} source file(s), camera=360)")
     else:
         log("Done: nothing new")
     return 0
@@ -1515,57 +1547,119 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 
 def _process_pair(plan: dict, ctx: dict):
     """Phases C+D for one pair (thread-safe: writes only its own stitch dir,
-    marker and clip files; shared CSV/manifest merging stays in main).
-    Returns (rows, source_stem_or_None, durations, n_new_clips; None = some failed).
-    Never raises: one worker's crash must not abort the whole ex.map — the
-    other workers' clips would then miss the manifest and later be deleted
-    by pipeline cleanup (audit TS#1)."""
-    _recording.stem = plan["pair"]["stem"]
+    record and clip files; shared CSV/manifest merging stays in main).
+    Returns (rows, durations, number of new clips, whether all were made): the rows of
+    every clip there is, also when making the others failed. Never raises: one worker's
+    crash must not abort the others (audit TS#1)."""
+    stem = _recording.stem = plan["pair"]["stem"]
+    n_new, complete = 0, False
     try:
-        return _process_pair_inner(plan, ctx)
+        n_new, complete = _process_pair_inner(plan, ctx)
     except Exception as _e:
         log(f"! failed: {_e}")
-        return [], None, {}, None
     finally:
         _recording.stem = ""
+    rows, lengths = [], {}
+    for n, c in read_record(ctx["i360_dir"] / "done", stem)["clips"].items():
+        scene = clip_name(stem, n)
+        if not c.get("out") and (ctx["autocut"] / f"{scene}.mp4").exists():
+            rows.append(_row(scene, {**c, "view": c["shown"]}))
+            lengths[scene] = c["made"].get("clip length", ctx["a"].clip_dur)
+    return rows, lengths, n_new, complete
 
 
-def marker_of(done_dir: Path, plan: dict) -> Path:
-    sig = hashlib.sha256(json.dumps(plan["made"], sort_keys=True).encode()).hexdigest()[:16]
-    return done_dir / f"{plan['pair']['stem']}.{sig}"
+# ── which clips stay ─────────────────────────────────────────────────────────
+
+BEFORE = "made before there were views by where the rider is"
 
 
-def made_clips(marker: Path, plan: dict) -> list[int]:
-    """Numbers (from 1) of the clips behind a marker, without those that cannot be made."""
-    out = _read_json(marker, {}).get("left out", [])
-    return [n for n in range(1, len(plan["wins"]) + 1) if n not in out]
+def clip_name(stem: str, n) -> str:
+    return f"{stem}-clip-{int(n):03d}"
 
 
-def why_again(done_dir: Path, autocut: Path, plan: dict) -> str:
-    """Why the clips of a recording have to be made, '' when they are ready."""
-    stem = plan["pair"]["stem"]
-    marker = marker_of(done_dir, plan)
-    if marker.exists():
-        lost = [n for n in made_clips(marker, plan) if not (autocut / f"{stem}-clip-{n:03d}.mp4").exists()]
-        return "some of the files are gone" if lost else ""
-    for old in done_dir.glob(f"{stem}.*"):
-        made = _read_json(old, None)
-        if (made or {}).get("view") != plan["made"]["view"]:        # {}: an empty file then
-            return "made before there were views by where the rider is"
-        return "changed: " + ", ".join(k for k in plan["made"] if made.get(k) != plan["made"][k])
-    return "new"
+def settings_of(a, mount: dict):
+    """view -> everything a clip of that view depends on besides its moment, None when there
+    is no such view."""
+    def made_of(view: str) -> dict | None:
+        v = mount["views"].get(view)
+        return v and {
+            "view": VIEW, "clip length": a.clip_dur, "clip size": a.clip_size, "stitch size": a.stitch_size,
+            "stitch type": a.stitch_type, "direction ahead": round(mount["forward"]),
+            "view angles": [v["yaw"], v["pitch"], v["fov"], v["low"], v["high"]],
+            "tracking": MAX_DEG_PER_SEC if a.track and v["low"] < v["high"] else 0.0,
+            "rule for sides": None if view == "rear" else roadside.RULE}
+    return made_of
 
 
-def _drop_stale_markers(marker_dir: Path, stem: str, keep: Path) -> None:
-    """Remove every done-marker for `stem` other than `keep`. Must run as
-    soon as we're committed to overwriting this stem's clip files — not
-    only after the new attempt fully succeeds — or a stale marker can go on
-    validating files a failed newer attempt partially overwrote
-    (2026-10-06 audit)."""
-    marker_dir.mkdir(parents=True, exist_ok=True)
-    for _old in marker_dir.glob(f"{stem}.*"):
-        if _old != keep:
-            _old.unlink(missing_ok=True)
+def read_record(done_dir: Path, stem: str) -> dict:
+    """
+    What is known of the clips of a recording: {"chosen": how the moments were chosen, None
+    = as now, "clips": {number: {ts, view, score, instead, shown, made, out}}}; shown: the
+    view it got, made: settings_of() then, out: it could not be made. "before": there
+    are clips, but nobody knows of what.
+    """
+    record = _read_json(done_dir / f"{stem}.json", None)
+    if record:
+        return record
+    record = {"chosen": None, "clips": {}}
+    for marker in done_dir.glob(f"{stem}.*"):               # until 2026-12-29: one for the whole set
+        old = _read_json(marker, None)
+        if not old or old.get("view") != VIEW:
+            record["before"] = True
+            continue
+        for n, w in enumerate(old["windows"], 1):
+            shown = old["shown"].get(str(n), w["view"])
+            angles = old["views"][shown]
+            record["clips"][str(n)] = {**w, "shown": shown, "out": n in old["left out"], "made": {
+                **{k: old[k] for k in ("view", "clip length", "clip size", "stitch size", "stitch type", "direction ahead")},
+                "view angles": angles, "tracking": 40.0 if old["tracking"] and angles[3] < angles[4] else 0.0,
+                "rule for sides": None}}
+    return record
+
+
+def choose(record: dict, chosen: dict, made_of, select) -> list[dict]:
+    """
+    The windows of a recording, those that stay or are made again under their old number
+    with "n". select(kept): select_windows(). When the moments are chosen as before, the
+    clips whose settings hold stay whatever the others become; else all moments are
+    chosen again and a clip stays when its own is among them.
+    """
+    holds = [{**c, "n": n} for n, c in record["clips"].items() if c["made"] == made_of(c["shown"])]
+    if record["chosen"] in (None, chosen):
+        wins = select(holds)
+    else:
+        wins = []
+        for w in select([]):
+            same = next((c for c in holds if c["view"] == w["view"]
+                         and abs(c["ts"] - w["ts"]) <= chosen["interval"] / 2), None)
+            wins.append({**same, "score": w["score"]} if same else w)
+    used = {w.get("n") for w in wins}
+    free = (str(n) for n in itertools.count(1) if str(n) not in used)
+    return [w if "n" in w else {**w, "n": next(free)} for w in wins]
+
+
+def to_make(plan: dict, autocut: Path) -> list[dict]:
+    """The windows without a clip."""
+    return [w for w in plan["wins"] if "made" not in w or not w.get("out")
+            and not (autocut / f"{clip_name(plan['pair']['stem'], w['n'])}.mp4").exists()]
+
+
+def reasons_of(plans: list[dict]) -> dict[str, list[str]]:
+    """{why clips have to be made: [recording of each]}."""
+    why: dict[str, list[str]] = {}
+    for p in plans:
+        stay = {w["n"] for w in p["wins"] if "made" in w}
+        gone = []
+        for n, c in p["record"]["clips"].items():
+            now = p["made_of"](c["shown"]) or {}
+            if n not in stay:
+                gone.append("changed: " + ", ".join(k for k in now if c["made"].get(k) != now[k])
+                            if c["made"] != now else "other moments chosen")
+        for w in p["todo"]:
+            reason = ("some of the files are gone" if "made" in w else gone.pop(0) if gone
+                      else BEFORE if p["record"].get("before") else "new")
+            why.setdefault(reason, []).append(p["pair"]["stem"])
+    return why
 
 
 def forget_clip(auto_dir: Path, scene: str) -> None:
@@ -1585,116 +1679,109 @@ def forget_recording(auto_dir: Path, stem: str) -> bool:
     return bool(old)
 
 
-def _process_pair_inner(plan: dict, ctx: dict):
+def _process_pair_inner(plan: dict, ctx: dict) -> tuple[int, bool]:
+    """(number of new clips, whether none is missing). The record on disk always tells the
+    truth about the files, so a scan may be stopped anywhere."""
     a, ffmpeg, sdk = ctx["a"], ctx["ffmpeg"], ctx["sdk"]
     auto_dir, autocut, i360_dir = ctx["auto_dir"], ctx["autocut"], ctx["i360_dir"]
     enc_sem, out_w, out_h = ctx["enc_sem"], ctx["out_w"], ctx["out_h"]
-    pair, wins, fps, ct = plan["pair"], plan["wins"], plan["fps"], plan["ct"]
-    stem = pair["stem"]
-    marker = marker_of(i360_dir / "done", plan)
+    pair, wins, todo, fps, ct = plan["pair"], plan["wins"], plan["todo"], plan["fps"], plan["ct"]
+    stem, mount = pair["stem"], plan["mount"]
+    clips = dict(plan["record"]["clips"])
 
-    rows: list[dict] = []
-    durs: dict = {}
-    # Marker hit counts only when EVERY clip of the set exists — a partial
-    # set (corrupt-clip pruning, manual deletion) must regenerate, not be
-    # silently accepted with holes (audit #4).
-    if marker.exists():
-        ready, shown = made_clips(marker, plan), _read_json(marker, {}).get("shown", {})
-        if all((autocut / f"{stem}-clip-{n:03d}.mp4").exists() for n in ready):
-            log("cached (clips already assembled)")
-            _repaired = 0
-            for n in ready:
-                scene = f"{stem}-clip-{n:03d}"
-                # Re-audit #2: a thumbnail-extraction failure was discarded
-                # on the FRESH-stitch path too, but there it could at least
-                # self-heal on the next analyze — the cached-hit path only
-                # ever checked clip existence, so a missing preview (seen
-                # in production: 32/120) stayed a permanent grey square
-                # until someone noticed and repaired it by hand. Repair here.
-                if not (auto_dir / "frames" / f"{scene}.jpg").exists():
-                    if extract_pool_frame(ffmpeg, autocut / f"{scene}.mp4",
-                                          auto_dir / "frames", scene):
-                        _repaired += 1
-                rows.append(_row(scene, {**wins[n - 1], "view": shown.get(str(n), wins[n - 1]["view"])}))
-                durs[scene] = a.clip_dur
-            if _repaired:
-                log(f"repaired {_repaired} missing thumbnail(s)")
-            return rows, stem, durs, 0
-        marker.unlink(missing_ok=True)
+    def save() -> None:
+        record = i360_dir / "done" / f"{stem}.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _rewrite(record, json.dumps({"chosen": plan["chosen"], "clips": clips}, indent=1))
+        for old in record.parent.glob(f"{stem}.*"):
+            if old != record:
+                old.unlink()
 
-    # Unique per invocation: overlapping scans of one project must not
-    # delete each other's frames or interleave SDK logs (audit TS#2).
     stitch_dir = i360_dir / "tmp" / f"{stem}.{os.getpid()}"
-    if stitch_dir.exists():
-        shutil.rmtree(stitch_dir)
-    log(f"stitching {len(wins)} window(s) via MediaSDK …")
-    idx_map = stitch_windows(sdk, pair, wins, fps, a.clip_dur, stitch_dir,
-                             a.stitch_size, a.stitch_type)
-    if idx_map is None:
-        # Nothing on disk was touched — an old marker, if any, is still
-        # accurate. Invalidating it here (rather than only below) would
-        # punish a transient stitch failure for no reason.
-        shutil.rmtree(stitch_dir, ignore_errors=True)
-        return [], None, {}, None
+    if todo:
+        # Unique per invocation: overlapping scans of one project must not
+        # delete each other's frames or interleave SDK logs (audit TS#2).
+        if stitch_dir.exists():
+            shutil.rmtree(stitch_dir)
+        log(f"stitching {len(todo)} window(s) via MediaSDK …")
+        idx_map = stitch_windows(sdk, pair, todo, fps, a.clip_dur, stitch_dir,
+                                 a.stitch_size, a.stitch_type)
+        if idx_map is None:              # nothing on disk was touched
+            shutil.rmtree(stitch_dir, ignore_errors=True)
+            return 0, False
 
-    # From here on we're about to overwrite autocut/{stem}-clip-NNN.mp4.
-    _drop_stale_markers(marker.parent, stem, marker)
+    stay = {w["n"]: w for w in wins if "made" in w}
+    for n in list(clips):
+        if n in stay:
+            clips[n] = {k: v for k, v in stay[n].items() if k != "n"}
+        elif clips[n]["made"] == plan["made_of"](clips[n]["shown"]):     # its moment is not wanted any more
+            del clips[n]
+            forget_clip(auto_dir, clip_name(stem, n))
+    save()
 
-    ok, left_out, shown = 0, [], {}
-    for wi, w in enumerate(wins):
-        scene = f"{stem}-clip-{wi + 1:03d}"
+    made = 0
+    for wi, w in enumerate(todo):
+        n = w["n"]
+        scene = clip_name(stem, n)
         clip = autocut / f"{scene}.mp4"
+        window = {k: w[k] for k in ("ts", "view", "score", "instead")}
         idxs = idx_map[wi]
-        mount = plan["mount"]
-        turns = attitude(ffmpeg, pair["lrv"], stitch_dir, idxs, fps)
-        if turns is None:
-            log(f"! clip {wi + 1} left out: too dark or plain to tell where it looks")
-            left_out.append(wi + 1)
+        turns, view, why = attitude(ffmpeg, pair["lrv"], stitch_dir, idxs, fps), None, "too dark or plain to tell where it looks"
+        if turns is not None:
+            heading, poses = heading_and_poses(mount["axes"], turns)
+            # Now that the lean is known for certain: keep the rider out of every frame
+            for name in [w["view"], *w["instead"]]:
+                if view := bike_view.view(mount["outline"], name, poses[::POSE_STEP]):
+                    break
+            why = "no view without the rider in it"
+        if view is None:
+            log(f"! clip {n} left out: {why}")
+            forget_clip(auto_dir, scene)
+            clips[n] = {**window, "shown": w["view"], "out": True, "made": plan["made_of"](w["view"])}
+            save()
             continue
-        heading, poses = heading_and_poses(mount["axes"], turns)
-        # Now that the lean is known for certain: keep the rider out of every frame
-        for name in [w["view"], *w["instead"]]:
-            if view := bike_view.view(mount["outline"], name, poses[::POSE_STEP]):
-                break
         if name != w["view"]:
-            log(f"clip {wi + 1}: {name} instead of {w['view']}, the bike leans too far to keep the rider out of it")
+            log(f"clip {n}: {name} instead of {w['view']}, the bike leans too far to keep the rider out of it")
         yaws = (heading + view["yaw"]).tolist()
         path, how = None, "locked to the bike"
         if a.track and view["low"] < view["high"]:
             path = track_window(stitch_dir, idxs, fps, view["fov"], yaws, (heading + view["low"]).tolist(),
-                                (heading + view["high"]).tolist())
+                                (heading + view["high"]).tolist(), view["pitch"])
             how = "tracked" if path else how
         path = path or [(y, view["pitch"]) for y in yaws]
         fresh = stitch_dir / clip.name
         with enc_sem:
-            made = assemble_clip(ffmpeg, stitch_dir, idxs, fps, path, view["fov"], fresh,
-                                 pair["vid00"], w["ts"], a.clip_dur, ct, out_w, out_h)
-        if made:
-            forget_clip(auto_dir, scene)
-            fresh.replace(clip)
-            first, last = ((path[k][0] - heading[k]) % 360 for k in (0, -1))
-            log(f"clip {wi + 1}: {name}, {view['fov']:.0f}° wide, {how} (at {first:.0f}→{last:.0f}° to the ride, "
-                f"pitch {path[0][1]:+.0f}→{path[-1][1]:+.0f}°)")
-            extract_pool_frame(ffmpeg, clip, auto_dir / "frames", scene)
-            w = {**w, "view": name}
-            shown[str(wi + 1)] = name
-            rows.append(_row(scene, w))
-            durs[scene] = a.clip_dur
-            ok += 1
+            ok = assemble_clip(ffmpeg, stitch_dir, idxs, fps, path, view["fov"], fresh,
+                               pair["vid00"], w["ts"], a.clip_dur, ct, out_w, out_h)
+        if not ok:
+            continue
+        clips.pop(n, None)
+        save()
+        forget_clip(auto_dir, scene)
+        fresh.replace(clip)
+        clips[n] = {**window, "shown": name, "out": False, "made": plan["made_of"](name)}
+        save()
+        made += 1
+        first, last = ((path[k][0] - heading[k]) % 360 for k in (0, -1))
+        log(f"clip {n}: {name}, {view['fov']:.0f}° wide, {how} (at {first:.0f}→{last:.0f}° to the ride, "
+            f"pitch {view['pitch']:+.0f}°)")
     shutil.rmtree(stitch_dir, ignore_errors=True)
-    # What is left of an earlier, longer set
-    for old in autocut.glob(f"{stem}-clip-*.mp4"):
-        if old.stem not in durs:
-            forget_clip(auto_dir, old.stem)
-    # All-or-nothing: a partial window set must NOT be marked done, or the
-    # cache would forever hide the failed clips. Older markers for this stem
-    # were already dropped upfront, before any clip file was touched (see
-    # above) — nothing more to clean up here, just record this attempt.
-    complete = ok + len(left_out) == len(wins)
-    if complete:
-        _rewrite(marker, json.dumps({**plan["made"], "left out": left_out, "shown": shown}))
-    log(f"clips: {ok}/{len(wins)}")
-    return rows, stem, durs, ok if complete else None
+
+    ready = {w["n"] for w in wins if (c := clips.get(w["n"])) and c["made"] == plan["made_of"](c["shown"])}
+    complete = len(ready) == len(wins)
+    if complete:                         # what is left of an earlier, longer set
+        for n in clips.keys() - ready:
+            del clips[n]
+        save()
+        for old in autocut.glob(f"{stem}-clip-*.mp4"):
+            if old.stem not in {clip_name(stem, n) for n in clips if not clips[n]["out"]}:
+                forget_clip(auto_dir, old.stem)
+    for n, c in clips.items():
+        scene = clip_name(stem, n)
+        if not c["out"] and not (auto_dir / "frames" / f"{scene}.jpg").exists():
+            extract_pool_frame(ffmpeg, autocut / f"{scene}.mp4", auto_dir / "frames", scene)
+    log(f"clips: {len(wins) - len(todo)} stay, {made} of {len(todo)} made")
+    return made, complete
 
 
 def acquire_lock(auto_dir: Path):

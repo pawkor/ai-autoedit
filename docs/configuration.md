@@ -87,7 +87,7 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje ca艂y cache skanu 鈥
 | Klucz | Domy艣lnie | Opis |
 |-------|-----------|------|
 | `jobs` | `2` | Ile nagra艅 360 skleja膰 naraz. |
-| `clips` | `rear 4, left 2, right 2` | Ile klip贸w z nagrania z ka偶dego widoku: w ty艂, w lewo, w prawo. Kr贸tkie nagranie dostaje mniej, w podobnych proporcjach. Zmiana robi klipy od nowa. |
+| `clips` | `rear 4, left 2, right 2` | Ile klip贸w z nagrania z ka偶dego widoku: w ty艂, w lewo, w prawo. Kr贸tkie nagranie dostaje mniej, w podobnych proporcjach. Po zmianie chwile s膮 wybierane od nowa, ale klipy chwil, kt贸re zostaj膮, nie s膮 robione ponownie. |
 | `stitch_size` | `5760x2880` | Rozmiar sklejonej panoramy (2:1). Zmiana = wszystkie klipy 360 od nowa przy nast臋pnym skanie. |
 | `clip_size` | `2560x1440` | Rozmiar gotowych klip贸w 360 (16:9). Zmiana jak wy偶ej. |
 | `forward_yaw_deg` | `auto` | Gdzie kamera 360 widzi drog臋 przed motocyklem. `auto` = mierzone w ka偶dym nagraniu; liczba = sta艂y k膮t. W Studio: Project, przy kamerze 360. |
@@ -235,7 +235,7 @@ Changing the model (or a missing model hash) invalidates the whole scan cache 鈥
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Aesthetics in the quality of a frame; the worst frame in the quality of a shot. |
 | `taste_share` | `0.5` | Share of the taste model (Taste window in Studio) in the quality of a frame and in the choice of the opening. `0` = never. Only counts when the model proved clearly better than the present quality. |
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
-| `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
+| `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. A shot is never longer than most clips of the camera whose turn it is. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
 | `chronology` | `false` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
 
 ### `[insta360]`
@@ -243,7 +243,7 @@ Changing the model (or a missing model hash) invalidates the whole scan cache 鈥
 | Key | Default | Description |
 |-----|---------|-------------|
 | `jobs` | `2` | 360 recordings stitched at once. |
-| `clips` | `rear 4, left 2, right 2` | Clips of a recording by view. A short recording gets fewer in the same proportion. A change makes the clips again. |
+| `clips` | `rear 4, left 2, right 2` | Clips of a recording by view. A short recording gets fewer in the same proportion. After a change the moments are chosen again; clips of a moment that stays are not made again. |
 | `stitch_size` | `5760x2880` | Size of the stitched panorama (2:1). A change makes all 360 clips again at the next scan. |
 | `clip_size` | `2560x1440` | Size of the finished 360 clips (16:9). A change works the same way. |
 | `forward_yaw_deg` | `auto` | Where the 360 camera has the road ahead. `auto` = measured in every recording; a number = fixed angle. In Studio: Project, next to the 360 camera. |

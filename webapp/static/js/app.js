@@ -177,7 +177,7 @@ const TRANS = {
       'm.busy_review':'🧠 Reviewing…', 'm.busy_deep':'🎬 Rendering+watching…',
       'm.lbl_360_forward':'Ahead at', 'm.360_measured':'measured',
       'm.lbl_360':'360 camera:', 'm.btn_360_scan':'⚈ Scan 360',
-      'm.title_360_scan':'AI-reframe the 360 recordings: CLIP picks the best moments of three views (back, left, right) set by where the rider is, MediaSDK stitches with FlowState, clips land in the pool as camera “360”',
+      'm.title_360_scan':'AI-reframe the 360 recordings: CLIP picks the best moments of three views (back, left, right) set by where the rider is, MediaSDK stitches with FlowState, clips land in the pool as camera “360”. Sides hidden by a rock, a wall or bushes close to the road are left out. Clips that are still right stay, only the missing ones are stitched',
       'm.lbl_insta360':'Insta360 SDK',
       'm.title_insta360':'Optional: AI reframing of Insta360 360° recordings. Free SDK — apply at insta360.com/sdk/apply, then set [paths] insta360_mediasdk in config.ini. See README, “360 support”.',
       'm.i360_missing':'✗ not configured — see README “360 support”',
@@ -279,7 +279,7 @@ const TRANS = {
         'Nothing looks ahead, the helmet camera has that.\n' +
         'Empty = measured in every recording from the motion of the picture. This also notices a camera that was turned during a stop.\n' +
         'Type a number only when the clips look the wrong way; it then holds for the whole project. ' +
-        'After a change, the next Analyze or Scan 360 makes the clips again.',
+        'After a change, the next Analyze or Scan 360 makes the clips again whose direction changed.',
       'm.help.chronology':
         'On — the film follows the day from morning to evening, and photos and phone clips play at the hour they were taken.\n' +
         'Off — the hour does not matter: every shot, photo and phone clip goes where it suits the music best, and the finale picks from the whole day.\n' +
@@ -287,7 +287,7 @@ const TRANS = {
       'm.help.cam_pattern':
         'Which camera plays when. a = the camera looking ahead (helmet), b = back together with 360: the better shot of the two wins. ' +
         'Examples: ab = strict alternation, aabaab = a twice as often, aabb = pairs. ' +
-        'The pattern holds from the first shot of the film. Photos and phone clips go in between and use no letter. ' +
+        'The pattern holds from the first shot of the film, and no shot is longer than the clips of its camera. Photos and phone clips go in between and use no letter. ' +
         'Another camera plays only when the one from the pattern has no usable clip; each such place is listed in the log of Build Timeline. ' +
         'Empty = automatic (at most 2 shots in a row from one camera).',
       'm.help.adj_gap':
@@ -533,7 +533,7 @@ const TRANS = {
       'm.busy_review':'🧠 Recenzowanie…', 'm.busy_deep':'🎬 Renderuje i ogląda…',
       'm.lbl_360_forward':'Przód pod kątem', 'm.360_measured':'zmierzone',
       'm.lbl_360':'Kamera 360:', 'm.btn_360_scan':'⚈ Skanuj 360',
-      'm.title_360_scan':'Automatyczne kadrowanie nagrań 360: CLIP wybiera najlepsze chwile z trzech widoków (w tył, w lewo, w prawo) dobranych do miejsca kierowcy, MediaSDK skleja z FlowState, klipy trafiają do puli jako kamera „360”',
+      'm.title_360_scan':'Automatyczne kadrowanie nagrań 360: CLIP wybiera najlepsze chwile z trzech widoków (w tył, w lewo, w prawo) dobranych do miejsca kierowcy, MediaSDK skleja z FlowState, klipy trafiają do puli jako kamera „360”. Boki zasłonięte skałą, murem albo krzakami przy samej drodze są pomijane. Dobre klipy zostają, doklejane są tylko brakujące',
       'm.lbl_insta360':'Insta360 SDK',
       'm.title_insta360':'Opcjonalne: automatyczne kadrowanie nagrań 360° z Insta360. Darmowe SDK — wniosek na insta360.com/sdk/apply, potem [paths] insta360_mediasdk w config.ini. Patrz README, „360 support”.',
       'm.i360_missing':'✗ nieskonfigurowane — patrz README „360 support”',
@@ -635,7 +635,7 @@ const TRANS = {
         'Żaden nie patrzy do przodu, bo to ma kamera z kasku.\n' +
         'Puste = mierzone w każdym nagraniu z ruchu obrazu. Pomiar zauważy też kamerę obróconą na postoju.\n' +
         'Wpisz liczbę tylko wtedy, gdy klipy patrzą w złą stronę; obowiązuje wtedy w całym projekcie. ' +
-        'Po zmianie następne Analyze lub Skanuj 360 robi klipy od nowa.',
+        'Po zmianie następne Analyze lub Skanuj 360 robi od nowa klipy, których kierunek się zmienił.',
       'm.help.chronology':
         'Włączona — film idzie przez dzień od rana do wieczora, a zdjęcia i klipy z telefonu są o tej porze, o której powstały.\n' +
         'Wyłączona — godzina nie ma znaczenia: każde ujęcie, zdjęcie i klip z telefonu trafia tam, gdzie najlepiej pasuje do muzyki, a finał wybiera z całego dnia.\n' +
@@ -643,7 +643,7 @@ const TRANS = {
       'm.help.cam_pattern':
         'Która kamera gra kiedy. a = kamera patrząca do przodu (helmet), b = back razem z 360: wygrywa lepsze ujęcie z tych dwóch. ' +
         'Przykłady: ab = ścisłe przeplatanie, aabaab = a dwa razy częściej, aabb = pary. ' +
-        'Wzorzec obowiązuje od pierwszego ujęcia filmu. Zdjęcia i klipy z telefonu wchodzą pomiędzy i nie zużywają litery. ' +
+        'Wzorzec obowiązuje od pierwszego ujęcia filmu, a żadne ujęcie nie jest dłuższe niż klipy jego kamery. Zdjęcia i klipy z telefonu wchodzą pomiędzy i nie zużywają litery. ' +
         'Inna kamera gra tylko wtedy, gdy kamera ze wzorca nie ma użytecznego klipu; każde takie miejsce jest w logu Build Timeline. ' +
         'Puste = automatycznie (najwyżej 2 ujęcia z rzędu z jednej kamery).',
       'm.help.adj_gap':

@@ -25,6 +25,7 @@ SHAKES = 0.14               # rad/s: 99% of moments of a ride have more, 95% of 
 
 FOV = {"rear": 117.0, "left": 100.0, "right": 100.0}
 REAR_PITCH = -8.0           # degrees to the horizon with the rider in the picture: the user's choice, mirror and hand show
+SIDE_PITCH = 4.0            # the horizon a little below the middle: less asphalt, the tops of the hills stay in
 MIN_SIDE_FOV = 85.0
 MAX_TURN = 15.0             # of a side view, away from 90 degrees to the ride
 MAX_TRACK_BACK = 40.0       # how far behind 90 degrees tracking may take it
@@ -119,6 +120,15 @@ def moving(readings: np.ndarray | None, start: float, end: float) -> bool:
     turning = turning[:len(turning) // step * step].reshape(-1, step, 3).mean(1) - np.median(readings[::50, 3:], 0)
     halves = np.array_split((turning ** 2).sum(1), 2)
     return all(len(h) and np.sqrt(h.mean()) >= SHAKES for h in halves)
+
+
+def turning_at(readings: np.ndarray | None, t: float, dt: float) -> np.ndarray:
+    """rad/s of the camera around its own axes, on average from t to t + dt."""
+    if readings is None:
+        return np.zeros(3)
+    first = round((t + FIRST_FRAME_S) * SENSOR_HZ)
+    there = readings[first:first + max(1, round(dt * SENSOR_HZ)), 3:]
+    return there.mean(0) - np.median(readings[::50, 3:], 0) if len(there) else np.zeros(3)
 
 
 def ray(yaw: float) -> np.ndarray:
@@ -381,7 +391,7 @@ def side(outline: np.ndarray, name: str, poses=UPRIGHT) -> dict | None:
 
     def ok(turn: float, fov: float) -> bool:
         for k, pose in enumerate(worst):
-            if not clean(seen_in(outline, out + back * turn, fov, pose)):
+            if not clean(seen_in(outline, out + back * turn, fov, pose, SIDE_PITCH)):
                 worst.insert(0, worst.pop(k))
                 return False
         return True
@@ -398,15 +408,15 @@ def side(outline: np.ndarray, name: str, poses=UPRIGHT) -> dict | None:
                 while last + 1 <= MAX_TRACK_BACK and ok(last + 1, fov):
                     last += 1
                 low, high = sorted((out + back * first, out + back * last))
-                return {"yaw": float(out + back * turn), "pitch": 0.0, "fov": float(fov),
+                return {"yaw": float(out + back * turn), "pitch": SIDE_PITCH, "fov": float(fov),
                         "low": float(low), "high": float(high)}
     return None
 
 
 # Without an outline: straight back and straight to the sides
 PLAIN = {"rear": {"yaw": 180.0, "pitch": 0.0, "fov": FOV["rear"], "low": 180.0, "high": 180.0, "rider": False},
-         "left": {"yaw": 270.0, "pitch": 0.0, "fov": FOV["left"], "low": 230.0, "high": 285.0},
-         "right": {"yaw": 90.0, "pitch": 0.0, "fov": FOV["right"], "low": 75.0, "high": 130.0}}
+         "left": {"yaw": 270.0, "pitch": SIDE_PITCH, "fov": FOV["left"], "low": 230.0, "high": 285.0},
+         "right": {"yaw": 90.0, "pitch": SIDE_PITCH, "fov": FOV["right"], "low": 75.0, "high": 130.0}}
 
 
 def view(outline: np.ndarray | None, name: str, poses=UPRIGHT) -> dict | None:
