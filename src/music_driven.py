@@ -1193,8 +1193,10 @@ def assemble(
         print(f"  Camera pattern: '{_cam_pattern}' → {_pattern[:8]}")
 
     # Its slots are those of the whole film cut in one go, before anything has a place
-    _longest = float(np.percentile([c["duration"] for c in _riding or clips], 40))
-    _first = edit_plan.build_schedule(_points, _loud, downbeat_times, _min_shot, _longest)
+    # and none is longer than most clips of the camera whose turn it is
+    _length = lambda pool: float(np.percentile([c["duration"] for c in pool], 40))
+    _longest = tuple(_length([c for c in _riding if c["role"] == x] or _riding or clips) for x in _pattern or [None])
+    _first = edit_plan.build_schedule(_points, _loud, downbeat_times, _min_shot, (min(_longest),))
     _first = _first[:min(edit_plan.OPENING_SHOTS, max(1, len(_first) // 4))]
     _opening = edit_plan.choose_opening([s["duration"] for s in _first], clips, _photos, _phones,
                                         _manual_included, _weights["worst_frame_share"], _pattern)
@@ -1272,13 +1274,18 @@ def assemble(
     events, _event_log = edit_plan.place_events(events, [t for t, _ in _points], _loud, _min_shot, _body)
     _event_log = _twin_log + _event_log
 
-    # 3. Everything between them is cut into shots, none longer than most clips
+    # 3. Everything between them is cut into shots
     slots: list[dict] = list(_first)
+    _letter = lambda c: c["camera"] is not None and c["role"] in _pattern      # takes a turn in the pattern
+    _turn = sum(_letter(x) for x in _seen) if _pattern else 0
     _at = _body
     for ev in [*events, {"start": _last_shot, "end": None}]:
-        slots += edit_plan.build_schedule([p for p in _points if _at - 1e-6 <= p[0] <= ev["start"] + 1e-6],
-                                          _loud, downbeat_times, _min_shot, _longest)
+        _between = edit_plan.build_schedule([p for p in _points if _at - 1e-6 <= p[0] <= ev["start"] + 1e-6],
+                                            _loud, downbeat_times, _min_shot, _longest, _turn)
+        slots += _between
+        _turn += len(_between)
         if ev["end"] is not None:
+            _turn += bool(_pattern and "clip" in ev and _letter(ev["clip"]))
             slots.append({**edit_plan._slot(ev["start"], ev["end"], _loud), "event": ev})
             _at = ev["end"]
 

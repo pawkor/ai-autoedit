@@ -95,11 +95,12 @@ class Loudness:
 
 
 def build_schedule(points: list[tuple[float, bool]], loud: Loudness, downbeats: list[float],
-                   min_shot: float, max_shot: float = 99.0) -> list[dict]:
+                   min_shot: float, max_shot: tuple[float, ...] = (99.0,), turn: int = 0) -> list[dict]:
     """Cut points[0]..points[-1] into shots that together fit the music best:
     loud 3-3.5 s, middle 4-5 s, calm 5-6 s (for min_shot = 3), cuts on beats and
     preferably on the first beat of a bar. Never shorter than min_shot, unless the
-    whole range is."""
+    whole range is. max_shot: how long the clips of each camera in the pattern are; the
+    first shot is the turn-th of the film."""
     t = np.array([p[0] for p in points])
     if len(t) < 2 or t[-1] <= t[0]:
         return []
@@ -111,27 +112,31 @@ def build_schedule(points: list[tuple[float, bool]], loud: Loudness, downbeats: 
            0.5 if len(bars) and np.abs(bars - t[j]).min() > 0.08 else 0.0
            for j in range(len(t))]
     slots: list[dict] = []
-    for limit in (max(max_shot, min_shot + 0.5), np.inf):
-        best = np.full(len(t), np.inf)
-        prev = np.full(len(t), -1)
-        best[0] = 0.0
+    n = len(max_shot)
+    for limits in ([max(max_shot[(turn + k) % n], min_shot + 0.5) for k in range(n)], [np.inf] * n):
+        # best[j, k]: cheapest way to cut up to t[j] when k more shots than a multiple of n are made
+        best = np.full((len(t), n), np.inf)
+        prev = np.full((len(t), n), -1)
+        best[0, 0] = 0.0
         for j in range(1, len(t)):
             for i in range(j - 1, -1, -1):
                 dur = t[j] - t[i]
-                if dur > limit + 1e-6:
+                if dur > max(limits) + 1e-6:
                     break
-                if dur < min_shot - 1e-6 or not np.isfinite(best[i]):
+                if dur < min_shot - 1e-6:
                     continue
                 lo, hi = bands[loud.level(loud.mean(t[i], t[j]))]
                 miss = max(lo - dur, dur - hi, 0.0)
-                cost = best[i] + dur * (4 * miss ** 2 + off[j])
-                if cost < best[j]:
-                    best[j], prev[j] = cost, i
-        if np.isfinite(best[-1]):
-            j = len(t) - 1
+                for k in range(n):
+                    cost = best[i, k] + dur * (4 * miss ** 2 + off[j])
+                    if dur <= limits[k] + 1e-6 and cost < best[j, (k + 1) % n]:
+                        best[j, (k + 1) % n], prev[j, (k + 1) % n] = cost, i
+        if np.isfinite(best[-1]).any():
+            j, k = len(t) - 1, int(best[-1].argmin())
             while j > 0:
-                slots.append(_slot(t[prev[j]], t[j], loud))
-                j = prev[j]
+                i = prev[j, k]
+                slots.append(_slot(t[i], t[j], loud))
+                j, k = i, (k - 1) % n
             return slots[::-1]
     return [_slot(t[0], t[-1], loud)]
 
@@ -913,7 +918,7 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         elif departures is not None:
             departures.append({"slot": i, "want": asked[i], "why": _why_not(
                 clips, seq[i], (riding == asked[i]) & (around[seq[i]] | ~known[seq[i]]), moving,
-                np.isin(np.arange(m), seq), i in fixed or seq[i] in pinned, chronology)})
+                np.isin(np.arange(m), seq), i in fixed or seq[i] in pinned, chronology, slots[i]["duration"])})
     return seq.tolist()
 
 
@@ -928,16 +933,18 @@ def _letters(slots: list[dict], clips: list[dict], pattern: list | None) -> dict
 
 
 def _why_not(clips: list[dict], played: int, there: np.ndarray, moving: np.ndarray, used: np.ndarray,
-             given: bool, chronology: bool) -> str:
+             given: bool, chronology: bool, needed: float) -> str:
     """Why the camera of the pattern has no shot here; there: its clips around that hour."""
     if given:
         return "this shot is starred" if not clips[played].get("reserved") else "this shot was decided before"
     when = "around that time" if chronology else "in the whole day"
     if not there.any():
         return f"it has no clip {when}"
+    long = np.array([c["duration"] >= needed - 0.02 for c in clips])
     parts = [(int((there & used).sum()), "in the film already"),
              (int((there & ~used & ~moving).sum()), "standing still"),
-             (int((there & ~used & moving).sum()), "of a moment or place shown already, or too short")]
+             (int((there & ~used & moving & ~long).sum()), f"too short for {needed:.1f}s"),
+             (int((there & ~used & moving & long).sum()), "of a moment or place shown already")]
     return f"its {int(there.sum())} clip(s) {when}: " + ", ".join(f"{k} {what}" for k, what in parts if k)
 
 
