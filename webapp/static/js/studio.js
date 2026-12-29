@@ -1213,13 +1213,14 @@ function _connectJobProgress(jobId, followDone = false) {
   const showProgress = line => {
     const m = line.match(PROGRESS);
     if (m) {
+      // Counting from the start again = another step, with a pace of its own
+      if (!startTime || parseInt(m[1]) < current || parseInt(m[2]) !== total) startTime = Date.now();
       current = parseInt(m[1]);
       total   = parseInt(m[2]);
-      if (!startTime) startTime = Date.now();
       const pct = total > 0 ? Math.round(current / total * 100) : null;
       const desc = m[3].trim().replace(/\.{2,}$/, '').trim();
       let label = desc ? desc.substring(0, 55) : `${current} / ${total}`;
-      if (current > 0 && total > current) {
+      if (current > 0 && total > current && Date.now() > startTime + 1000) {
         const elapsed = (Date.now() - startTime) / 1000;
         const eta = elapsed / current * (total - current);
         label += `  ETA ${_fmtEta(eta)}`;

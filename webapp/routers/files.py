@@ -40,10 +40,10 @@ async def serve_file(request: Request, path: str = Query(...), dl: int = Query(0
 
     CHUNK = 2 * 1024 * 1024
 
-    # frames_cc thumbnails are overwritten in place by regenerate-thumbs —
-    # long-lived caching would show stale color-corrected previews. The ETag
-    # (mtime+size) still allows cheap 304 revalidation.
-    _cc = "no-cache" if "frames_cc" in p.parts else "public, max-age=86400"
+    # Thumbnails and clips are made again under the same names — long-lived
+    # caching would show the old ones. The ETag (mtime+size) still allows cheap
+    # 304 revalidation.
+    _cc = "no-cache" if "_autoframe" in p.parts else "public, max-age=86400"
     base_headers = {
         "Accept-Ranges":  "bytes",
         "ETag":           etag,
