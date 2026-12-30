@@ -897,6 +897,16 @@ async def find_threshold_iter(params: dict, work_dir: Path, target_sec: float):
         yield {"done": True, "error": "No result"}
 
 
+def _params_id(saved: str, *values) -> str:
+    """Hash of scan parameters; `saved` itself when it was made of the same numbers,
+    whichever way they were written then (4 or 4.0)."""
+    import hashlib
+    from itertools import product
+    forms = product(*([f"{float(v):g}", str(float(v))] for v in values))
+    ids = [hashlib.sha256(":".join(f).encode()).hexdigest() for f in forms]
+    return saved if saved in ids else ids[0]
+
+
 def _scan_id(backbone: str, cameras) -> str:
     """Identity of the frame scores of a CLIP-first scan."""
     import hashlib
@@ -1153,10 +1163,6 @@ async def run(params: dict, work_dir: Path,
         _p_gap      = str(params.get("clip_scan_min_gap")  or 30)
         _p_dur      = str(params.get("clip_scan_clip_dur") or 8)
 
-        _h_interval_cur = _hashlib.sha256(_p_interval.encode()).hexdigest()
-        _h_gap_cur      = _hashlib.sha256(f"{_p_interval}:{_p_gap}".encode()).hexdigest()
-        _h_params_cur   = _hashlib.sha256(f"{_p_interval}:{_p_gap}:{_p_dur}".encode()).hexdigest()
-
         # Raw frame scores and embeddings are model-specific.  Include the
         # requested CLIP-first backbone in the cache identity so changing it
         # cannot reuse scores produced by another embedding space.
@@ -1186,6 +1192,10 @@ async def run(params: dict, work_dir: Path,
         _h_gap_prev      = _f_gap.read_text().strip()      if _f_gap.exists()      else ""
         _h_params_prev   = _f_params.read_text().strip()   if _f_params.exists()   else ""
         _h_model_prev    = _f_model.read_text().strip()    if _f_model.exists()    else ""
+
+        _h_interval_cur = _params_id(_h_interval_prev, _p_interval)
+        _h_gap_cur      = _params_id(_h_gap_prev, _p_interval, _p_gap)
+        _h_params_cur   = _params_id(_h_params_prev, _p_interval, _p_gap, _p_dur)
 
         _clip_files       = list((auto_dir / "autocut").glob("*-clip-*.mp4"))
         _frame_files      = list((auto_dir / "frames").glob("*.jpg"))
@@ -1442,14 +1452,14 @@ async def run(params: dict, work_dir: Path,
         yield f"[2/6] Scene detection ({total_detect} files)..."
 
     # Invalidate CSV cache when detection params change.
-    # Normalise threshold to "22" not "22.0" so int/float variants compare equal.
+    # The numbers count, not how they were written (22 or 22.0).
     def _norm_detect_sig(s: str) -> str:
-        try:
-            t, m = s.split("|", 1)
-            v = float(t)
-            return f"{int(v) if v == int(v) else v}|{m}"
-        except Exception:
-            return s
+        def num(part: str) -> str:
+            try:
+                return f"{float(part.rstrip('s')):g}"
+            except ValueError:
+                return part
+        return "|".join(map(num, s.split("|")))
     _detect_params_sig = f"{sd_threshold}|{sd_min_scene}"
     _detect_params_file = auto_dir / "csv" / ".detect_params"
     _csv_dir = auto_dir / "csv"

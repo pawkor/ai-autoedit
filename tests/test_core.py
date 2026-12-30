@@ -5028,3 +5028,28 @@ class TestWholeHourClock:
         from gps_index import clock_error
         ref = [0.0, 3600.0, 7200.0, 10800.0]
         assert clock_error([t + d for t, d in zip(ref, (-50, 0, 50, 25))], ref) is None
+
+
+class TestScanParamsAsNumbers:
+    """Studio writes a whole number once as 4, once as 4.0."""
+
+    def ids(self, *forms):
+        import hashlib
+        return hashlib.sha256(":".join(forms).encode()).hexdigest()
+
+    def test_any_way_of_writing_the_same_numbers_is_the_same_scan(self):
+        import pipeline
+        for saved in (("4", "30", "12"), ("4.0", "30.0", "12.0"), ("4.0", "30", "12.0")):
+            for now in (("4", "30", "12"), ("4.0", "30.0", "12.0"), (4, 30.0, 12)):
+                for n in (1, 2, 3):
+                    assert pipeline._params_id(self.ids(*saved[:n]), *now[:n]) == self.ids(*saved[:n])
+
+    def test_a_changed_number_is_another_scan(self):
+        import pipeline
+        saved = self.ids("4.0", "30.0", "12.0")
+        for now in ((5, 30, 12), (4, 20, 12), (4, 30, 10), (4.5, 30, 12)):
+            assert pipeline._params_id(saved, *now) != saved
+
+    def test_without_a_saved_scan_the_id_does_not_depend_on_the_writing(self):
+        import pipeline
+        assert pipeline._params_id("", "2.5", 30.0) == pipeline._params_id("", 2.5, "30") == self.ids("2.5", "30")

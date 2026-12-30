@@ -54,6 +54,8 @@ Wyniki: pliki `-clip-NNN` w `autocut/`. Wymagane dla music-driven multicam — `
 | `clip_dur` | `reextract` — tylko re-cut clipów | sekundy (ffmpeg, bez GPU) |
 | brak zmian | skip | natychmiastowe |
 
+Porównywane są liczby, a nie ich zapis: `4` i `4.0` to to samo ustawienie.
+
 Pliki pośrednie w `_autoframe/`: `frame_raw_scores/{stem}.json`, `selected_peaks/{stem}.json` (klucz cache zawiera `interval`, `min_gap`, `clip_dur`), hashe `clip_interval.hash`, `clip_gap.hash`, `clip_scan_params.hash`, `clip_scan_model.hash`.
 
 Recovery po przerwanym skanie (brak hashy) jest per-plik: faza `reextract`/`reselect` wybierana tylko gdy cache pokrywa **każdy** plik źródłowy skanowanych kamer; niepełny cache → faza `all` (pliki już zeskanowane i tak pomijają GPU dzięki cache per-plik w clip_scan).
