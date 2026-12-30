@@ -1,3 +1,7 @@
+# llama.cpp server for the events step (src/shot_model.py), version b13810. Only its
+# program and libraries are taken: CUDA comes with torch, the same 12.8.
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:a59de71babca99f2f7c315d003e62ec13eb9627de139196e6837ebafe3c5fa92 AS llama
+
 # ubuntu:24.04 — matches host OS; required for jellyfin-ffmpeg7 apt package
 FROM ubuntu:24.04
 
@@ -52,6 +56,12 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --break-system-packages \
         --extra-index-url https://download.pytorch.org/whl/cu128 \
         -r requirements.txt
+
+COPY --from=llama /app /opt/llama
+RUN for lib in cublas cublasLt cudart nccl; do \
+        ln -s /usr/local/lib/python3.12/dist-packages/nvidia/*/lib/lib$lib.so.* /opt/llama/ || exit 1; \
+    done \
+    && ! LD_LIBRARY_PATH=/opt/llama ldd /opt/llama/llama-server /opt/llama/*.so | grep "not found" | grep -v libcuda.so.1
 
 # src/, webapp/, config.ini are bind-mounted at runtime via docker-compose volumes.
 # Create placeholder dirs so the image can start even without mounts (e.g. docker run).
