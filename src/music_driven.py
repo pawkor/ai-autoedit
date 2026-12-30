@@ -34,6 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
+import day_events
 import edit_plan
 import frame_store
 import gravel
@@ -1067,6 +1068,12 @@ def assemble(
     if not clips:
         raise RuntimeError("No usable clips — run Analyze, or loosen bans and filters")
 
+    # The events of the day; clips that would not be here without one play only for it
+    _day = day_events.for_film(auto_dir) if _cp.getboolean("events", "enabled", fallback=True) else []
+    day_events.link(_day, [*clips, *_extra], _clip_offset)
+    _of_event = {s for e in _day for s in e["shown_by"]}
+    _spare = [c for c in _extra if c["scene"] in _of_event]
+
     # How good and what kind each clip is
     _by_frame = frame_store.load(auto_dir)
     _taste_share = min(1.0, max(0.0, _cpfloat("taste_share", 0.5)))
@@ -1146,6 +1153,7 @@ def assemble(
     _weak = [c for c in edit_plan.weakest([c for c in clips if c["camera"] not in _phones], _rough)
              if c["scene"] not in _manual_included]
     _weak = sorted(_weak, key=_rough)[:max(0, len(clips) - _needed)]
+    _spare += [c for c in _weak if c["scene"] in _of_event]
     if _weak:
         _n = Counter(" ".join(filter(None, edit_plan.eye(c))) for c in _weak)
         clips = [c for c in clips if not any(c is x for x in _weak)]
@@ -1164,11 +1172,12 @@ def assemble(
     except (OSError, ValueError, KeyError) as _de:
         print(f"  Embeddings not loaded, similar shots are not told apart: {_de}")
         _emb_map = {}
-    for c in [*clips, *_extra]:
+    for c in [*clips, *_extra, *_spare]:
         _e = _emb_map.get(c["scene"])
         _norm = float(np.linalg.norm(_e)) if _e is not None else 0.0
         c["emb"] = _e / _norm if np.isfinite(_norm) and _norm > 1e-6 else None
-    _on_climb = [c for c in [*clips, *_extra] if "why" not in _ride and c["camera"] not in _phones]
+    _on_climb = [c for c in [*clips, *_extra] if "why" not in _ride and c["camera"] not in _phones
+                 and not day_events.is_cut(c["scene"])]
     _dedup_raw = _cp.get("music_driven", "dedup_similarity", fallback="auto").strip().lower()
     try:
         _dedup_thr = float(_dedup_raw)
@@ -1194,9 +1203,14 @@ def assemble(
             _kept.append(c)
         _short = max(0, _needed - len(_kept))
         clips = _kept + _twins[:_short]
+        _spare += [c for c in _twins[_short:] if c["scene"] in _of_event]
         if len(_twins) > _short:
             print(f"  Dedup: {len(_twins) - _short} near-duplicate clip(s) removed "
                   f"(cos>{_dedup_thr:.2f} within source)")
+
+    for c in _spare:
+        c["only_event"] = True
+    clips += _spare
 
     # 2. The opening, then photos, phone clips and includes too short for an ordinary shot
     _loud = edit_plan.Loudness(beat_times, music_info["section_energy"], music_info["segments"])
@@ -1294,7 +1308,8 @@ def assemble(
     # and none is longer than most clips of the camera whose turn it is
     _first = edit_plan.build_schedule(_points, _loud, downbeat_times, _min_shot, (min(_longest),))
     _first = _first[:min(edit_plan.OPENING_SHOTS, max(1, len(_first) // 4))]
-    _for_opening = [c for c in clips if not _story or not (
+    _for_opening = [c for c in clips if not c.get("only_event")]
+    _for_opening = [c for c in _for_opening if not _story or not (
         gravel.shows_summit(_ride, c) or any(gravel.one_moment(c, s["clip"]) for s in _story if "clip" in s))]
     _opening = edit_plan.choose_opening([s["duration"] for s in _first], _for_opening, _photos, _phones,
                                         _manual_included, _weights["worst_frame_share"], _pattern)
@@ -1326,10 +1341,18 @@ def assemble(
 
     _taken = [c for c in _seen if c.get("camera") in _phones]
     _on_phone = []
+    # An event that only the phone saw gets its best clip of it
+    _must = set(_manual_included)
+    for e in _day:
+        seen_by = [c for c in clips if c["scene"] in e["shown_by"] and (not c.get("reserved") or any(c is x for x in _seen))]
+        if seen_by and not e["photos"] and all(c["camera"] in _phones for c in seen_by) and not any(c is x for c in seen_by for x in _seen):
+            _must.add(max(seen_by, key=lambda c: (e["shown_by"][c["scene"]]["shows"], _rough(c)))["scene"])
     for c in clips:                     # best first, includes before the others
         if c.get("reserved"):
             continue
-        _forced = c["scene"] in _manual_included
+        _forced = c["scene"] in _must
+        if c.get("only_event") and c["camera"] in _phones and not _forced:
+            continue
         if c["camera"] in _phones or (_forced and c["duration"] < _min_shot + (0.5 if _pattern else 2.5)):
             c["reserved"] = True
             if _forced:
@@ -1391,11 +1414,23 @@ def assemble(
             _at = ev["end"]
     slots += _story
 
-    _usable = [c for c in clips if not c.get("reserved")]
     def _ordinary() -> int:
         return sum(not {"event", "opening", "story"} & s.keys() for s in slots)
 
     _free = _ordinary()
+    _moments: dict[str, float] = {}
+    _missed: dict[str, str] = {}
+    if _day:
+        _shown = _seen + [e.get("clip") or e["photo"] for e in events]
+        _per_role = {r: -(-_free * _pattern.count(r) // len(_pattern)) if _pattern and None not in _pattern else _free for r in _ride_roles}
+        _starred = sum(c["scene"] in _manual_included and not c.get("reserved") for c in clips)
+        _moments, _missed = day_events.reserve(
+            _day, [c for c in clips if not c.get("reserved") and c["camera"] not in _phones],
+            {x.get("path") if x["camera"] is None else x["scene"] for x in _shown},
+            min(int(len(slots) * day_events.FILM_SHARE), _free - _starred), _per_role, _rough,
+            lambda c, chosen: edit_plan.same_place([c, *_shown, *chosen], _phones)[0].sum() >= edit_plan.PLACE_SHOTS)
+        clips = [c for c in clips if not c.get("only_event") or c["scene"] in _moments or c.get("reserved")]
+    _usable = [c for c in clips if not c.get("reserved")]
     _low_pool = None
     _opened = sum("clip" in o for o in _opening)
     _avail = sum(not c["static"] for c in _usable) + _opened
@@ -1449,7 +1484,7 @@ def assemble(
     _told = [s["fixed"] for s in _story]
     _same[_told] = _same[:, _told] = False      # the story stays in one place on purpose
     plan = edit_plan.plan_film(
-        slots, pool, _weights, included=_manual_included,
+        slots, pool, _weights, included=_manual_included | _moments.keys(),
         max_cam_run=int(_cpfloat("max_consecutive_cam", 2)), cam_pattern=_pattern,
         same_moment_sec=_cpfloat("temporal_exclusion_sec", 15), neighbour_gap_sec=_adjacent_gap,
         gps_weight=_gps_weight, n_open=len(_first), n_close=len(_story),
@@ -1473,6 +1508,8 @@ def assemble(
             q = edit_plan.window_value(c["q_t"], c["q"], ss, s["duration"], _weights["worst_frame_share"])
         elif "story" in s:
             q, ss = s["quality"], s["clip_ss"]
+        elif c["scene"] in _moments:
+            q, ss = edit_plan.window_with(c, s["duration"], _weights["worst_frame_share"], _moments[c["scene"]])
         edit.append({**entry, "scene": c["scene"], "clip_path": str(c["path"]),
                      "duration": min(s["duration"], c["duration"]),
                      "clip_ss": ss, "clip_score": round(c["score"], 4), "quality": round(q, 3),
@@ -1519,6 +1556,16 @@ def assemble(
     _hm = lambda t: f"{datetime.fromtimestamp(t):%H:%M}"
     print("  Gravel climb: " + (f"{_hm(_ride['start'])}-{_hm(_ride['end'])}, {sum('clip' in s for s in _story)} shots close the film, "
                                 f"summit at {_hm(_ride['stop'])}" if _story else f"none, {_ride['why']}"))
+    _in_film = []
+    if _day:
+        print("  Events of the day, the most important first:")
+    for e in _day:
+        shows = {*e["shown_by"], *(p["path"] for p in e["photos"])}
+        plays = [x for x in edit if x["story"] and e.get("climb") or (x.get("path") if x.get("type") == "photo" else x["scene"]) in shows]
+        why = "" if plays else "story" if e.get("climb") else _missed.get(e["id"], "plan")
+        _in_film.append({"id": e["id"], "why": why, "shows": sorted(shows | {x["scene"] for x in plays if "clip_path" in x})})
+        print(f"    {day_events.label(e)}: " + (", ".join(f"{x['music_start']:.0f}s" for x in plays)
+                                               or f"not in the film, {day_events.WHY[why]}"))
     if _photo_paths:
         print(f"  Photos: {_cams.get('photo', 0)} of {len(_photo_paths)} placed: " + ", ".join(
             f"{e['music_start']:.0f}s" for e in edit if e.get("type") == "photo"), flush=True)
@@ -1570,7 +1617,8 @@ def assemble(
              "music_ss": round(music_ss, 3),
              "chronology": _chronology,
              "last_shot": {"music": str(music_path), "end": round(_last_shot, 3)},
-             **({"low_pool": _low_pool} if _low_pool else {})}, indent=2))
+             **({"low_pool": _low_pool} if _low_pool else {}),
+             **({"events": _in_film} if _day else {})}, indent=2))
         print(f"Dry-run complete → {len(seq)} slots → {out_json}")
         return out_json
 

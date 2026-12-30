@@ -484,6 +484,14 @@ def best_window(clip: dict, dur: float, worst_share: float, by: str = "q") -> tu
 
 # ── Places ────────────────────────────────────────────────────────────────────
 
+def window_with(clip: dict, dur: float, worst_share: float, moment: float) -> tuple[float, float]:
+    """best_window() of those that have a moment of the clip well inside."""
+    last = max(0.0, clip["duration"] - dur)
+    lo, hi = (min(max(moment - part * dur, 0.0), last) for part in (0.8, 0.2))
+    return max((window_value(clip["q_t"], clip["q"], ss, dur, worst_share), float(ss))
+               for ss in np.linspace(lo, hi, 9))
+
+
 def set_views(shots: list[dict], phone: set[str]) -> None:
     """Set shot["view"]: what tells a shot from the others of its eye(), i.e. its
     embedding ("look") without what they all have in common; None without one.

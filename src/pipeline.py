@@ -2485,10 +2485,40 @@ async def run(params: dict, work_dir: Path,
         if _fr_proc.returncode != 0:
             yield (f"  ! Frame scoring failed (exit {_fr_proc.returncode}) — "
                    f"Build Timeline will use one score per clip")
+
+        # Last, because it needs the whole card and every clip
+        _end_events: list[str] = []
+        if clip_first and cp.getboolean("events", "enabled", fallback=True):
+            import day_events
+            yield ""
+            _ev_proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(SCRIPT_DIR / "events_scan.py"), str(work_dir),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                cwd=str(work_dir), start_new_session=True,
+                env={**_safe_env, "PHOTOS": json.dumps([str(p) for p in _photo_paths])})
+            async for raw in _stream(_ev_proc):
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    yield line
+                if line.startswith(day_events.FAILED):
+                    _end_events = [line]
+            if _ev_proc.returncode and not _end_events:
+                _end_events = [f"{day_events.FAILED} there is no new list, the step ended with an error "
+                               f"(exit {_ev_proc.returncode}), see above"]
+            _cut_proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(SCRIPT_DIR / "clip_scan.py"),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                cwd=str(work_dir), start_new_session=True, env={**scan_env, "CLIP_SCAN_PHASE": "events"})
+            async for raw in _stream(_cut_proc):
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    yield f"  {line}"
+            if _cut_proc.returncode:
+                _end_events.append(f"{day_events.FAILED} clips for them could not be cut (exit {_cut_proc.returncode}), see above")
         yield ""
         yield (f"{'! Analysis complete, but not for the 360 camera' if _end360 else '✓ Analysis complete'}"
                f" — {len(scene_files)} scenes, threshold {threshold}")
-        for line in _end360:
+        for line in [*_end360, *_end_events]:
             yield line
         return
 
