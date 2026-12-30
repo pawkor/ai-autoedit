@@ -1237,6 +1237,19 @@ async def run(params: dict, work_dir: Path,
             there = {p.stem for p in _clip_files}
             return sum(n not in there for n in names)
 
+        def _chosen_with_floor() -> int:
+            """Recordings whose clips were chosen when a score below 0 kept a moment out."""
+            n = 0
+            for _stem in _src_stems & _peaks_stems & _raw_stems:
+                try:
+                    _saved, _raw = (json.loads((auto_dir / d / f"{_stem}.json").read_text())
+                                    for d in ("selected_peaks", "frame_raw_scores"))
+                    n += "floor" not in _saved and min(_raw["scores"], default=0.0) < 0
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            return n
+
+        _missing = _floored = 0
         _scanned_before = _scanned_cameras(
             _h_model_prev, _scan_backbone,
             [d.name for d in work_dir.iterdir() if d.is_dir() and d != auto_dir]) if _h_model_prev else None
@@ -1305,8 +1318,8 @@ async def run(params: dict, work_dir: Path,
               # Newly added recordings must trigger a scan — without the
               # coverage check they stayed unscanned forever (audit #6).
               and _raw_cover):
-            _missing = _clips_missing()
-            _scan_phase = "repair" if _missing else None   # None: fully cached
+            _missing, _floored = _clips_missing(), _chosen_with_floor()
+            _scan_phase = "repair" if _missing or _floored else None   # None: fully cached
         else:
             _scan_phase = "all"  # fallback
 
@@ -1345,7 +1358,9 @@ async def run(params: dict, work_dir: Path,
                 "reselect":  "re-select peaks (min_gap changed)",
                 "reextract": "re-extract clips (clip_dur changed)",
                 "cameras":   "recordings of new cameras",
-                "repair":    f"cutting {_missing if _scan_phase == 'repair' else 0} missing clip(s) again",
+                "repair":    ", ".join(filter(None, [
+                    _missing and f"cutting {_missing} missing clip(s) again",
+                    _floored and f"adding moments the old score floor left out of {_floored} recording(s)"])),
             }[_scan_phase]
             yield "[2/6] CLIP-first {} (interval={}s, clip={}s, gap={}s)...".format(
                 _phase_label,

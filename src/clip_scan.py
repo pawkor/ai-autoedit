@@ -30,7 +30,8 @@ Environment variables:
   CLIP_SCAN_CLIP_DUR_SEC   extracted clip duration in seconds (default 8)
   CLIP_SCAN_MIN_GAP_SEC    minimum seconds between clips (default 30)
   CLIP_SCAN_SMOOTH         rolling-average window in frames (default 3)
-  CLIP_SCAN_THRESHOLD      minimum score to consider as a peak (default 0.0)
+  CLIP_SCAN_THRESHOLD      minimum score of a peak (default: none, a moment only has to
+                           be better than those around it)
   CLIP_SCAN_PHASE          all | reselect | reextract | gravel | frames | taste (default: all)
                            frames: only score several frames of every clip in
                            autocut/ → frame_scores.json (cached per clip)
@@ -94,7 +95,8 @@ INTERVAL_SEC  = float(_e("CLIP_SCAN_INTERVAL_SEC", "3"))
 CLIP_DUR_SEC  = float(_e("CLIP_SCAN_CLIP_DUR_SEC",  "8"))
 MIN_GAP_SEC   = float(_e("CLIP_SCAN_MIN_GAP_SEC",  "30"))
 SMOOTH_WIN    = int(_e("CLIP_SCAN_SMOOTH", "3"))
-SCORE_FLOOR   = float(_e("CLIP_SCAN_THRESHOLD", "0.0"))
+SCORE_FLOOR   = float(_e("CLIP_SCAN_THRESHOLD") or "-inf")
+_OLD_FLOOR    = 0.0      # until 2026-12-30, for peaks saved without "floor"
 NEG_WEIGHT    = _cfg.getfloat("clip_scoring", "neg_weight", fallback=0.5)
 CLIP_SCAN_PHASE  = _e("CLIP_SCAN_PHASE", "all")   # all | reselect | reextract | gravel | frames | taste
 GPS_PEAK_WEIGHT  = float(_cfg.get("scene_selection", "gps_weight",               fallback="0.0") or "0.0")
@@ -396,6 +398,31 @@ def _pick_peaks(stem: str, raw_scores: list[float], timestamps: list[float],
         peaks = [max(range(len(ranking)), key=ranking.__getitem__)]
         print(f"    No peaks above floor — fallback to best frame (score={smoothed[peaks[0]]:.3f})")
     return smoothed, ranking, peaks
+
+
+def _save_peaks(stem: str, peaks: list[dict]) -> None:
+    _peaks_dir.mkdir(parents=True, exist_ok=True)
+    (_peaks_dir / f"{stem}.json").write_text(_json.dumps({
+        "min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC, "interval": INTERVAL_SEC,
+        "floor": SCORE_FLOOR, "peaks": peaks}))
+
+
+def _add_left_out(stem: str, saved: dict, raw: dict, file_dur: float) -> int:
+    """Add the peaks that a higher floor once kept out of a saved choice, under new
+    numbers: the clips chosen then stay as they are. Returns how many."""
+    floor, saved["floor"] = saved.get("floor", _OLD_FLOOR), SCORE_FLOOR
+    if floor <= SCORE_FLOOR or not raw.get("scores") or min(raw["scores"]) >= floor:
+        return 0
+    smoothed, _, found = _pick_peaks(stem, raw["scores"], raw["timestamps"],
+                                     max(1, int(MIN_GAP_SEC / INTERVAL_SEC)))
+    old = [p["ts"] for p in saved["peaks"]]
+    new = [i for i in found if smoothed[i] < floor
+           and all(abs(raw["timestamps"][i] - ts) >= MIN_GAP_SEC for ts in old)]
+    last = max((int(p["clip_name"].rsplit("-", 1)[1]) for p in saved["peaks"]), default=0)
+    saved["peaks"] += [{"ts": raw["timestamps"][i], "score": smoothed[i], "clip_name": f"{stem}-clip-{n:03d}",
+                        "clip_start": _clip_window_start(raw["timestamps"][i], file_dur)}
+                       for n, i in enumerate(new, last + 1)]
+    return len(new)
 
 
 def _clip_window_start(ts: float, file_dur: float) -> float:
@@ -1033,9 +1060,7 @@ if CLIP_SCAN_PHASE == "reselect":
         timestamps = raw_data["timestamps"]
         if not raw_scores:
             # Short/empty file — keep coverage complete with empty peaks.
-            (_peaks_dir / f"{sf.stem}.json").write_text(
-                _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
-                             "interval": INTERVAL_SEC, "peaks": []}))
+            _save_peaks(sf.stem, [])
             continue
         cam = next((c for c in CAMERAS if f"/{c}/" in str(sf)), CAMERAS[0] if CAMERAS else "")
         is_main = (cam == AUDIO_CAM or not CAMERAS)
@@ -1060,9 +1085,7 @@ if CLIP_SCAN_PHASE == "reselect":
             _peaks_list.append({"ts": peak_ts, "score": smoothed[peak_i],
                                 "clip_name": scene_name, "clip_start": clip_start})
         _peaks_dir.mkdir(parents=True, exist_ok=True)
-        (_peaks_dir / f"{sf.stem}.json").write_text(
-            _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
-                         "interval": INTERVAL_SEC, "peaks": _peaks_list}))
+        _save_peaks(sf.stem, _peaks_list)
         print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: {len(peak_idxs)} peaks")
 
 
@@ -1085,6 +1108,12 @@ if CLIP_SCAN_PHASE == "all":
                 _cp = _json.loads(_cached_peaks_path.read_text())
                 if (_cp.get("min_gap") == MIN_GAP_SEC and _cp.get("clip_dur") == CLIP_DUR_SEC
                         and _cp.get("interval") == INTERVAL_SEC):
+                    _raw_there = _raw_scores_dir / f"{sf.stem}.json"
+                    _added = _add_left_out(sf.stem, _cp, _json.loads(_raw_there.read_text()) if _raw_there.exists() else {},
+                                           _probe_duration(sf))
+                    _cached_peaks_path.write_text(_json.dumps(_cp))
+                    if _added:
+                        print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: {_added} more moment(s), the old score floor had left them out")
                     _pk = _cp.get("peaks", [])
                     # ALL clips + ALL thumbnails, not "any" — a single
                     # survivor was blessing an incomplete set and later
@@ -1109,7 +1138,7 @@ if CLIP_SCAN_PHASE == "all":
                     elif _pk:
                         # Peaks cached but clips/frames missing — cut only those, without GPU
                         _gone = [_p for _p in _pk if not (autocut_dir / f"{_p['clip_name']}.mp4").exists()]
-                        print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: cutting {len(_gone)} of {len(_pk)} clips again")
+                        print(f"  [{sf_idx}/{len(source_files)}] {sf.name}: cutting {len(_gone)} of {len(_pk)} clips")
                         _n_failed = 0
                         _file_dur = _probe_duration(sf)
                         for _p in _pk:
@@ -1167,9 +1196,7 @@ if CLIP_SCAN_PHASE == "all":
                                               "is_main": is_main, "offset_sec": _clip_start})
                         _peaks_list.append({"ts": _peak_ts, "score": _smoothed[_pi],
                                             "clip_name": _sname, "clip_start": _clip_start})
-                    (_peaks_dir / f"{sf.stem}.json").write_text(
-                        _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
-                                     "interval": INTERVAL_SEC, "peaks": _peaks_list}))
+                    _save_peaks(sf.stem, _peaks_list)
                     print(f"    → {len(_peak_idxs)} peaks (no GPU)")
                     continue
             except Exception:
@@ -1185,9 +1212,7 @@ if CLIP_SCAN_PHASE == "all":
                 _json.dumps({"interval": INTERVAL_SEC, "prompts": PROMPTS_HASH,
                              "timestamps": [], "scores": []}))
             _peaks_dir.mkdir(parents=True, exist_ok=True)
-            (_peaks_dir / f"{sf.stem}.json").write_text(
-                _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
-                             "interval": INTERVAL_SEC, "peaks": []}))
+            _save_peaks(sf.stem, [])
             continue
 
         n_frames_expected = max(1, int(dur / INTERVAL_SEC))
@@ -1252,10 +1277,7 @@ if CLIP_SCAN_PHASE == "all":
                                     "clip_name": scene_name, "clip_start": clip_start})
 
             # Save selected peaks for future reextract
-            (_peaks_dir / f"{sf.stem}.json").write_text(
-                _json.dumps({"min_gap": MIN_GAP_SEC, "clip_dur": CLIP_DUR_SEC,
-                             "interval": INTERVAL_SEC, "peaks": _peaks_list})
-            )
+            _save_peaks(sf.stem, _peaks_list)
 
 
 # ── Re-score peak frames for accurate pos/neg columns ─────────────────────────
