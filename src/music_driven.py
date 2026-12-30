@@ -37,6 +37,7 @@ import numpy as np
 import edit_plan
 import frame_store
 import gravel
+import insta360_scan
 import taste_model
 
 _WORKERS = min(os.cpu_count() or 4, 12)
@@ -980,11 +981,11 @@ def assemble(
     _weights = {k: _cpfloat(k, v) for k, v in edit_plan.WEIGHTS.items()}
     _min_shot = _cpfloat("min_shot_sec", 3.0)
     _BRIGHTNESS_BAN = _cpfloat("brightness_ban", 25.0)
-    _min_clip = _cpfloat("min_clip_score", 0.0)
+    _min_clip = _cpfloat("min_clip_score", float("-inf"))
 
-    # Clips that may play: bans, darkness and negative scores are decided here.
+    # Clips that may play: bans, darkness and the score floor set by hand are decided here.
     clips: list[dict] = []
-    _dark_excluded = _neg_excluded = 0
+    _dark_excluded = _low_excluded = 0
     _why: dict[str, str] = {s: "no usable entry in the scores CSV" for s in _manual_included - _manual_banned}
     _mcache = load_motion_cache(auto_dir / "motion_cache.json")
     _fcache: dict = {}
@@ -1012,8 +1013,8 @@ def assemble(
                     _dark_excluded += 1
                     continue
                 # The prompts describe riding: their score says nothing about a phone clip.
-                if _cam not in _phones and score < max(0.0, _min_clip):
-                    _neg_excluded += 1
+                if _cam not in _phones and score < _min_clip:
+                    _low_excluded += 1
                     continue
             path = autocut_dir / f"{scene}.mp4"
             if not path.exists():
@@ -1038,8 +1039,8 @@ def assemble(
                 "time": _rng[0] if _rng else None, "end": _rng[0] + dur if _rng else None})
     if _dark_excluded:
         print(f"  Brightness filter: excluded {_dark_excluded} dark scenes (< {_BRIGHTNESS_BAN})")
-    if _neg_excluded:
-        print(f"  Score filter: excluded {_neg_excluded} scene(s) below {max(0.0, _min_clip)}")
+    if _low_excluded:
+        print(f"  Score filter: excluded {_low_excluded} scene(s) below min_clip_score = {_min_clip:g}")
     for _scene in sorted(_manual_included - {c["scene"] for c in clips}):
         if _scene in _why:
             print(f"  ! Include skipped: {_scene} — {_why[_scene]}")
@@ -1137,12 +1138,23 @@ def assemble(
     if _film_sec < _min_shot:
         raise RuntimeError(f"The track is too short for a film ({_film_sec:.1f}s left for shots)")
 
+    _rough = lambda c: edit_plan.best_window(c, _min_shot, _weights["worst_frame_share"])[0]
+    clips.sort(key=lambda c: (c["scene"] not in _manual_included, -_rough(c), c["scene"]))
+    _needed = int(_film_sec / (_min_shot + 1) * 1.5) + 5       # never leave fewer clips than the film takes
+
+    # What is far worse than the rest of the day
+    _weak = [c for c in edit_plan.weakest([c for c in clips if c["camera"] not in _phones], _rough)
+             if c["scene"] not in _manual_included]
+    _weak = sorted(_weak, key=_rough)[:max(0, len(clips) - _needed)]
+    if _weak:
+        _n = Counter(" ".join(filter(None, edit_plan.eye(c))) for c in _weak)
+        clips = [c for c in clips if not any(c is x for x in _weak)]
+        print("  Weakest left out, far below the rest of their camera: " + ", ".join(f"{k} {v}" for k, v in sorted(_n.items())))
+
     # Peaks of one source often show the same stretch of road: keep the best of
     # each group of near-duplicates (cosine similarity within a source).
     # dedup_similarity: numeric = explicit; "auto"/empty = derive per pool, because
     # cosine ranges differ per embedding model; 0 = off.
-    _rough = lambda c: edit_plan.best_window(c, _min_shot, _weights["worst_frame_share"])[0]
-    clips.sort(key=lambda c: (c["scene"] not in _manual_included, -_rough(c), c["scene"]))
     try:
         _npz = np.load(str(auto_dir / "scene_embeddings.npz"))
         _emb_map = dict(zip(_npz["names"].tolist(), _npz["embeddings"]))
@@ -1180,8 +1192,7 @@ def assemble(
             if c["emb"] is not None:
                 seen.append(c["emb"])
             _kept.append(c)
-        # Never below what the film needs
-        _short = max(0, int(_film_sec / (_min_shot + 1) * 1.5) + 5 - len(_kept))
+        _short = max(0, _needed - len(_kept))
         clips = _kept + _twins[:_short]
         if len(_twins) > _short:
             print(f"  Dedup: {len(_twins) - _short} near-duplicate clip(s) removed "
@@ -1432,6 +1443,8 @@ def assemble(
         _gaps = [b - a for a, b in zip(_file_starts, _file_starts[1:]) if b - a > 1.0]
         _adjacent_gap = float(np.clip(np.median(_gaps) * 1.2, 120, 900)) if len(_gaps) >= 3 else 180.0
     _departures: list[dict] = []
+    # The 360 scan makes its clips in this proportion, the film shows them in it too
+    _views = insta360_scan.settings(_cp)["clips"] if any(c.get("way_360") for c in pool) else None
     _same = edit_plan.same_place(pool, _phones)
     _told = [s["fixed"] for s in _story]
     _same[_told] = _same[:, _told] = False      # the story stays in one place on purpose
@@ -1441,7 +1454,7 @@ def assemble(
         same_moment_sec=_cpfloat("temporal_exclusion_sec", 15), neighbour_gap_sec=_adjacent_gap,
         gps_weight=_gps_weight, n_open=len(_first), n_close=len(_story),
         same=_same, uniform=_uniform,
-        chronology=_chronology, departures=_departures)
+        chronology=_chronology, departures=_departures, views=_views)
 
     _t_known = [c["time"] for c in clips if c["time"] is not None]
     _t_lo, _t_span = (min(_t_known), max(_t_known) - min(_t_known)) if _t_known else (0, 0)
@@ -1497,7 +1510,7 @@ def assemble(
     if _b and _b != CAMERA_360:
         print(f"  Second camera: {_cams.get(_b, 0)} shots from {_b}, {_cams.get(CAMERA_360, 0)} from {CAMERA_360}")
     if _ways := ways_of_360(edit):
-        print(f"  360 shots: {_ways}")
+        print(f"  360 shots: {_ways}" + (" (aim: " + ", ".join(f"{k} {v}" for k, v in _views.items() if v) + ")" if _views else ""))
     if _pattern:
         print(f"  Pattern '{_cam_pattern}': " + (f"{len(_departures)} departure(s)" if _departures else "kept in every shot"))
         for d in _departures:

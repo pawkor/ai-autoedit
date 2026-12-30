@@ -46,6 +46,8 @@ _BACKGROUND = 0.45                # its shots have to differ more than this in w
 _PATTERN_COST = 18.0              # a shot of another camera than the pattern asks for: only one
                                   # place too often (_PLACE_COST) or one moment twice is worse
 _PATTERN_BACKGROUND = 2.0         # a background seen before, when the pattern sets the cameras
+_VIEW_SPAN = 8                    # so many 360 shots in a row have their views in the proportion asked for
+_VIEW_COST = 0.5                  # a shot of a view there is too much of, about twice this
 _TWIN = 0.92                      # photos this alike show the same, where views are not known
 _ROUNDS = 3000                    # about 10 s for 60 shots and 700 clips
 
@@ -53,6 +55,12 @@ _ROUNDS = 3000                    # about 10 s for 60 shots and 700 clips
 def role(shot: dict) -> str | None:
     """The camera a shot counts as in the film (cameras.film_roles); None = photo."""
     return shot.get("role") or shot["camera"]
+
+
+def eye(shot: dict) -> tuple:
+    """What a shot is compared with: the others of its camera, for 360 clips those that
+    look the same way. The rider in every rear view would decide otherwise."""
+    return shot["camera"], shot.get("way_360") or ""
 
 
 # ── Shot lengths ──────────────────────────────────────────────────────────────
@@ -371,18 +379,18 @@ def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str], aes
     """
     Set clip["q_t"], clip["q"]: times and 0-1 quality of the scored frames, and
     clip["aes_t"]: their aesthetics on the one scale all cameras share.
-    CLIP and aesthetics are scaled per camera; clips without frame scores use
+    CLIP and aesthetics are scaled per eye(); clips without frame scores use
     the single old score and are scaled among themselves. The prompts describe
     riding, so clips of phone cameras go by aesthetics alone.
     liked: {scene: value of each frame} from the taste model, mixed in by
-    taste_share on one scale for all cameras; also sets clip["open_t"], what
-    choose_opening() goes by then.
+    taste_share on one scale for all cameras, only the views of the 360 camera have
+    their own; also sets clip["open_t"], what choose_opening() goes by then.
     Returns the number of clips without frame scores.
     """
     groups: dict[tuple, list[dict]] = {}
     for c in clips:
-        groups.setdefault((c["camera"], c["scene"] in frames), []).append(c)
-    for (cam, scored), group in groups.items():
+        groups.setdefault((eye(c), c["scene"] in frames), []).append(c)
+    for ((cam, way), scored), group in groups.items():
         rows = [frames[c["scene"]] if scored else
                 {"t": [c["duration"] / 2], "clip": [c["score"]],
                  "aes": [c.get("aesthetic", np.nan)], "sharp": [np.nan]} for c in group]
@@ -392,8 +400,9 @@ def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str], aes
         share = 1.0 if cam in phone else aesthetic_share
         q = np.where(np.isfinite(aes), (1 - share) * clip + share * np.nan_to_num(aes), clip)
         if liked:
-            q = np.concatenate([(1 - taste_share) * part + taste_share * liked.get(c["scene"], part)
-                                for c, part in zip(group, np.split(q, np.cumsum([len(r["t"]) for r in rows])[:-1]))])
+            taste = np.concatenate([liked.get(c["scene"], np.full(len(r["t"]), np.nan)) for c, r in zip(group, rows)])
+            taste = _scale(taste) if way else taste
+            q = np.where(np.isfinite(taste), (1 - taste_share) * q + taste_share * np.nan_to_num(taste), q)
         if np.isfinite(sharp).any():
             blur = np.clip(1 - sharp / (0.5 * np.nanmedian(sharp) + 1e-9), 0, 1)
             q = q - 0.3 * np.nan_to_num(blur)
@@ -403,6 +412,36 @@ def rate_frames(clips: list[dict], frames: dict[str, dict], phone: set[str], aes
             c["aes_t"] = np.asarray(r["aes"], float)
             at += len(r["t"])
     return sum(len(g) for (_, scored), g in groups.items() if not scored)
+
+
+def weakest(clips: list[dict], value) -> list[dict]:
+    """Clips far below the rest of the same eye(): under the lower quartile by more than
+    1.5 times the distance between the quartiles, so never as many as a quarter."""
+    groups: dict[tuple, list[dict]] = {}
+    for c in clips:
+        groups.setdefault(eye(c), []).append(c)
+    out = []
+    for group in groups.values():
+        v = np.array([value(c) for c in group])
+        low, high = np.percentile(v, [25, 75])
+        out += [c for c, x in zip(group, v) if x < low - 1.5 * (high - low)]
+    return out
+
+
+def view_shares(wanted: dict[str, int], there: Counter, shots: int) -> dict[str, float]:
+    """{view: part of the 360 shots}, in the proportion wanted; what a view has too few
+    clips for goes to the others."""
+    left = {v: n for v, n in wanted.items() if n and there[v]}
+    shots = min(shots, sum(there[v] for v in left))
+    shares: dict[str, float] = {}
+    while left:
+        rest = 1 - sum(shares.values())
+        short = [v for v in left if there[v] < rest * left[v] / sum(left.values()) * shots - 1e-9]
+        if not short:
+            return shares | {v: rest * n / sum(left.values()) for v, n in left.items()}
+        shares |= {v: there[v] / shots for v in short}
+        left = {v: n for v, n in left.items() if v not in short}
+    return shares
 
 
 def rate_opening(clips: list[dict], photos: list[dict], liked: dict[str, np.ndarray], taste_share: float) -> None:
@@ -446,15 +485,15 @@ def best_window(clip: dict, dur: float, worst_share: float, by: str = "q") -> tu
 # ── Places ────────────────────────────────────────────────────────────────────
 
 def set_views(shots: list[dict], phone: set[str]) -> None:
-    """Set shot["view"]: what tells a shot from the others of its camera, i.e. its
+    """Set shot["view"]: what tells a shot from the others of its eye(), i.e. its
     embedding ("look") without what they all have in common; None without one.
     Photos and phone clips count as one camera: there are few of them."""
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple | str, list[dict]] = {}
     for s in shots:
         s["view"] = None
         if s.get("look") is not None:
             cam = s["camera"]
-            groups.setdefault("" if cam is None or cam in phone else cam, []).append(s)
+            groups.setdefault("" if cam is None or cam in phone else eye(s), []).append(s)
     for group in groups.values():
         if len(group) < 8:
             continue
@@ -688,7 +727,8 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
               neighbour_gap_sec: float = 180.0, gps_weight: float = 0.0,
               rounds: int | None = None, seed: int = 0, n_open: int = 0, n_close: int = 0,
               same: np.ndarray | None = None, uniform: set[str] = frozenset(),
-              chronology: bool = True, departures: list[dict] | None = None) -> list[int]:
+              chronology: bool = True, departures: list[dict] | None = None,
+              views: dict[str, int] | None = None) -> list[int]:
     """
     Choose a clip for every slot, looking at the whole film at once.
     slots: in film order; {"start", "duration", "energy", "level"}, plus "fixed" =
@@ -706,6 +746,8 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
     where the one asked for has nothing usable around that hour (without chronology:
     in the whole day); departures gets {"slot", "want", "why"} of each such shot.
     chronology: False = the hour of recording has no say in the order.
+    views: proportion of the views (clip["way_360"]) among the 360 shots, all through the
+    film. An aim: places, moments, the pattern and a clearly better shot come first.
     Returns clip indices, one per slot. Needs at least as many usable clips as
     free slots. Same input, same result.
     """
@@ -808,6 +850,26 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         np.fill_diagonal(always, 0.0)
     limit_run = not cam_pattern and len({cam[k] for k in range(m) if cam[k] >= 0 and not clips[k].get("reserved")}) > 1
 
+    ways = [v for v, k in (views or {}).items() if k]
+    way = np.array([ways.index(c.get("way_360")) if c.get("way_360") in ways else -1 for c in clips])
+    playable = Counter(c["way_360"] for k, c in enumerate(clips) if way[k] >= 0 and (
+        (usable[k] and moving[k]) or k in fixed.values()))
+    eyes = set(roles[way >= 0])
+    turns = sum(x in eyes for x in asked.values()) if cam_pattern else n
+    share = view_shares(views or {}, playable, turns)
+    share = np.array([share.get(v, 0.0) for v in ways])
+    by_view = np.count_nonzero(share) > 1
+
+    def unevenly(rows: np.ndarray) -> np.ndarray:
+        """Cost of the views of each row of 360 shots not being in proportion, over every
+        _VIEW_SPAN of them in a row (the first ones follow the last)."""
+        size = min(_VIEW_SPAN, rows.shape[1])
+        if not size:
+            return np.zeros(len(rows))
+        hot = rows[:, :, None] == np.arange(len(ways))
+        run = np.cumsum(np.concatenate([np.zeros_like(hot[:, :1]), hot, hot[:, :size - 1]], 1), 1)
+        return _VIEW_COST / size * np.abs(run[:, size:] - run[:, :-size] - size * share).sum((1, 2))
+
     seq = np.full(n, -1)
     for i, k in fixed.items():
         seq[i] = k
@@ -826,6 +888,12 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         for own in dull:
             if own[used].sum() >= most_dull:
                 v -= _PLACE_COST * own
+        if by_view:
+            shown_ways = np.where(seq >= 0, way[seq], -1)
+            before, later = (x[x >= 0] for x in (shown_ways[:i], shown_ways[i + 1:]))
+            tried = np.arange(len(ways))[:, None]
+            v -= np.append(unevenly(np.hstack([np.tile(before, (len(ways), 1)), tried, np.tile(later, (len(ways), 1))])),
+                           unevenly(np.hstack([before, later])[None]))[way]
         rest = ~opening & (seq >= 0)
         v -= (order_last if finale[i] else order)[seq[rest & (np.arange(n) < i)]].sum(0)
         after = rest & (np.arange(n) > i)
@@ -856,6 +924,8 @@ def plan_film(slots: list[dict], clips: list[dict], w: dict, included: set[str] 
         s -= _PLACE_COST * (np.maximum(shown.sum(1) - (PLACE_SHOTS - 1), 0).sum()
                             + (shown * close).sum() / 2
                             + sum(max(0, own[seq].sum() - most_dull) for own in dull))
+        if by_view:
+            s -= unevenly(way[seq][way[seq] >= 0][None])[0]
         body, last = seq[~opening & ~finale], seq[finale & ~opening]
         s -= np.triu(order[np.ix_(body, body)], 1).sum() + order_last[np.ix_(body, last)].sum()
         s -= np.triu(order_last[np.ix_(last, last)], 1).sum()
