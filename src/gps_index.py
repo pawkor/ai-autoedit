@@ -461,6 +461,9 @@ def position_at(index: dict[str, dict]):
 # ── Corrected recording times ─────────────────────────────────────────────────
 
 _SAME_START_S = 20.0     # cameras started together agree within this
+_SAME_HOUR_S = 60.0      # the same when the clock is off by whole hours, a time zone: a
+                         # chance match is unlikely then, so one after another will do
+_ZONES_H = 14            # and no more hours than time zones are apart
 _CHAPTER_GAP_S = 30.0    # a recording split by the camera continues within this
 _MIN_STARTS = 3          # started together, at least
 
@@ -482,7 +485,8 @@ def clock_error(starts: list[float], reference: list[float]) -> tuple[float, int
     camera whose time is known: (clock - truth, number of matching recordings).
     None unless the match is unambiguous: at least _MIN_STARTS recordings and 60% of
     those of the camera that was started less often agree on one value, and no
-    other value gets half as many.
+    other value gets half as many. When no value to the second does, whole hours are
+    tried, 0 included.
     """
     diffs = sorted((s - r, i, j) for i, s in enumerate(starts) for j, r in enumerate(reference))
 
@@ -498,15 +502,18 @@ def clock_error(starts: list[float], reference: list[float]) -> tuple[float, int
                 top = pairs[a:b + 1]
         return top
 
+    def clear(n: int, rival: int) -> bool:
+        return n >= _MIN_STARTS and n >= 0.6 * min(len(starts), len(reference)) and 2 * rival < n
+
     top = best(diffs)
-    n = matches(top)
-    if n < _MIN_STARTS or n < 0.6 * min(len(starts), len(reference)):
-        return None
-    err = statistics.median(p[0] for p in top)
-    rival = best([p for p in diffs if abs(p[0] - err) > 2 * _SAME_START_S])
-    if 2 * matches(rival) >= n:
-        return None
-    return err, n
+    if top:
+        err = statistics.median(p[0] for p in top)
+        if clear(matches(top), matches(best([p for p in diffs if abs(p[0] - err) > 2 * _SAME_START_S]))):
+            return err, matches(top)
+    hours = sorted(((matches([p for p in diffs if abs(p[0] - h * 3600) <= _SAME_HOUR_S]), h)
+                    for h in range(-_ZONES_H, _ZONES_H + 1)), reverse=True)
+    (n, h), (rival, _) = hours[:2]
+    return (h * 3600.0, n) if clear(n, rival) else None
 
 
 def recording_times(work_dir: Path, camera_of: dict[str, str] | None = None,
