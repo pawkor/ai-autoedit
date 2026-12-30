@@ -81,6 +81,7 @@ CLIPS = "rear 4, left 2, right 2"
 # 2 = eight fixed directions, 3 = rear, left and right by where the rider is.
 VIEW = 3
 BATCH = 64
+SMALLEST_BATCH = 4       # pictures scored at once when the card is short of memory
 EXTRA_NEG = [
     "close-up of a motorcycle helmet blocking most of the view",
     "back of a motorcyclist filling the frame, scenery obscured",
@@ -252,9 +253,9 @@ def _panoramas(ffmpeg: str, lrv: Path, step: int):
             message = errors.read()[-200:].decode(errors="replace")
         if some:
             if code:
-                log(f"  ! the preview ends early: {message}")
+                raise RuntimeError(f"the preview could not be read to its end: {message}")
             return
-    log(f"  ! scan failed for {lrv.name}: {message}")
+    raise RuntimeError(f"the preview cannot be read: {message}")
 
 
 def _in_order(pool, work, items):
@@ -281,7 +282,7 @@ def _person_finder():
         return None
 
     def find(pictures: list) -> list:
-        found = model(pictures, classes=[0], conf=0.3, imgsz=VIEW_W, verbose=False)
+        found = model(pictures, classes=[0], conf=0.3, imgsz=VIEW_W, verbose=False, device="cpu")
         return [max(r.boxes.xyxyn.tolist(), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), default=None)
                 for r in found]
     return find
@@ -349,6 +350,9 @@ def scan_lrv(lrv: Path, cache: Path, key: dict, interval: float, mount: dict,
                 yield from views
         stand_up()
 
+    # Loaded before the threads start: it changes OpenCV's number of threads, and OpenCV
+    # crashes when that happens while it works
+    _person_finder()
     rows = scorer(items())
     if not rows:
         return None
@@ -441,6 +445,14 @@ def mounts(pairs: list[dict], ahead: list[tuple[float, str]], cache_dir: Path,
     return result
 
 
+def free_card() -> None:
+    """Give the memory PyTorch holds but does not use back to the card."""
+    import gc
+    import torch
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 def make_scorer(pos: list[str], neg: list[str], neg_w: float):
     import torch
     import open_clip
@@ -463,26 +475,42 @@ def make_scorer(pos: list[str], neg: list[str], neg_w: float):
     with _t.no_grad():
         pf = model.encode_text(tok(pos).to(dev)); pf /= pf.norm(dim=-1, keepdim=True)
         nf = model.encode_text(tok(neg).to(dev)); nf /= nf.norm(dim=-1, keepdim=True)
+    del model.text                       # more than half of the model, only the prompts needed it
+    free_card()
 
     def prepared(item):
         view, ts, name = item
         return preprocess(Image.fromarray(view[:, :, ::-1])), ts, name
 
+    def scores_of(imgs) -> list[float]:
+        with _t.no_grad(), _t.amp.autocast(device_type=dev, enabled=(dev == "cuda")):
+            f = model.encode_image(imgs.to(dev)); f /= f.norm(dim=-1, keepdim=True)
+            s = ((f @ pf.T.to(f.dtype)).mean(1)
+                 - (f @ nf.T.to(f.dtype)).mean(1) * neg_w)
+        return s.float().cpu().tolist()
+
     def scorer(items) -> list[list]:
         """items: (BGR picture, ts, view name). [[ts, view name, score]]"""
-        rows = []
+        rows, at_once = [], BATCH
         # The next batch is made ready while this one is on the GPU
         with ThreadPoolExecutor(1) as loader, ThreadPoolExecutor(4) as pool:
             batch = lambda: list(pool.map(prepared, itertools.islice(items, BATCH)))
             coming = loader.submit(batch)
             while chunk := coming.result():
                 coming = loader.submit(batch)
-                imgs = _t.stack([x[0] for x in chunk]).to(dev)
-                with _t.no_grad(), _t.amp.autocast(device_type=dev, enabled=(dev == "cuda")):
-                    f = model.encode_image(imgs); f /= f.norm(dim=-1, keepdim=True)
-                    s = ((f @ pf.T.to(f.dtype)).mean(1)
-                         - (f @ nf.T.to(f.dtype)).mean(1) * neg_w)
-                rows += [[ts, name, sc] for (_, ts, name), sc in zip(chunk, s.float().cpu().tolist())]
+                imgs, scores = _t.stack([x[0] for x in chunk]), []
+                while len(scores) < len(chunk):
+                    part = imgs[len(scores):len(scores) + at_once]
+                    try:
+                        scores += scores_of(part)
+                        continue
+                    except _t.OutOfMemoryError:
+                        if len(part) <= SMALLEST_BATCH:
+                            raise
+                    free_card()          # here, as the error keeps the memory of the failed try
+                    at_once = max(SMALLEST_BATCH, len(part) // 2)
+                    log(f"  ! {NO_MEMORY}: {at_once} pictures are scored at once instead of {len(part)}")
+                rows += [[ts, name, sc] for (_, ts, name), sc in zip(chunk, scores)]
         return rows
 
     return scorer
@@ -1538,12 +1566,16 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     scorer = None
     plans: list[dict] = []
     emptied: list[str] = []
-    for pi, pair in enumerate(pairs):
+    failed: list[str] = []
+    outcome = Outcome(auto_dir, [p["stem"] for p in pairs])
+
+    def plan_of(pi: int, pair: dict) -> dict | None:
+        """What to make of a recording, None when it gets no clips."""
+        nonlocal scorer
         stem = pair["stem"]
-        log(f"[{pi + 1:2d}/{len(pairs)}] {stem}")
         if pair["lrv"] is None:
             log("  ! no LRV preview — skipped (scan needs the LRV)")
-            continue
+            return None
         mount = seats[pi]
         log(f"  ahead is at {mount['forward']:.0f}° of the camera ({mount['origin']})")
         views = {name: v for name, v in mount["views"].items() if a.clips[name]}
@@ -1560,7 +1592,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         fps, dur, ct = probe_fps_dur_ct(ffprobe, pair["vid00"])
         if dur < a.clip_dur:
             log(f"  · too short or damaged ({dur:.1f}s) — skipped")
-            continue
+            return None
 
         # A: scan (lazy model load — cache hits need no GPU)
         cache = i360_dir / "raw" / f"{pair['lrv'].stem}.json"
@@ -1572,7 +1604,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         found = scan_lrv(pair["lrv"], cache, key, a.interval, {**mount, "views": views}, ffmpeg, scorer,
                          probe_fps_dur_ct(ffprobe, pair["lrv"])[0])
         if not found:
-            continue
+            return None
 
         # B: select
         made_of = settings_of(a, {**mount, "views": views})
@@ -1603,27 +1635,35 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
             if forget_recording(auto_dir, stem):
                 log("  its clips from an earlier scan are removed")
                 emptied.append(stem)
-            continue
+            return None
         plan = {"pair": pair, "wins": wins, "fps": fps, "ct": ct, "mount": {**mount, "views": views},
                 "record": record, "chosen": chosen, "made_of": made_of, "refused": refused}
         plan["todo"] = to_make(plan, autocut)
         log(f"  windows: {len(wins)}  " + " ".join(
             f"{w['ts']:.0f}s/{w['view']}{'' if w in plan['todo'] else ' (stays)'}" for w in wins))
-        plans.append(plan)
+        return plan
+
+    for pi, pair in enumerate(pairs):
+        log(f"[{pi + 1:2d}/{len(pairs)}] {pair['stem']}")
+        try:
+            if plan := plan_of(pi, pair):
+                plans.append(plan)
+            else:
+                outcome.set(pair["stem"], "")
+        except Exception as e:
+            failed.append(pair["stem"])
+            outcome.set(pair["stem"], reason_of(e))
+            log(f"  ! failed: {reason_of(e)}")
+        if scorer is not None:
+            free_card()
 
     # Free the SigLIP model BEFORE stitching — it would otherwise hold VRAM
     # while the SDK and NVENC need the same GPU.
     if scorer is not None:
         scorer = None
         _person_finder.cache_clear()
-        try:
-            import gc
-            import torch
-            gc.collect()
-            torch.cuda.empty_cache()
-            log("Scan model released")
-        except Exception:
-            pass
+        free_card()
+        log("Scan model released")
 
     stay = sum(len(p["wins"]) - len(p["todo"]) for p in plans)
     log(f"  {stay} clip(s) stay as they are")
@@ -1637,7 +1677,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     ctx = {"a": a, "ffmpeg": ffmpeg, "sdk": sdk, "auto_dir": auto_dir,
            "autocut": autocut, "i360_dir": i360_dir, "enc_sem": enc_sem,
            "out_w": out_w, "out_h": out_h, "stitcher": Stitcher(a.accel)}
-    rows_of, durations, failed, n_clips = {}, {}, [], 0
+    rows_of, durations, n_clips = {}, {}, 0
 
     def merge(stems: list[str], **how) -> None:
         rows = [row for stem in stems for row in rows_of.get(stem, [])]
@@ -1651,14 +1691,15 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         running = {ex.submit(_process_pair, p, ctx): p for p in plans}
         for i, fut in enumerate(as_completed(running), 1):
             stem = running[fut]["pair"]["stem"]
-            rows, lengths, n_new, complete = fut.result()
+            rows, lengths, n_new, why = fut.result()
             n_clips += n_new
-            if not complete:
-                failed.append(stem)
             if rows:
                 rows_of[stem] = rows
                 durations.update(lengths)
                 merge([stem], motion=False)        # at once: a scan stopped later loses nothing
+            outcome.set(stem, why)
+            if why:
+                failed.append(stem)
             log(f"[{i:2d}/{len(plans)}] recordings ready"
                 + (f", {len(failed)} failed" if failed else ""))
     if failed:
@@ -1676,14 +1717,16 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
 def _process_pair(plan: dict, ctx: dict):
     """Phases C+D for one pair (thread-safe: writes only its own stitch dir,
     record and clip files; shared CSV/manifest merging stays in main).
-    Returns (rows, durations, number of new clips, whether all were made): the rows of
+    Returns (rows, durations, number of new clips, why some are missing or ""): the rows of
     every clip there is, also when making the others failed. Never raises: one worker's
     crash must not abort the others (audit TS#1)."""
     stem = _recording.stem = plan["pair"]["stem"]
-    n_new, complete = 0, False
+    n_new, why = 0, ""
     try:
         n_new, complete = _process_pair_inner(plan, ctx)
+        why = "" if complete else "not all clips could be made"
     except Exception as _e:
+        why = reason_of(_e)
         log(f"! failed: {_e}")
     finally:
         _recording.stem = ""
@@ -1693,7 +1736,56 @@ def _process_pair(plan: dict, ctx: dict):
         if not c.get("out") and (ctx["autocut"] / f"{scene}.mp4").exists():
             rows.append(_row(scene, {**c, "view": c["shown"]}))
             lengths[scene] = c["made"].get("clip length", ctx["a"].clip_dur)
-    return rows, lengths, n_new, complete
+    return rows, lengths, n_new, why
+
+
+# ── how a scan ended ─────────────────────────────────────────────────────────
+
+NOT_DONE = "the scan ended before it was ready"
+
+
+def reason_of(e: Exception) -> str:
+    """An error in a few words."""
+    if type(e).__name__ == "OutOfMemoryError":
+        return NO_MEMORY
+    return (str(e).strip().splitlines() or [""])[0][:200] or type(e).__name__
+
+
+class Outcome:
+    """Why each recording has no new clips, "" when all is well. On disk from the start, so
+    that ending() knows it also when the scan breaks off."""
+
+    def __init__(self, auto_dir: Path, stems: list[str]):
+        self._path, self._why = _outcome_path(auto_dir), dict.fromkeys(stems, NOT_DONE)
+        self._save()
+
+    def _save(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        _rewrite(self._path, json.dumps({"pid": os.getpid(), "recordings": self._why}, indent=1))
+
+    def set(self, stem: str, why: str) -> None:
+        self._why[stem] = why
+        self._save()
+
+
+def _outcome_path(auto_dir: Path) -> Path:
+    return auto_dir / "insta360" / "last_scan.json"
+
+
+def ending(auto_dir: Path, pid: int, code: int) -> list[str]:
+    """What the user has to know after the scan with that process id and exit code: [] when
+    all is well. For whoever started it, as the last lines of the log."""
+    data = _read_json(_outcome_path(auto_dir), {})
+    recordings = data.get("recordings", {}) if data.get("pid") == pid else {}
+    failed = {stem: why for stem, why in recordings.items() if why}
+    if not code and not failed:
+        return []
+    how = f"ended with an error (exit {code}), " if code else ""
+    return [f"! 360 scan: {how}{len(failed)} of {len(recordings)} recording(s) without new clips"
+            if recordings else f"! 360 scan: ended with an error before the first recording (exit {code}), see above",
+            *(f"    {stem}: {why}" for stem, why in failed.items()),
+            "  Run Analyze again to make them: what is ready is cached. "
+            "Earlier clips stay, those of the other cameras can be used."]
 
 
 # ── which clips stay ─────────────────────────────────────────────────────────

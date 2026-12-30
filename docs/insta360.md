@@ -116,10 +116,26 @@ python3 src/insta360_scan.py <work_dir> \
 
 Several recordings are worked on at once (`jobs`). Every line of the log about one of
 them starts with its name, and `[ 5/14] recordings ready` counts the finished ones. A
-recording that fails does not stop the others; the next scan tries it again.
+recording that fails, also while it is scored, does not stop the others, see
+"Recordings that fail".
 
 Re-runs are incremental: scan results are cached and only missing clips are stitched, see
 "Clips that stay and clips that are made again".
+
+## Recordings that fail
+
+An error stays with its recording: the others are scored and stitched. A failed one keeps the
+clips of an earlier scan, with their place in the pool and their bans and stars, and leaves no
+incomplete cache. The next scan tries it again. `insta360/last_scan.json` holds the reason per
+recording, written from the start of the scan, so it is right as well when the scan breaks off.
+
+`ending()` turns it into the last lines of the log, both after Analyze and after a scan started by
+hand: how many recordings have no new clips, which and why, and that Analyze has to run again.
+Analyze itself does not fail, as the clips of the other cameras are ready.
+
+Scoring needs about 5 GB on the card. Of SigLIP2 only the picture part stays there, and the person
+finder runs on the CPU. When memory runs out anyway, the same pictures are scored again in
+smaller batches (64, 32, … `SMALLEST_BATCH` = 4), and only then the recording fails.
 
 ## Stitching on the GPU
 

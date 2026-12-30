@@ -2381,6 +2381,7 @@ async def run(params: dict, work_dir: Path,
     # MediaSDK runs insta360_scan.py as part of analyze, so the 360 clips
     # land in the pool without a separate click ([insta360] auto_scan =
     # false disables; the run is incremental thanks to the module's caches).
+    _end360: list[str] = []
     try:
         _d360 = work_dir / "360"
         if (cp.get("insta360", "auto_scan", fallback="true").lower() != "false"
@@ -2424,9 +2425,11 @@ async def run(params: dict, work_dir: Path,
                             pass
                     raise
                 yield f"[360] scan finished (exit {_p360.returncode})"
+                _end360 = _i360a.ending(auto_dir, _p360.pid, _p360.returncode)
     except asyncio.CancelledError:
         raise
     except Exception as _e360a:
+        _end360 = [f"! 360 scan: could not be run ({_e360a})"]
         yield f"  [warn] insta360 auto-scan failed: {_e360a}"
 
     # Re-merge Insta360 rows: the steps above rebuild the shared CSVs and
@@ -2458,7 +2461,10 @@ async def run(params: dict, work_dir: Path,
             yield (f"  ! Frame scoring failed (exit {_fr_proc.returncode}) — "
                    f"Build Timeline will use one score per clip")
         yield ""
-        yield f"✓ Analysis complete — {len(scene_files)} scenes, threshold {threshold}"
+        yield (f"{'! Analysis complete, but not for the 360 camera' if _end360 else '✓ Analysis complete'}"
+               f" — {len(scene_files)} scenes, threshold {threshold}")
+        for line in _end360:
+            yield line
         return
 
     # ── [6/6] Scene selection ─────────────────────────────────────────────────

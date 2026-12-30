@@ -1405,6 +1405,7 @@ async def insta360_info(work_dir: str):
 async def insta360_scan(job_id: str):
     """Run src/insta360_scan.py for this project in the background,
     streaming its output into the job log (visible in the Log modal)."""
+    from insta360_scan import ending
     from webapp.state import insta360_sdk_path
     job = jobs.get(job_id)
     if not job:
@@ -1448,9 +1449,10 @@ async def insta360_scan(job_id: str):
             await proc.wait()
             if proc.returncode == 0:
                 await transfer_scene_marks(job)
-            _tail = f"— 360 scan finished (exit {proc.returncode}) —"
-            job.log.append(_tail)
-            await job.broadcast({"type": "log", "line": _tail})
+            for line in (f"— 360 scan finished (exit {proc.returncode}) —",
+                         *ending(job.auto_dir(), proc.pid, proc.returncode)):
+                job.log.append(line)
+                await job.broadcast({"type": "log", "line": line})
         except Exception as e:
             job.log.append(f"360 scan error: {e}")
             try:
