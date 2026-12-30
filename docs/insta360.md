@@ -15,7 +15,8 @@ land in the project pool as camera `"360"` — no manual keyframing.
      (e.g. `insta360-sdk/` in the repo — that directory is gitignored).
   3. Run `./scripts/setup_insta360_sdk.sh path/to/MediaSDK-*-linux-amd64.deb`
      — it unpacks the deb without root and prints the config snippet.
-- NVIDIA GPU (the stitcher and the CLIP scan both use it).
+- NVIDIA GPU (the stitcher and the CLIP scan both use it). Stitching on it needs the
+  graphics part of the driver on the Docker host, see "Stitching on the GPU".
 
 ## Configuration
 
@@ -27,7 +28,8 @@ insta360_mediasdk = insta360-sdk/opt-extract/opt/MediaSDK-3.1.5-linux/bin/MediaS
 ```ini
 [insta360]
 clips = rear 4, left 2, right 2
-jobs = 2
+jobs = 3
+accel = auto
 stitch_size = 5760x2880
 clip_size = 2560x1440
 forward_yaw_deg = auto
@@ -37,7 +39,8 @@ auto_scan = true
 | Key | Meaning |
 |-----|---------|
 | `clips` | Clips of a recording by view, see below. A view that is not named or has 0 is not used. |
-| `jobs` | Recordings stitched at once (1-8). |
+| `jobs` | Recordings stitched at once (1-8). Each takes about 1.5 GB on the card, so 3 is right for 8 GB. |
+| `accel` | `auto`: MediaSDK on the GPU when it works, `cpu`: never. |
 | `stitch_size` | Size of the stitched panorama, 2:1. |
 | `clip_size` | Size of the clips cut out of it, 16:9. |
 | `forward_yaw_deg` | Where the road ahead is, `auto` or degrees, see below. |
@@ -73,7 +76,7 @@ run it manually:
 ```
 python3 src/insta360_scan.py <work_dir> \
     [--interval 2] [--clip-dur 6] [--min-gap 30] [--clips "rear 4, left 2, right 2"] \
-    [--jobs 2] [--stitch-size 5760x2880] [--clip-size 2560x1440]
+    [--jobs 3] [--accel auto] [--stitch-size 5760x2880] [--clip-size 2560x1440]
 ```
 
 ## How it works
@@ -117,6 +120,31 @@ recording that fails does not stop the others; the next scan tries it again.
 
 Re-runs are incremental: scan results are cached and only missing clips are stitched, see
 "Clips that stay and clips that are made again".
+
+## Stitching on the GPU
+
+MediaSDK always decodes and computes the optical flow on the card. But it draws the panorama with
+OpenGL, and without NVIDIA's OpenGL driver in the container that is done in software (Mesa) by some
+five CPU cores per recording. This part is what "stitching on the CPU" and `accel = cpu` mean.
+
+- **The driver comes from the Docker host.** The container toolkit copies it into the container at
+  every start, but only what the host has. A host set up for CUDA alone lacks the package
+  `libnvidia-gl`; it must have exactly the version of the other driver packages. The image contains
+  no driver, so after a driver update a restart of the container is enough.
+- `src/nvidia_egl.json` tells libglvnd to use it, for the MediaSDK process only.
+- Vulkan (`-image_processing_accel auto`) is not used: it crashes here, `libMediaSDK.so` hides the
+  Vulkan loader with symbols of its own. With `LD_PRELOAD=libvulkan.so.1` it runs, but the pictures
+  are black with NVIDIA's OpenGL, and with Mesa's it is no faster than the CPU.
+
+The log says `Stitching on the GPU`, or in one line why not. When MediaSDK crashes, returns black
+frames or writes no new frame for 90 s (`STALL_SEC`), it is stopped. Windows that are complete are
+kept, the rest of the recording and all later ones are drawn on the CPU until the end of the scan.
+The next scan tries the GPU again. Which of the two made a clip does not matter to the next scan.
+
+Without memory on the card MediaSDK hangs, or goes on with a worse seam, so nothing of such a run is
+kept. So every start needs 1.8 GB of free memory: recordings start one after the other and wait
+for those already running. For other programs a scan waits 5 minutes in all; if there is still no
+room, the clip is left out and the next scan tries again.
 
 ## Names, clock and role in the film
 

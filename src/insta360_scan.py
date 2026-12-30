@@ -28,9 +28,9 @@ clip. A clip whose settings still hold stays; only the others are stitched.
 
 Usage:
   python3 insta360_scan.py <work_dir> [--interval 2] [--clip-dur 6] [--min-gap 30]
-      [--clips "rear 4, left 2, right 2"] [--jobs 2]
+      [--clips "rear 4, left 2, right 2"] [--jobs 3] [--accel auto]
       [--stitch-size 5760x2880] [--clip-size 2560x1440]
-  The last four default to [insta360] clips, jobs, stitch_size, clip_size.
+  The last five default to [insta360] clips, jobs, accel, stitch_size, clip_size.
 """
 import argparse
 import configparser
@@ -49,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -98,7 +99,6 @@ EXTRA_NEG = [
 ]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-_FORCE_CPU_ACCEL = threading.Event()   # set after the first auto→cpu fallback
 
 # Hub policy (src/hf_policy.py) is applied in main(), NOT at import time:
 # pipeline.py imports this module merely for the ownership manifest, and an
@@ -124,16 +124,19 @@ def load_cfg(work_dir: Path) -> configparser.ConfigParser:
 
 
 def settings(cp: configparser.ConfigParser) -> dict:
-    """[insta360] jobs, stitch_size, clip_size, clips, forward_yaw_deg (None = measured)."""
+    """[insta360] jobs, accel, stitch_size, clip_size, clips, forward_yaw_deg (None = measured)."""
     def size(key: str, default: str, ratio: float) -> str:
         text = cp.get("insta360", key, fallback="").strip().lower() or default
         m = re.fullmatch(r"(\d{3,5})x(\d{3,5})", text)
         if not m or int(m[1]) % 2 or int(m[2]) % 2 or abs(int(m[1]) / int(m[2]) - ratio) > 0.01:
             raise ValueError(f"[insta360] {key} = {text}: expected a size like {default}")
         return text
-    jobs = cp.get("insta360", "jobs", fallback="").strip() or "2"
+    jobs = cp.get("insta360", "jobs", fallback="").strip() or "3"
     if not jobs.isdigit() or not 1 <= int(jobs) <= 8:
         raise ValueError(f"[insta360] jobs = {jobs}: expected a number from 1 to 8")
+    accel = cp.get("insta360", "accel", fallback="").strip().lower() or "auto"
+    if accel not in ("auto", "cpu"):
+        raise ValueError(f"[insta360] accel = {accel}: expected auto or cpu")
     ahead = cp.get("insta360", "forward_yaw_deg", fallback="").strip().lower()
     try:
         forward = None if ahead in ("", "auto") else float(ahead) % 360
@@ -144,7 +147,7 @@ def settings(cp: configparser.ConfigParser) -> dict:
     if (not set(clips) <= set(bike_view.FOV) or not any(map(int, clips.values()))
             or len(clips) != len(re.split(r"[,;]", text.strip(",; ")))):
         raise ValueError(f"[insta360] clips = {text}: expected clips per recording like {CLIPS}")
-    return {"jobs": int(jobs), "forward": forward, "clips": {v: int(clips.get(v, 0)) for v in bike_view.FOV},
+    return {"jobs": int(jobs), "accel": accel, "forward": forward, "clips": {v: int(clips.get(v, 0)) for v in bike_view.FOV},
             "stitch_size": size("stitch_size", STITCH_SIZE, 2),
             "clip_size": size("clip_size", CLIP_SIZE, 16 / 9)}
 
@@ -608,104 +611,187 @@ def refusals(mount: dict, readings, near: dict[str, list], clip_dur: float, pict
 
 # ── phase C: stitch ──────────────────────────────────────────────────────────
 
+# Who draws for MediaSDK, which uses OpenGL for most of its work: libglvnd reads this.
+GL_ON_GPU = str(Path(__file__).with_name("nvidia_egl.json"))
+GL_ON_CPU = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+STALL_SEC = 90       # a frame takes about half a second, the first one 5 s
+SDK_MB = 1800        # of the card's memory for one MediaSDK process, also when the CPU draws
+ROOM_WAIT_SEC = 300
+NO_MEMORY = "the card is out of memory"
+
+
+class Stitcher:
+    """Whether MediaSDK draws on the GPU. Shared by all recordings of a scan: after the first
+    failure all that is left goes to the CPU, and the log says why once."""
+
+    def __init__(self, accel: str = "auto"):
+        self.on_gpu = accel != "cpu"
+        self._lock = threading.Lock()
+
+    def check(self) -> None:
+        """Leave the GPU alone when the container has no OpenGL driver for it."""
+        if not self.on_gpu:
+            return log("Stitching on the CPU ([insta360] accel = cpu)")
+        library = json.loads(Path(GL_ON_GPU).read_text())["ICD"]["library_path"]
+        if subprocess.run([sys.executable, "-c", f"import ctypes; ctypes.CDLL('{library}')"],
+                          capture_output=True).returncode == 0:
+            log("Stitching on the GPU")
+        else:
+            self.give_up("the container has no NVIDIA OpenGL driver (package libnvidia-gl on the "
+                         "Docker host, see docs/insta360.md)")
+
+    def give_up(self, why: str) -> None:
+        with self._lock:
+            if self.on_gpu:
+                self.on_gpu = False
+                log(f"! Stitching on the CPU from here on, the GPU cannot be used: {why}")
+
+
+_starting = threading.Lock()     # held until the process has its memory, so that two never count on the same
+_running: set = set()
+_patience = [ROOM_WAIT_SEC]
+
+
+def wait_for_room() -> bool:
+    """Whether the card has memory for one more MediaSDK; decoding and optical flow always run
+    on it. Waits for our own ones to end, for other programs ROOM_WAIT_SEC in the whole scan."""
+    told = False
+    while True:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True)
+        if r.returncode or int(r.stdout.split()[0]) >= SDK_MB:
+            return True
+        if not _running:
+            if _patience[0] <= 0:
+                return False
+            _patience[0] -= 5
+        if not told:
+            log(f"  waiting for {SDK_MB} MB of free memory on the card")
+            told = True
+        time.sleep(5)
+
+
+def run_sdk(cmd: list[str], out_dir: Path, egl: str) -> str:
+    """Run MediaSDKTest. "" when it ended well, otherwise what went wrong. It can hang for
+    good, e.g. without memory on the card, so it is stopped when no new frame comes."""
+    log_file = out_dir / "sdk.log"           # a file: it can print gigabytes
+    count = lambda: sum(1 for _ in out_dir.glob("*.jpg"))
+    seen, why, sdk = count(), "", None
+    _starting.acquire()
+    starting = True
+    try:
+        if not wait_for_room():
+            return NO_MEMORY
+        with open(log_file, "w") as sink:
+            sdk = subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT,
+                                   env={**os.environ, "__EGL_VENDOR_LIBRARY_FILENAMES": egl})
+        _running.add(sdk)
+        since = time.monotonic()
+        while sdk.poll() is None and not why:
+            if (n := count()) != seen:
+                seen, since = n, time.monotonic()
+                if starting:
+                    starting = False
+                    _starting.release()
+            elif time.monotonic() - since > STALL_SEC:
+                why = f"no new frame for {STALL_SEC} s"
+            try:
+                sdk.wait(1)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if sdk and sdk.poll() is None:
+            sdk.kill()
+            sdk.wait()
+        _running.discard(sdk)
+        if starting:
+            _starting.release()
+    with open(log_file, "rb") as f:
+        text = f.read(10_000_000)
+        f.seek(max(f.tell(), log_file.stat().st_size - 4000))
+        text = (text + f.read()).decode(errors="replace")
+    if not why and sdk.returncode < 0:
+        why = f"MediaSDK crashed (signal {-sdk.returncode})"
+    elif not why and sdk.returncode:
+        why = f"MediaSDK ended with code {sdk.returncode}"
+    # Runtime errors come with exit code 0. "glGetError:" is harmless.
+    errors = [ln.strip() for ln in text.splitlines() if ln.strip().lower().startswith("error:")]
+    if errors:
+        why = f"{why}, {errors[-1]}" if why else errors[-1]
+    if re.search("out.of.memory", text, re.I):
+        why = f"{why}, {NO_MEMORY}" if why else NO_MEMORY
+    if not why and "flowstate: ON" not in text:
+        log("  ! warning: FlowState not confirmed (gyro missing?) — horizon may roll")
+    return why
+
+
+def usable(why: str) -> bool:
+    """Whether the frames of a run that went wrong may be kept. After an error of its own or
+    without memory MediaSDK goes on, with a worse seam."""
+    return "error:" not in why.lower() and NO_MEMORY not in why
+
+
+def all_there(files: list[Path]) -> bool:
+    """Whether every frame of a window is complete and it is not all black, which is what a
+    broken GPU renders while it reports success."""
+    import numpy as np
+    from PIL import Image
+    try:
+        for f in files:
+            with open(f, "rb") as jpg:
+                jpg.seek(-2, os.SEEK_END)
+                if jpg.read() != b"\xff\xd9":
+                    return False
+        return any(np.asarray(Image.open(f).convert("L").reduce(8)).mean() >= 2
+                   for f in (files[0], files[len(files) // 2], files[-1]))
+    except OSError:
+        return False
+
+
 def stitch_windows(sdk: Path, pair: dict, windows: list[dict], fps: float,
-                   clip_dur: float, out_dir: Path,
+                   clip_dur: float, out_dir: Path, stitcher: Stitcher,
                    stitch_size: str = STITCH_SIZE,
-                   stitch_type: str = "optflow") -> dict | None:
-    """One MediaSDKTest run for all windows → jpgs in out_dir.
-    Returns {window_idx: [frame indices]} or None on failure."""
-    frames_per = max(1, round(clip_dur * fps))
-    idx_map: dict[int, list[int]] = {}
-    all_idx: list[int] = []
-    for wi, w in enumerate(windows):
-        first = round(w["ts"] * fps)
-        idxs = list(range(first, first + frames_per))
-        idx_map[wi] = idxs
-        all_idx += idxs
+                   stitch_type: str = "optflow") -> dict[int, list[int]]:
+    """{window index: its frame numbers} of the windows that are ready as jpgs in out_dir. One
+    MediaSDKTest run for all of them; what the GPU does not finish, the CPU does."""
+    n = max(1, round(clip_dur * fps))
+    frames = {wi: list(range(first := round(w["ts"] * fps), first + n)) for wi, w in enumerate(windows)}
     out_dir.mkdir(parents=True, exist_ok=True)
-    # A window takes 75-130 s, more with a larger picture and other recordings beside it
-    w, h = map(int, stitch_size.split("x"))
-    _budget = int(600 + 240 * len(windows) * max(1.0, w * h / (3840 * 1920)))
-    _logf = out_dir / "sdk.log"   # inside the per-invocation dir
-    # Rendering accel: try auto first; broken GPU paths either segfault or
-    # render black frames — the SDK's documented remedy is
-    # -image_processing_accel cpu. Once one file needed the cpu retry, the
-    # rest of the run skips the doomed auto attempt (same environment).
-    _accels = ("cpu",) if _FORCE_CPU_ACCEL.is_set() else ("auto", "cpu")
-    for _accel in _accels:
+    ready: dict[int, list[int]] = {}
+    for egl in (GL_ON_GPU, GL_ON_CPU):
+        if egl == GL_ON_GPU and not stitcher.on_gpu:
+            continue
+        todo = {wi: idxs for wi, idxs in frames.items() if wi not in ready}
         cmd = [str(sdk),
                "-inputs", str(pair["vid00"]), str(pair["vid10"]),
                "-image_sequence_dir", str(out_dir),
                "-image_type", "jpg",
-               "-export_frame_index", "-".join(map(str, all_idx)),
+               "-export_frame_index", "-".join(str(i) for idxs in todo.values() for i in idxs),
                "-stitch_type", stitch_type,
                "-output_size", stitch_size,
                # FlowState only, no DirectionLock. It levels the horizon, but its
                # yaw 0 is a heading of its own, not the camera's: attitude() tells
                # how the camera is turned in it.
                "-enable_flowstate",
-               "-image_processing_accel", _accel,
+               # Only the Vulkan part. "auto" crashes here, and where it does not the
+               # pictures are black or no faster: the time goes to OpenGL and jpgs.
+               "-image_processing_accel", "cpu",
                "-model_root_dir", str(sdk.parent / "models") + "/"]
-        # SDK stdout goes to a FILE, not a pipe buffer: a misbehaving run
-        # can spam progress/errors for minutes and capture_output=True holds
-        # all of it in RAM (this OOM-killed the module at 30 GB once).
-        try:
-            with open(_logf, "w") as _lf:
-                r = subprocess.run(cmd, stdout=_lf, stderr=subprocess.STDOUT,
-                                   text=True, timeout=_budget)
-        except subprocess.TimeoutExpired:
-            log(f"  ! stitch timed out (> {_budget}s)")
-            return None
-        try:
-            with open(_logf, errors="replace") as _lf:
-                _lf.seek(0, os.SEEK_END)
-                _sz = _lf.tell()
-                _lf.seek(max(0, _sz - 4000))
-                out = _lf.read()
-        except OSError:
-            out = ""
-        # Argument errors DO return non-zero; runtime errors print to stdout
-        # and still exit 0 — validate artifacts + feature status instead.
-        produced_files = sorted(out_dir.glob("*.jpg"))
-        produced = len(produced_files)
-        # The SDK's error callback prints lines starting with "error:"; a
-        # plain substring match also caught benign "glGetError:" GL spam.
-        _err_line = any(l.strip().lower().startswith("error:")
-                        for l in out.splitlines())
-        # Headless-GL trap: a broken GPU path renders BLACK frames while
-        # reporting success — sample a few frames and reject an all-black
-        # export so the cpu retry kicks in.
-        _black = False
-        if produced:
-            try:
-                from PIL import Image
-                import numpy as _np
-                _samples = [produced_files[0],
-                            produced_files[produced // 2],
-                            produced_files[-1]]
-                _black = all(
-                    _np.asarray(Image.open(p).convert("L")).mean() < 2.0
-                    for p in _samples)
-            except Exception:
-                _black = False
-        if _black:
-            log(f"  ! stitch produced black frames "
-                f"(accel={_accel}) — broken GPU render path")
-        if (r.returncode == 0 and produced >= len(all_idx) * 0.98
-                and not _err_line and not _black):
-            if _accel == "cpu":
-                log("    (image processing on CPU — no usable GPU render here)")
-                _FORCE_CPU_ACCEL.set()
-            if "flowstate: ON" not in out:
-                log("  ! warning: FlowState not confirmed "
-                    "(gyro missing?) — horizon may roll")
-            return idx_map
-        log(f"  ! stitch incomplete (accel={_accel}, "
-            f"rc={r.returncode}): {produced}/{len(all_idx)} frames; "
-            f"tail: {out[-300:]}")
-        for _p in out_dir.glob("*.jpg"):
-            _p.unlink(missing_ok=True)
-    return None
+        why = run_sdk(cmd, out_dir, egl)
+        if usable(why):
+            ready |= {wi: idxs for wi, idxs in todo.items() if all_there([out_dir / f"{i}.jpg" for i in idxs])}
+        good = {i for idxs in ready.values() for i in idxs}
+        for f in out_dir.glob("*.jpg"):
+            if int(f.stem) not in good:
+                f.unlink()
+        if len(ready) == len(frames):
+            break
+        why = why or "frames are missing or black"
+        if egl == GL_ON_GPU:
+            stitcher.give_up(why)
+        else:
+            log(f"  ! {len(frames) - len(ready)} window(s) not stitched: {why}")
+    return ready
 
 
 # ── phase D2: object-lock tracking ───────────────────────────────────────────
@@ -1374,6 +1460,7 @@ def main() -> int:
                     default=True,
                     help="side views locked to the bike, following nothing")
     ap.add_argument("--jobs", type=int, help="recordings stitched at once")
+    ap.add_argument("--accel", help="auto = MediaSDK on the GPU when it works, cpu = never")
     ap.add_argument("--stitch-size", help="size of the stitched 360 picture, WxH")
     ap.add_argument("--clip-size", help="size of the clips, WxH")
     ap.add_argument("--stitch-type", default="optflow",
@@ -1390,7 +1477,7 @@ def main() -> int:
     cp = load_cfg(work_dir)
     if not cp.has_section("insta360"):
         cp.add_section("insta360")
-    for key in ("jobs", "stitch_size", "clip_size", "clips"):
+    for key in ("jobs", "accel", "stitch_size", "clip_size", "clips"):
         if getattr(a, key) is not None:
             cp.set("insta360", key, str(getattr(a, key)))
     try:
@@ -1525,7 +1612,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         plans.append(plan)
 
     # Free the SigLIP model BEFORE stitching — it would otherwise hold VRAM
-    # while the SDK (Vulkan) and NVENC need the same GPU.
+    # while the SDK and NVENC need the same GPU.
     if scorer is not None:
         scorer = None
         _person_finder.cache_clear()
@@ -1549,7 +1636,7 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
     enc_sem = threading.Semaphore(2)
     ctx = {"a": a, "ffmpeg": ffmpeg, "sdk": sdk, "auto_dir": auto_dir,
            "autocut": autocut, "i360_dir": i360_dir, "enc_sem": enc_sem,
-           "out_w": out_w, "out_h": out_h}
+           "out_w": out_w, "out_h": out_h, "stitcher": Stitcher(a.accel)}
     rows_of, durations, failed, n_clips = {}, {}, [], 0
 
     def merge(stems: list[str], **how) -> None:
@@ -1557,6 +1644,8 @@ def _main_locked(a, work_dir, dir360, out_w, out_h, cp, sdk, ffmpeg, ffprobe,
         merge_outputs(auto_dir, rows, stems, durations, ffmpeg=ffmpeg, **how)
         save_manifest(auto_dir, rows, stems, durations)
 
+    if any(p["todo"] for p in plans):
+        ctx["stitcher"].check()
     log(f"[ 0/{len(plans)}] recordings ready, {a.jobs} at once")
     with ThreadPoolExecutor(max_workers=a.jobs) as ex:
         running = {ex.submit(_process_pair, p, ctx): p for p in plans}
@@ -1772,9 +1861,9 @@ def _process_pair_inner(plan: dict, ctx: dict) -> tuple[int, bool]:
         if stitch_dir.exists():
             shutil.rmtree(stitch_dir)
         log(f"stitching {len(todo)} window(s) via MediaSDK …")
-        idx_map = stitch_windows(sdk, pair, todo, fps, a.clip_dur, stitch_dir,
+        idx_map = stitch_windows(sdk, pair, todo, fps, a.clip_dur, stitch_dir, ctx["stitcher"],
                                  a.stitch_size, a.stitch_type)
-        if idx_map is None:              # nothing on disk was touched
+        if not idx_map:                  # nothing on disk was touched
             shutil.rmtree(stitch_dir, ignore_errors=True)
             return 0, False
 
@@ -1789,6 +1878,8 @@ def _process_pair_inner(plan: dict, ctx: dict) -> tuple[int, bool]:
 
     made = 0
     for wi, w in enumerate(todo):
+        if wi not in idx_map:
+            continue
         n = w["n"]
         scene = clip_name(stem, n)
         clip = autocut / f"{scene}.mp4"

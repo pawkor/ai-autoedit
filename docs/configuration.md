@@ -87,7 +87,8 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 
 | Klucz | Domyślnie | Opis |
 |-------|-----------|------|
-| `jobs` | `2` | Ile nagrań 360 sklejać naraz. |
+| `jobs` | `3` | Ile nagrań 360 sklejać naraz. Każde zajmuje ok. 1,5 GB na karcie, więc 3 to bezpieczna liczba dla 8 GB. |
+| `accel` | `auto` | `auto` = sklejanie na karcie NVIDII, gdy działa, inaczej na CPU. `cpu` = tylko CPU. Zmiana nie rusza gotowych klipów. |
 | `clips` | `rear 4, left 2, right 2` | Ile klipów z nagrania z każdego widoku: w tył, w lewo, w prawo. Krótkie nagranie dostaje mniej, w podobnych proporcjach. Po zmianie chwile są wybierane od nowa, ale klipy chwil, które zostają, nie są robione ponownie. |
 | `stitch_size` | `5760x2880` | Rozmiar sklejonej panoramy (2:1). Zmiana = wszystkie klipy 360 od nowa przy następnym skanie. |
 | `clip_size` | `2560x1440` | Rozmiar gotowych klipów 360 (16:9). Zmiana jak wyżej. |
@@ -244,7 +245,8 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `jobs` | `2` | 360 recordings stitched at once. |
+| `jobs` | `3` | 360 recordings stitched at once. Each takes about 1.5 GB on the card, so 3 is safe with 8 GB. |
+| `accel` | `auto` | `auto` = stitch on the NVIDIA card when that works, on the CPU otherwise. `cpu` = CPU only. A change leaves finished clips alone. |
 | `clips` | `rear 4, left 2, right 2` | Clips of a recording by view. A short recording gets fewer in the same proportion. After a change the moments are chosen again; clips of a moment that stays are not made again. |
 | `stitch_size` | `5760x2880` | Size of the stitched panorama (2:1). A change makes all 360 clips again at the next scan. |
 | `clip_size` | `2560x1440` | Size of the finished 360 clips (16:9). A change works the same way. |
