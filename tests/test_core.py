@@ -620,6 +620,18 @@ class TestScanCache:
         scan({"view": 4})
         assert len(made) == 2
 
+    def test_person_finder_is_loaded_before_the_threads(self, monkeypatch, tmp_path):
+        """Its import changes OpenCV's thread count, which crashes OpenCV at work."""
+        import bike_view
+        import insta360_scan as i
+        order = []
+        monkeypatch.setattr(i, "_person_finder", lambda: order.append("finder"))
+        monkeypatch.setattr(i, "_panoramas", lambda *a: order.append("frames") or iter([np.zeros((512, 1024, 3), np.uint8)] * 4))
+        monkeypatch.setattr(bike_view, "sensors", lambda p: None)
+        mount = {"axes": np.eye(3), "outline": None, "usual": None, "views": bike_view.views(None)}
+        i.scan_lrv(Path("a.lrv"), tmp_path / "a.json", {}, 2.0, mount, "", lambda items: [[t, v, 0.0] for _, t, v in items], 30.0)
+        assert order[:2] == ["finder", "frames"]
+
     def test_a_view_is_scored_with_its_tilt(self, monkeypatch, tmp_path):
         import bike_view
         import insta360_scan as i
@@ -1326,6 +1338,167 @@ class TestMakingClipsAgain:
         lines = self.scan().split("recordings ready, 3 at once")[1].splitlines()
         own = [ln for ln in lines if "clip " in ln or "stitching" in ln or "clips:" in ln]
         assert len(own) == 12 and all(ln.startswith("[VID_") for ln in own)
+
+
+class TestRecordingsThatFail:
+    """Pass 1 of the 360 scan: an error stays with its recording."""
+    project, scan, clip, stem, done = (TestMakingClipsAgain.__dict__[k] for k in ("project", "scan", "clip", "stem", "done"))
+
+    def fail(self, *which, error=RuntimeError("no picture\nat all")):
+        usual = self.i.scan_lrv
+        bad = {self.names[k].replace("VID", "LRV").replace("_00_00", "_11_00") for k in which}
+
+        def scan_lrv(lrv, *a):
+            if lrv.stem in bad:
+                raise error
+            return usual(lrv, *a)
+        self.mp.setattr(self.i, "scan_lrv", scan_lrv)
+        return usual
+
+    def pool(self):
+        import csv
+        with open(self.auto / "scene_scores_allcam.csv") as f:
+            return {r["scene"] for r in csv.DictReader(f)}
+
+    def end(self, code=0):
+        return self.i.ending(self.auto, os.getpid(), code)
+
+    def test_the_others_are_scored_and_stitched(self):
+        usual = self.fail(1)
+        out = self.scan()
+        assert self.stitched == [self.stem(0), self.stem(2)] or sorted(self.stitched) == [self.stem(0), self.stem(2)]
+        assert "! failed: no picture\n" in out and f"the next scan will try again: {self.stem(1)}" in out
+        head, which, what = self.end()
+        assert "1 of 3 recording(s)" in head and which.split() == [f"{self.stem(1)}:", "no", "picture"]
+        assert "Run Analyze again" in what
+        self.mp.setattr(self.i, "scan_lrv", usual)
+        assert "2 clip(s) of 1 recording(s) to make: new" in self.scan() and self.stitched == [self.stem(1)]
+        assert self.end() == []
+
+    def test_earlier_clips_and_marks_stay(self):
+        import scene_marks
+        self.scan()
+        before = {f.name: f.read_text() for f in (self.auto / "autocut").glob("*.mp4")}
+        marks = {self.clip(1).stem: "ban", self.clip(1, 2).stem: "include"}
+        for which in ((1,), (0, 1, 2)):
+            params = {"manual_overrides": dict(marks)}
+            scene_marks.snapshot(self.auto)
+            self.fail(*which)
+            self.scan("--min-gap", "31")
+            self.i.reintegrate(self.auto)                 # as Analyze does afterwards
+            scene_marks.transfer(params, self.auto, scene_marks.read_positions(self.auto))
+            assert {f.name: f.read_text() for f in (self.auto / "autocut").glob("*.mp4")} == before
+            assert self.pool() == {Path(n).stem for n in before} and params["manual_overrides"] == marks
+            assert before.keys() <= {f"{s}.mp4" for s in self.i.protected_scenes(self.auto)}
+
+    def test_failures_of_both_passes_are_told_together(self):
+        self.fail(0, error=type("OutOfMemoryError", (RuntimeError,), {})("Tried to allocate 304 MiB\n..."))
+        self.broken.add(self.stem(2))
+        self.scan()
+        assert self.end()[1:3] == [f"    {self.stem(0)}: the card is out of memory", f"    {self.stem(2)}: boom"]
+
+    def test_a_scan_that_breaks_off(self):
+        self.scan()
+        self.mp.setattr(self.i, "Stitcher", lambda accel: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            self.scan()
+        end = self.end(1)
+        assert "ended with an error (exit 1), 3 of 3" in end[0] and self.i.NOT_DONE in end[1]
+        assert len(self.pool()) == 6 and len(list((self.auto / "autocut").glob("*.mp4"))) == 6
+        assert "before the first recording (exit 1)" in self.i.ending(self.auto, -1, 1)[0]      # left by another scan
+        assert self.i.ending(self.auto, -1, 0) == []
+
+    def test_a_cancelled_scan_is_no_failed_recording(self):
+        """Only errors are kept to a recording, a stop gets through."""
+        self.fail(0, error=KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            self.scan()
+        assert self.stitched == []
+
+
+class TestScoringWithLittleMemory:
+    """make_scorer() with a small model that runs out of memory above a number of pictures."""
+
+    @pytest.fixture(autouse=True)
+    def model(self, monkeypatch, capsys):
+        torch = pytest.importorskip("torch")
+        open_clip = pytest.importorskip("open_clip")
+        import insta360_scan as i
+        self.i, self.capsys, self.tries, self.room = i, capsys, [], 64
+        case = self
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.text = torch.nn.Linear(1, 1)
+
+            def encode_text(self, tokens):
+                assert self.text
+                return torch.eye(2)[tokens]
+
+            def encode_image(self, imgs):
+                case.tries.append(len(imgs))
+                if len(imgs) > case.room:
+                    raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 304.00 MiB")
+                return torch.stack([imgs, 1 - imgs], 1)
+        self.net = Model()
+        monkeypatch.setattr(open_clip, "create_model_and_transforms",
+                            lambda *a, **k: (self.net, None, lambda im: torch.tensor(im.getpixel((0, 0))[0] / 255)))
+        monkeypatch.setattr(i.hf_policy, "get_tokenizer", lambda name: lambda words: torch.tensor([len(w) for w in words]))
+        monkeypatch.setattr("device_policy.select_torch_device", lambda who: "cpu")
+        self.score = i.make_scorer([""], ["x"], 0.5)
+
+    def rows(self, n):
+        return self.score(iter([(np.full((2, 2, 3), k, np.uint8), float(k), "rear") for k in range(n)]))
+
+    def test_the_text_part_is_gone(self):
+        assert not hasattr(self.net, "text") and len(self.rows(3)) == 3
+
+    @pytest.mark.parametrize("room", [63, 30, 5])
+    def test_smaller_batches_give_the_same_rows(self, room):
+        whole = self.rows(150)
+        assert [r[0] for r in whole] == list(range(150)) and self.tries == [64, 64, 22]
+        self.tries.clear()
+        self.capsys.readouterr()
+        self.room = room
+        assert self.rows(150) == whole
+        smaller = [n for n in self.tries if n > room]
+        assert self.capsys.readouterr().out.count("the card is out of memory") == len(smaller) <= 4
+        assert sum(n for n in self.tries if n <= room) == 150          # none twice, none left out
+
+    def test_gives_up_at_a_sensible_size(self):
+        self.room = 1
+        with pytest.raises(self.i_error()):
+            self.rows(150)
+        assert self.tries == [64, 32, 16, 8, 4]
+
+    def i_error(self):
+        import torch
+        return torch.OutOfMemoryError
+
+
+class TestPreviewThatFails:
+    @pytest.mark.parametrize("frames", [0, 3])
+    def test_leaves_no_cache(self, tmp_path, monkeypatch, frames):
+        """Also when the preview could be read in part."""
+        import insta360_scan as i
+        size = i.PANO_W * i.PANO_H * 3
+        fake = tmp_path / "ffmpeg"
+        fake.write_text(f"#!/bin/sh\nhead -c {size * frames} /dev/zero\necho no memory >&2\nexit 1\n")
+        fake.chmod(0o755)
+        with pytest.raises(RuntimeError, match="no memory"):
+            list(i._panoramas(str(fake), tmp_path / "LRV.insv", 30))
+        monkeypatch.setattr(i.bike_view, "sensors", lambda path: None)
+        monkeypatch.setattr(i.bike_view, "leans", lambda *a: None)
+        monkeypatch.setattr(i.bike_view, "lean_at", lambda *a: 0.0)
+        monkeypatch.setattr(i.bike_view, "turning_at", lambda *a: np.eye(3))
+        monkeypatch.setattr(i.roadside, "near_share", lambda *a: 0.0)
+        cache = tmp_path / "raw" / "LRV.json"
+        with pytest.raises(RuntimeError):
+            i.scan_lrv(tmp_path / "LRV.insv", cache, {}, 2.0,
+                       {"views": i.bike_view.views(None), "axes": np.eye(3), "outline": None, "usual": None},
+                       str(fake), lambda items: [[ts, name, 0.0] for _, ts, name in items], 30.0)
+        assert not cache.parent.exists() or not list(cache.parent.iterdir())
 
 
 class TestWaysOf360InTheLog:
@@ -2344,6 +2517,32 @@ class TestMarksAcrossRuns:
         saved = json.loads((self.state.JOBS_DIR / "t.json").read_text())
         assert saved["params"] == job.params and saved["marks_at"] == job.marks_at
         assert not (self.auto / "scene_positions.json").exists()
+
+    @pytest.mark.parametrize("code, why", [(0, ""), (0, "boom"), (1, "boom")])
+    def test_a_360_scan_by_hand_ends_with_what_is_missing(self, job, code, why):
+        import asyncio, re
+        import webapp.routers.jobs as routes
+        job.status = "done"
+        work = Path(job.params["work_dir"])
+        (work / "360").mkdir()
+        (self.auto / "insta360").mkdir()
+        script = work / "insta360_scan.py"
+        script.write_text(f"import json, os, sys\nopen({str(self.auto / 'insta360' / 'last_scan.json')!r}, 'w').write("
+                          f"json.dumps({{'pid': os.getpid(), 'recordings': {{'a': '', 'b': {why!r}}}}}))\nsys.exit({code})\n")
+        self.monkeypatch.setattr(routes, "SCRIPT_DIR", work)
+        self.monkeypatch.setattr(self.state, "insta360_sdk_path", lambda: "sdk")
+        self.monkeypatch.setitem(routes.jobs, "t", job)
+
+        async def scan():
+            await routes.insta360_scan("t")
+            while job._i360_running:
+                await asyncio.sleep(0.02)
+        asyncio.run(scan())
+        end = list(job.log)[list(job.log).index(f"— 360 scan finished (exit {code}) —") + 1:]
+        assert bool(end) == bool(why)
+        if why:
+            assert "1 of 2 recording(s)" in end[0] and end[1].split() == ["b:", "boom"] and "Run Analyze again" in end[2]
+            assert not re.search(r"\[\s*\d+\s*/\s*\d+\s*\]", "".join(end))       # state.py takes that for progress
 
     @pytest.mark.parametrize("cancel", [False, True])
     def test_failed_run_keeps_positions_for_the_next_one(self, job, cancel):
