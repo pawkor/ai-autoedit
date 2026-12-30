@@ -172,6 +172,11 @@ room, the clip is left out and the next scan tries again.
 - 360 stays a camera of its own for colours, quality scale, clock and logs. In
   the film it counts as the second camera (`b` in the camera pattern) together
   with `back`; without `back` it is the second camera itself (`film_roles()`).
+- The quality of a clip is compared within its view: a rear view always has the
+  rider in it and would lose to every side view otherwise.
+- The film shows the views in the proportion of `clips`, in every eight 360 shots
+  in a row. It is an aim: a view with too few clips leaves its shots to the
+  others, and the rules about places, moments and the camera pattern come first.
 
 ## The three views
 

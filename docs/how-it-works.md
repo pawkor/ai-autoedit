@@ -40,7 +40,7 @@ Wyniki kroków 1–5 są cache'owane — ponowne uruchomienie pomija już przetw
 
 ### Detekcja scen — CLIP-first (domyślna)
 
-Domyślna metoda. Nie szuka cięć montażowych — szuka dobrego materiału. Skanuje klatki co N sekund (domyślnie 3s), oblicza score CLIP dla każdej klatki, wykrywa lokalne maxima (peaki) i wycina klip (domyślnie 8s) wokół każdego piku. Minimalna przerwa między klipami (domyślnie 30s) zapobiega nakładaniu.
+Domyślna metoda. Nie szuka cięć montażowych — szuka dobrego materiału. Skanuje klatki co N sekund (domyślnie 3s), oblicza score CLIP dla każdej klatki, wykrywa lokalne maxima (peaki) i wycina klip (domyślnie 8s) wokół każdego piku. Minimalna przerwa między klipami (domyślnie 30s) zapobiega nakładaniu. Szczyt to chwila lepsza od swojego otoczenia w tym samym nagraniu, bez progu wyniku, więc długie nagranie dostaje klipy co `min_gap` także wtedy, gdy prompty do niego nie pasują.
 
 Wyniki: pliki `-clip-NNN` w `autocut/`. Wymagane dla music-driven multicam — `score_all_cams` scoruje wszystkie kamery → `scene_scores_allcam.csv`.
 
@@ -153,9 +153,9 @@ src/edit_plan.py     choose_opening()   → first 4 shots
 
 **Shot length**: nothing is shorter than `min_shot_sec` (3 s). Loud 3-3.5 s, verses 4-5 s, calm 5-6 s, cuts on beats, preferably on the first beat of a bar.
 
-**Jakość**: CLIP i estetyka każdej klatki, skalowane osobno dla każdej kamery, z karą za nieostrość. Okno ujęcia dostaje średnią obniżoną przez najsłabszą klatkę. Projekt bez `frame_scores.json` używa jednej oceny na klip, a log radzi uruchomić Analyze.
+**Jakość**: CLIP i estetyka każdej klatki, skalowane osobno dla każdej kamery, a w kamerze 360 osobno dla każdego widoku (razem z gustem), z karą za nieostrość. Okno ujęcia dostaje średnią obniżoną przez najsłabszą klatkę. Projekt bez `frame_scores.json` używa jednej oceny na klip, a log radzi uruchomić Analyze.
 
-**Quality**: CLIP and aesthetics of every frame, scaled per camera, less for blur. A window gets the average lowered by its worst frame. A project without `frame_scores.json` uses one score per clip and the log suggests running Analyze.
+**Quality**: CLIP and aesthetics of every frame, scaled per camera, and for the 360 camera per view (taste included), less for blur. A window gets the average lowered by its worst frame. A project without `frame_scores.json` uses one score per clip and the log suggests running Analyze.
 
 **Otwarcie**: 4 najładniejsze ujęcia dnia ze wszystkich źródeł, porównane samą estetyką we wspólnej skali. Każde z innego miejsca (co najmniej 30 min od siebie, przy krótkim dniu mniej), co najmniej jeden szeroki widok, najwyżej jedno zdjęcie i najwyżej jedno ujęcie z kamery, której kadry są do siebie bardzo podobne. Bez pionowych. Zdjęcia dostają ocenę w Analyze; dodane później nie trafiają do otwarcia.
 
@@ -169,9 +169,9 @@ src/edit_plan.py     choose_opening()   → first 4 shots
 
 **Places**: one place or view is shown at most twice, at least 60 s apart, counting every camera, the photos and the opening. A place is known by GPS (250 m), by likeness of the picture up to 5 km away, or by time without GPS. Photos were picked by hand, so they go first. A camera whose shots all look alike gets at most 25% of the film, with another background every time.
 
-**Chronologia i kamery**: przy `chronology = false` (domyślnie) godzina nagrania nie ma znaczenia, a zdjęcia i filmy z telefonu są rozłożone po filmie tam, gdzie muzyka jest spokojna. `cam_pattern` ustala rolę każdego ujęcia, także w otwarciu: `a` patrzy do przodu, `b` to back razem z 360 (`src/cameras.py`). Gdy żadna kamera nie ma GPS, punktem odniesienia jest zegar pierwszej kamery projektu; inna jest poprawiana tylko wtedy, gdy co najmniej 3 nagrania i 60% mniejszej strony wyraźnie ruszyły razem.
+**Chronologia i kamery**: przy `chronology = false` (domyślnie) godzina nagrania nie ma znaczenia, a zdjęcia i filmy z telefonu są rozłożone po filmie tam, gdzie muzyka jest spokojna. `cam_pattern` ustala rolę każdego ujęcia, także w otwarciu: `a` patrzy do przodu, `b` to back razem z 360 (`src/cameras.py`). Gdy żadna kamera nie ma GPS, punktem odniesienia jest zegar pierwszej kamery projektu; inna jest poprawiana tylko wtedy, gdy co najmniej 3 nagrania i 60% mniejszej strony wyraźnie ruszyły razem: z różnicą zgodną co do 20 s albo, gdy zegar różni się o pełne godziny (strefa czasowa), co do 60 s.
 
-**Chronology and cameras**: with `chronology = false` (the default) the hour of recording has no say, and photos and phone clips are spread over the film where the music is calm. `cam_pattern` sets the role of every shot, the opening included: `a` looks ahead, `b` is back and 360 together (`src/cameras.py`). Without GPS in any camera the clock of the first camera of the project is the reference; another camera is corrected only when at least three recordings, and 60% of the smaller side, clearly started together.
+**Chronology and cameras**: with `chronology = false` (the default) the hour of recording has no say, and photos and phone clips are spread over the film where the music is calm. `cam_pattern` sets the role of every shot, the opening included: `a` looks ahead, `b` is back and 360 together (`src/cameras.py`). Without GPS in any camera the clock of the first camera of the project is the reference; another camera is corrected only when at least three recordings, and 60% of the smaller side, clearly started together: with a difference that agrees within 20 s or, when the clock is off by whole hours (a time zone), within 60 s.
 
 **HDR**: phone clips in HLG or PQ are converted to ordinary BT.709 in one place (`picture.sdr_vf()`), for films, previews, shorts and the frames that are rated.
 
@@ -183,9 +183,9 @@ src/edit_plan.py     choose_opening()   → first 4 shots
 
 **Picture** (`src/picture.py`): every camera gets one fixed correction per project, measured on daylight frames taken at the same moments (asphalt and greenery; no tunnels, no night), with limited strength. The values are in the log and in `camera_looks.json`. Photos and the phone stay as they are, and so does a project with one camera. Whatever does not fill 16:9 gets an enlarged, blurred and darker copy of itself behind it. The film, the previews and the shorts use the same filters.
 
-Wykluczenia w music-driven: `manual_overrides.json` z galerii Select scenes jest wczytywany — sceny oznaczone jako `ban` są pomijane niezależnie od wyniku CLIP. Dodatkowo klips z `final_score < 0` (gdy `neg_score × 0.5 > pos_score`) jest twardym wykluczeniem: nawet wysoki wynik pozytywny nie wystarczy, jeśli negatywny prompt dominuje. Nie dotyczy to filmów z telefonu. Oba wykluczenia są w logu.
+Wykluczenia w music-driven: `manual_overrides.json` z galerii Select scenes jest wczytywany — sceny oznaczone jako `ban` są pomijane niezależnie od wyniku CLIP. Odpadają też klipy wyraźnie najsłabsze w swojej kamerze (w 360: w swoim widoku) tego dnia: o jakości niższej od dolnego kwartyla o więcej niż 1,5 rozstępu między kwartylami. To zawsze mniej niż ćwierć klipów, a przy małej puli tylko tyle, żeby starczyło na film. Wynik CLIP poniżej zera sam niczego nie wyklucza: przy promptach o konkretnych miejscach ma go każda zwykła jazda. Stały próg CLIP działa tylko po wpisaniu `min_clip_score`. Nie dotyczy to filmów z telefonu ani klipów z gwiazdką. Liczby są w logu.
 
-Music-driven exclusions: `manual_overrides.json` from the Select scenes gallery is read — scenes marked `ban` are skipped regardless of CLIP score. Additionally, clips with `final_score < 0` (i.e. `neg_score × 0.5 > pos_score`) are hard-excluded: even a high positive score is not enough if the negative prompt dominates. Phone clips are exempt from the score rule. Both exclusion counts are logged.
+Music-driven exclusions: `manual_overrides.json` from the Select scenes gallery is read — scenes marked `ban` are skipped regardless of CLIP score. Clips far below the rest of their camera (360: of their view) that day are left out too: those whose quality is under the lower quartile by more than 1.5 times the distance between the quartiles. That is always less than a quarter of them, and with a small pool only as many as the film can spare. A CLIP score below zero excludes nothing by itself: with prompts about particular places every ordinary stretch of road has one. A fixed CLIP floor applies only when `min_clip_score` is set. Phone clips and starred ones are exempt. The counts are logged.
 
 ### Dobór i miks muzyki (Traditional mode)
 
@@ -265,7 +265,7 @@ Steps 1–5 results are cached — rerunning skips already-processed stages.
 
 ### Scene detection — CLIP-first (default)
 
-The default method. Does not look for edit cuts — looks for good content. Scans frames every N seconds (default 3s), scores each with CLIP, detects local maxima (peaks), and extracts a clip (default 8s) around each peak. Minimum gap between clips (default 30s) prevents overlap.
+The default method. Does not look for edit cuts — looks for good content. Scans frames every N seconds (default 3s), scores each with CLIP, detects local maxima (peaks), and extracts a clip (default 8s) around each peak. Minimum gap between clips (default 30s) prevents overlap. A peak is a moment better than what is around it in the same recording, with no score floor, so a long recording gets clips every `min_gap` even when the prompts do not fit it.
 
 Output: `-clip-NNN` files in `autocut/`. Required for music-driven multicam — `score_all_cams` scores all cameras → `scene_scores_allcam.csv`.
 

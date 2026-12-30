@@ -78,6 +78,7 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 | `w_similar`, `w_neighbour_gap`, `repeat_penalty` | `0.4`, `0.15`, `0.08` | Kary: podobne sąsiednie ujęcia, sąsiednie z tej samej chwili, kolejne z tego samego nagrania. |
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Udział estetyki w jakości klatki; udział najsłabszej klatki w jakości ujęcia. |
 | `taste_share` | `0.5` | Udział modelu gustu (okno Gust w Studio) w jakości klatki i w wyborze otwarcia. `0` = nigdy. Działa tylko, gdy model okazał się wyraźnie lepszy od obecnej oceny. |
+| `min_clip_score` | *(puste)* | Stały próg wyniku CLIP: klipy poniżej nie grają (telefon i gwiazdki tak). Puste = bez progu, odpadają tylko klipy wyraźnie najsłabsze w swojej kamerze tego dnia. |
 | `min_motion_score` | `5.0` | Klipy z mniejszym ruchem grają tylko, gdy nie ma nic innego. `0` = wyłączone. |
 | `cam_pattern` | *(puste)* | Kolejność kamer, np. `ababab`: `a` = kamera do przodu (helmet), `b` = kamera w bok i w tył (back razem z 360). Obowiązuje w każdym zwykłym ujęciu i w otwarciu; zdjęcia i telefon nie zużywają litery. Ważniejsze niż `max_consecutive_cam`. Odstępstwa z powodem są w logu Build Timeline. Puste = automatycznie. |
 | `chronology` | `false` | `true`: film idzie według godzin nagrania, zdjęcia i telefon o swojej porze dnia. `false`: godzina nie ma znaczenia, każde ujęcie wybierane jest z całego dnia pod muzykę. W Studio: Project > Render > Chronology. |
@@ -89,7 +90,7 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 |-------|-----------|------|
 | `jobs` | `3` | Ile nagrań 360 sklejać naraz. Każde zajmuje ok. 1,5 GB na karcie, więc 3 to bezpieczna liczba dla 8 GB. |
 | `accel` | `auto` | `auto` = sklejanie na karcie NVIDII, gdy działa, inaczej na CPU. `cpu` = tylko CPU. Zmiana nie rusza gotowych klipów. |
-| `clips` | `rear 4, left 2, right 2` | Ile klipów z nagrania z każdego widoku: w tył, w lewo, w prawo. Krótkie nagranie dostaje mniej, w podobnych proporcjach. Po zmianie chwile są wybierane od nowa, ale klipy chwil, które zostają, nie są robione ponownie. |
+| `clips` | `rear 4, left 2, right 2` | Ile klipów z nagrania z każdego widoku: w tył, w lewo, w prawo. Krótkie nagranie dostaje mniej, w podobnych proporcjach. Po zmianie chwile są wybierane od nowa, ale klipy chwil, które zostają, nie są robione ponownie. W tej samej proporcji film dobiera ujęcia 360. |
 | `stitch_size` | `5760x2880` | Rozmiar sklejonej panoramy (2:1). Zmiana = wszystkie klipy 360 od nowa przy następnym skanie. |
 | `clip_size` | `2560x1440` | Rozmiar gotowych klipów 360 (16:9). Zmiana jak wyżej. |
 | `forward_yaw_deg` | `auto` | Gdzie kamera 360 widzi drogę przed motocyklem. `auto` = mierzone w każdym nagraniu; liczba = stały kąt. W Studio: Project, przy kamerze 360. |
@@ -236,6 +237,7 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 | `w_similar`, `w_neighbour_gap`, `repeat_penalty` | `0.4`, `0.15`, `0.08` | Penalties: neighbours that look alike, neighbours from one moment, more shots from one recording. |
 | `aesthetic_share`, `worst_frame_share` | `0.5`, `0.4` | Aesthetics in the quality of a frame; the worst frame in the quality of a shot. |
 | `taste_share` | `0.5` | Share of the taste model (Taste window in Studio) in the quality of a frame and in the choice of the opening. `0` = never. Only counts when the model proved clearly better than the present quality. |
+| `min_clip_score` | *(empty)* | Fixed CLIP score floor: clips below it do not play (phone clips and starred ones do). Empty = no floor, only clips far below the rest of their camera that day are left out. |
 | `min_motion_score` | `5.0` | Clips with less motion only play when nothing else is left. `0` = off. |
 | `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. A shot is never longer than most clips of the camera whose turn it is. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
 | `chronology` | `false` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
@@ -247,7 +249,7 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 |-----|---------|-------------|
 | `jobs` | `3` | 360 recordings stitched at once. Each takes about 1.5 GB on the card, so 3 is safe with 8 GB. |
 | `accel` | `auto` | `auto` = stitch on the NVIDIA card when that works, on the CPU otherwise. `cpu` = CPU only. A change leaves finished clips alone. |
-| `clips` | `rear 4, left 2, right 2` | Clips of a recording by view. A short recording gets fewer in the same proportion. After a change the moments are chosen again; clips of a moment that stays are not made again. |
+| `clips` | `rear 4, left 2, right 2` | Clips of a recording by view. A short recording gets fewer in the same proportion. After a change the moments are chosen again; clips of a moment that stays are not made again. The film picks its 360 shots in the same proportion. |
 | `stitch_size` | `5760x2880` | Size of the stitched panorama (2:1). A change makes all 360 clips again at the next scan. |
 | `clip_size` | `2560x1440` | Size of the finished 360 clips (16:9). A change works the same way. |
 | `forward_yaw_deg` | `auto` | Where the 360 camera has the road ahead. `auto` = measured in every recording; a number = fixed angle. In Studio: Project, next to the 360 camera. |

@@ -3525,8 +3525,10 @@ class TestPlaces:
         assert not any(s.get("camera") == "phone" for s in self.p.run(bans))
 
     def test_phone_alone_is_an_ordinary_camera(self, tmp_path, monkeypatch):
+        self.film(tmp_path, monkeypatch, ["phone"])
+        (tmp_path / "config.ini").write_text("[music_driven]\nmin_clip_score = 0\n")
         with pytest.raises(RuntimeError, match="No usable clips"):
-            self.film(tmp_path, monkeypatch, ["phone"])              # negative scores count again
+            self.p.run()                                             # its scores count again
         for s in self.p.rows:
             self.p.rows[s]["score"], self.p.durs[s] = 0.3, 10.0
         seq = self.p.run()
@@ -4885,3 +4887,144 @@ class TestClimbStory:
         ridden = [s["camera"] for s in seq if s.get("type") != "photo"]
         assert "".join(ridden) == ("ab" * len(ridden))[:len(ridden)]
         assert self.story(seq) >= 5
+
+
+# ── No fixed score floor, 360 views in proportion, whole-hour clocks ──────────
+
+class TestRelativeChoice:
+    def test_prompts_that_do_not_fit_still_give_clips(self, clip_scan):
+        raw = [-0.02 - 0.01 * (i % 5 != 2) for i in range(60)]
+        ts = [1.5 + 3 * i for i in range(60)]
+        assert len(clip_scan._pick_peaks("src", raw, ts, 4)[2]) == 12
+
+    @pytest.fixture
+    def saved(self, clip_scan):
+        raw = [0.05 if i == 12 else -0.02 - 0.01 * (i % 10 != 2) for i in range(60)]
+        ts = [1.5 + 3 * i for i in range(60)]
+        return ({"peaks": [{"ts": ts[12], "score": 0.01, "clip_name": "src-clip-001", "clip_start": 33.5}]},
+                {"scores": raw, "timestamps": ts})
+
+    def test_left_out_moments_join_under_new_numbers(self, clip_scan, monkeypatch, saved):
+        monkeypatch.setattr(clip_scan, "MIN_GAP_SEC", 30.0)
+        old, raw = saved
+        first = dict(old["peaks"][0])
+        assert clip_scan._add_left_out("src", old, raw, 180.0) == len(old["peaks"]) - 1 >= 3
+        assert old["peaks"][0] == first
+        assert [p["clip_name"] for p in old["peaks"]] == [f"src-clip-{i + 1:03d}" for i in range(len(old["peaks"]))]
+        at = sorted(p["ts"] for p in old["peaks"])
+        assert min(b - a for a, b in zip(at, at[1:])) >= 30.0
+        assert clip_scan._add_left_out("src", old, raw, 180.0) == 0       # once only
+
+    def test_floor_set_by_hand_holds(self, clip_scan, monkeypatch, saved):
+        monkeypatch.setattr(clip_scan, "SCORE_FLOOR", 0.0)
+        old, raw = saved
+        assert clip_scan._add_left_out("src", old, raw, 180.0) == 0
+        assert len(old["peaks"]) == 1
+
+    def test_weakest_only_against_its_own_kind(self):
+        import edit_plan
+        clips = [{"camera": "360", "way_360": w, "v": v} for w, base in (("rear", 0.1), ("left", 0.6))
+                 for v in [base + 0.01 * i for i in range(20)]]
+        assert edit_plan.weakest(clips, lambda c: c["v"]) == []
+        clips.append({"camera": "360", "way_360": "left", "v": 0.1})
+        assert edit_plan.weakest(clips, lambda c: c["v"]) == clips[-1:]
+
+    @pytest.mark.parametrize("floor, kept", [("", True), ("min_clip_score = 0\n", False)])
+    def test_scores_below_zero_play(self, tmp_path, monkeypatch, floor, kept, capsys):
+        p = _Project(tmp_path, monkeypatch, config="[music_driven]\ndedup_similarity = 0\n" + floor)
+        for i, r in enumerate(p.rows.values()):
+            r["score"] = 0.05 - 0.001 * i
+        p.run()
+        out = capsys.readouterr().out
+        assert ("[music-driven] 130 clips" in out) == kept
+        assert ("below min_clip_score = 0" in out) != kept
+
+    def test_the_film_never_runs_short_of_clips(self, tmp_path, monkeypatch):
+        p = _Project(tmp_path, monkeypatch, n=40)
+        want = len(p.run())
+        for s in list(p.rows)[-9:]:
+            p.rows[s]["score"] = -0.5
+        assert len(p.run()) == want
+
+
+class TestViewsOf360:
+    WANTED = {"rear": 4, "left": 2, "right": 2}
+
+    def test_shares(self):
+        from collections import Counter
+        from edit_plan import view_shares
+        assert view_shares(self.WANTED, Counter(rear=50, left=20, right=20), 30) == {"rear": 0.5, "left": 0.25, "right": 0.25}
+        assert view_shares(self.WANTED, Counter(rear=3, left=20, right=20), 30) == pytest.approx(
+            {"rear": 0.1, "left": 0.45, "right": 0.45})
+        assert view_shares(self.WANTED, Counter(rear=30), 30) == {"rear": 1.0}
+        assert view_shares(self.WANTED, Counter(), 30) == {}
+
+    def test_quality_is_compared_within_a_view(self):
+        import numpy as np
+        import edit_plan
+        clips = [{"scene": f"{w}{i}", "camera": "360", "way_360": w, "score": 0.0, "duration": 6.0}
+                 for w in ("rear", "left") for i in range(20)]
+        low = {"rear": -0.03, "left": 0.03}
+        frames = {c["scene"]: {"t": [3.0], "clip": [low[c["way_360"]] + 0.001 * (i % 20)], "aes": [5.0 + low[c["way_360"]] * 10],
+                               "sharp": [100.0]} for i, c in enumerate(clips)}
+        liked = {c["scene"]: np.array([0.5 + 10 * low[c["way_360"]] + 0.001 * (i % 20)]) for i, c in enumerate(clips)}
+        edit_plan.rate_frames(clips, frames, set(), 0.5, liked, 0.5)
+        rear, left = ([float(c["q"][0]) for c in clips if c["way_360"] == w] for w in ("rear", "left"))
+        assert rear == pytest.approx(left)
+
+    def test_rear_views_of_different_places_are_told_apart(self):
+        import numpy as np
+        import edit_plan
+        rnd = np.random.default_rng(1)
+        rider, side = 8 * rnd.normal(size=64), 8 * rnd.normal(size=64)
+        shots = [{"camera": "360", "way_360": w, "look": base + rnd.normal(size=64), "time": 7200.0 * i + k}
+                 for k, (w, base) in enumerate((("rear", rider), ("left", side))) for i in range(30)]
+        edit_plan.set_views(shots, set())
+        like = edit_plan._likeness(shots[:30])
+        np.fill_diagonal(like, 0)
+        assert like.max() < edit_plan._BACKGROUND
+
+    @staticmethod
+    def film(quality, views, n=40, counts=(40, 40, 40)):
+        import numpy as np
+        import edit_plan
+        clips = [{"scene": f"{w}{i}", "camera": "360", "source": f"{w}{i}", "way_360": w, "duration": 6.0,
+                  "time": 1000.0 * j, "end": 1000.0 * j + 6, "q_t": np.array([3.0]), "q": np.array([quality[w] + 0.001 * i]),
+                  "static": False, "emb": None, "action_n": 0.5, "scenic_n": 0.5, "motion_n": 0.5, "gps_n": 0.5}
+                 for j, (w, i) in enumerate((w, i) for w, k in zip(quality, counts) for i in range(k))]
+        slots = [{"start": 4.0 * i, "duration": 4.0, "energy": 0.5, "level": "mid"} for i in range(n)]
+        plan = edit_plan.plan_film(slots, clips, edit_plan.WEIGHTS, chronology=False, views=views, rounds=60)
+        return [clips[k]["way_360"] for k in plan]
+
+    def test_film_shows_them_in_proportion_all_along(self):
+        worse = {"rear": 0.4, "left": 0.6, "right": 0.6}
+        assert self.film(worse, None).count("rear") < 5
+        got = self.film(worse, self.WANTED)
+        assert abs(got.count("rear") - 20) <= 1 and abs(got.count("left") - 10) <= 1
+        assert all(3 <= got[i:i + 8].count("rear") <= 5 for i in range(len(got) - 7))
+
+    def test_others_play_when_a_view_is_short(self):
+        got = self.film({"rear": 0.4, "left": 0.6, "right": 0.6}, self.WANTED, counts=(6, 40, 40))
+        assert got.count("rear") >= 5 and len(got) == 40
+
+
+class TestWholeHourClock:
+    REF = [27663.0, 31803.0, 33076.0, 39313.0, 48401.0]              # 04.27: five starts of the helmet
+    CAM = [38299, 39379, 42581, 43014, 50097, 51486, 51824, 54659, 59148]
+
+    def test_started_one_after_another(self):
+        from gps_index import clock_error
+        assert clock_error([float(t) for t in self.CAM], self.REF) == (3 * 3600.0, 3)
+
+    def test_a_clock_that_is_right_stays(self):
+        from gps_index import clock_error
+        assert clock_error([t + d for t, d in zip(self.REF, (-40, 5, 30, -10, 55))], self.REF) == (0.0, 5)
+
+    def test_not_whole_hours_need_a_close_match(self):
+        from gps_index import clock_error
+        assert clock_error([t + 5400 + d for t, d in zip(self.REF, (-50, 5, 45, -20, 25))], self.REF) is None
+
+    def test_two_hours_that_fit_are_none(self):
+        from gps_index import clock_error
+        ref = [0.0, 3600.0, 7200.0, 10800.0]
+        assert clock_error([t + d for t, d in zip(ref, (-50, 0, 50, 25))], ref) is None
