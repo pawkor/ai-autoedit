@@ -39,6 +39,7 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="librosa")
 
 from PIL import Image, ImageDraw, ImageFont
 
+from media_probe import picture_and_sound
 from picture import camera_looks, to_standard
 
 USE_NVENC = os.environ.get("USE_NVENC", "0") == "1"
@@ -688,7 +689,7 @@ def main():
                     _extract   = min(args.duration, max(1.0, _available - 0.1))
                     _ext_path  = autocut_dir / f"{chosen_sn}_best_ext.mp4"
                     subprocess.run([
-                        "ffmpeg", "-y", "-ss", f"{_ss:.3f}", "-i", str(_src_file),
+                        "ffmpeg", "-y", "-ss", f"{_ss:.3f}", "-i", str(_src_file), *picture_and_sound(_src_file),
                         "-t", f"{_extract:.4f}", "-c", "copy", str(_ext_path),
                     ], capture_output=True)
                     if _ext_path.exists() and probe_duration(_ext_path) > 1.0:

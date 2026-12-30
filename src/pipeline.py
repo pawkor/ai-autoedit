@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 import picture
+from media_probe import picture_and_sound
 from scene_id import source_of
 
 def _ts() -> str:
@@ -1647,7 +1648,7 @@ async def run(params: dict, work_dir: Path,
                   "load-scenes", "-i", str(csv_f),
                   "split-video", "-o", str(auto_dir / "autocut"),
                   "--filename", f"{sf.stem}-scene-$SCENE_NUMBER",
-                  "--copy",
+                  "--args", " ".join([*picture_and_sound(sf, ffprobe), "-c", "copy"]),
                   stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                   start_new_session=True,
               )
@@ -1767,7 +1768,7 @@ async def run(params: dict, work_dir: Path,
         proc = await asyncio.create_subprocess_exec(
             ffmpeg, "-y", *hwaccel,
             "-ss", f"{start_sec:.3f}", "-to", f"{end_sec:.3f}",
-            "-i", str(source_file),
+            "-i", str(source_file), *picture_and_sound(source_file, ffprobe),
             "-c:v", vid_codec, *vid_quality,
             "-c:a", "aac", "-b:a", audio_bitrate,
             "-vf", f"scale={resolution}",
@@ -2088,7 +2089,7 @@ async def run(params: dict, work_dir: Path,
                     # Re-encode to normalize VFR→CFR; -c copy causes freeze frames
                     # when phone VFR is later concatenated with -vsync cfr.
                     _cp = await asyncio.create_subprocess_exec(
-                        ffmpeg, "-y", *hwaccel, "-i", str(_sf),
+                        ffmpeg, "-y", *hwaccel, "-i", str(_sf), *picture_and_sound(_sf, ffprobe),
                         "-c:v", vid_codec, *vid_quality,
                         "-r", framerate, "-vsync", "cfr",
                         "-video_track_timescale", "15360",

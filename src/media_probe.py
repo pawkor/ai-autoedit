@@ -98,6 +98,21 @@ def nearest_keyframes(keys: list[float], interval: float, dur: float) -> list[fl
             for i in range(max(1, int(dur / interval + 0.5)))]
 
 
+def picture_and_sound(path, ffprobe: str = "ffprobe") -> list[str]:
+    """-map options for cutting a recording: the picture and the first sound track ffmpeg can
+    decode, if any. iPhones add a spatial track (apac) that it cannot, and mark it as default."""
+    maps = ["-map", "0:v:0"]
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-select_streams", "a", "-show_entries",
+                            "stream=codec_name", "-of", "json", str(path)],
+                           capture_output=True, text=True, timeout=30)
+        tracks = json.loads(r.stdout).get("streams", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return maps + ["-map", "0:a:0?"]
+    known = [i for i, t in enumerate(tracks) if t.get("codec_name", "unknown") not in ("unknown", "none")]
+    return maps + (["-map", f"0:a:{known[0]}"] if known else [])
+
+
 def expr_sum(terms: list[str]) -> str:
     """Sum for the ffmpeg expression parser, which refuses long flat chains."""
     while len(terms) > 1:

@@ -64,7 +64,8 @@ import torch
 import open_clip
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
-from media_probe import expr_sum, keyframe_times, nearest_keyframes, preview_of, sampled_frame_ts
+from media_probe import (expr_sum, keyframe_times, nearest_keyframes, picture_and_sound, preview_of,
+                         sampled_frame_ts)
 from picture import sdr_vf
 import frame_store
 import gravel
@@ -543,6 +544,7 @@ def _extract_clip(src: Path, start: float, duration: float, out: Path) -> bool:
         FFMPEG, "-y",
         "-hwaccel", "cuda",
         "-ss", f"{start:.3f}", "-i", str(src),
+        *picture_and_sound(src, FFPROBE),
         "-t", f"{duration:.3f}",
         "-c:v", "h264_nvenc", "-cq:v", _NVENC_CQ, "-preset", _NVENC_PRESET,
         "-bf", "0", "-pix_fmt", "yuv420p",
