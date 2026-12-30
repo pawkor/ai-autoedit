@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import quote
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query, Body, Request
@@ -33,6 +34,7 @@ from webapp.state import (
     _LogList,
     Job,
     _run_job,
+    day_events,
     scene_marks,
     transfer_scene_marks,
     _enqueue_job_task,
@@ -1219,7 +1221,7 @@ def _saved_music_sync(seq_path: Path) -> dict:
     try:
         old = json.loads(seq_path.read_text())
         return {"music_ss": float(old.get("music_ss") or 0.0),
-                **{k: old[k] for k in ("last_shot", "chronology") if k in old}}
+                **{k: old[k] for k in ("last_shot", "chronology", "events") if k in old}}
     except Exception:
         return {"music_ss": 0.0}
 
@@ -2492,6 +2494,39 @@ async def put_overrides(job_id: str, data: dict):
     # Build and Render rewrite the file from params.
     job.params["manual_overrides"] = data
     job.save()
+    return {"ok": True}
+
+
+@router.get("/api/jobs/{job_id}/events")
+async def get_events(job_id: str):
+    """The events of the day. shows: clips and photos of the film that count as one of
+    them, why: key of day_events.WHY; both from the last Build Timeline."""
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(404)
+    auto_dir = job.auto_dir()
+    try:
+        built = {e["id"]: e for e in json.loads((auto_dir / "preview_sequence.json").read_text())["events"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        built = {}
+    return {"events": [{
+        **{k: e.get(k) for k in ("id", "kinds", "from", "to", "text", "name", "alt", "known_by")},
+        "removed": bool(e.get("removed")),
+        "picture_url": f"/api/file?path={quote(str(auto_dir / e['picture']))}" if e.get("picture") else None,
+        **({k: built[e["id"]].get(k) for k in ("shows", "why")} if e["id"] in built else {}),
+    } for e in day_events.read(auto_dir).get("events", [])]}
+
+
+@router.put("/api/jobs/{job_id}/events/{event_id}")
+async def put_event(job_id: str, event_id: str, data: dict):
+    """Remove an event or put it back. Counts from the next Build Timeline."""
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(404)
+    if job.status in ("running", "queued"):
+        raise HTTPException(409, "Job is running — wait for it to finish")
+    if not day_events.set_removed(job.auto_dir(), event_id, bool(data.get("removed"))):
+        raise HTTPException(404, "No such event")
     return {"ok": True}
 
 

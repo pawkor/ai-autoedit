@@ -1998,6 +1998,7 @@ document.addEventListener('keydown', e => {
   if (visible('m-ig-modal'))          { mIgClose();              return; }
   if (visible('m-picture-modal'))     { closePictureModal();     return; }
   if (visible('m-photos-modal'))      { closePhotoBrowser();     return; }
+  if (visible('m-events-modal'))      { closeEventsModal();      return; }
   if (visible('m-project-modal'))     { closeProjectModal();     return; }
   if (visible('m-shorts-modal'))      { closeShortsModal();      return; }
   if (visible('m-music-modal'))       { closeMusicModal();       return; }

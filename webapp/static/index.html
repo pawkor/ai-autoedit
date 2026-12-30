@@ -161,6 +161,10 @@
                 style="margin-top:4px"
                 data-i18n="m.panel_photos" data-i18n-title="m.title_photos"
                 title="Open photo browser">🖼 Photos</button>
+        <button class="m-btn m-btn-ghost m-btn-full" onclick="openEventsModal()"
+                style="margin-top:4px"
+                data-i18n="m.panel_events" data-i18n-title="m.title_events"
+                title="What was special that day, and where it is in the film">◈ Events</button>
         <button class="m-btn m-btn-ghost m-btn-full" onclick="openPictureModal()"
                 style="margin-top:4px"
                 title="Adjust brightness / gamma / contrast / saturation / temperature">🎨 Picture</button>
@@ -987,6 +991,22 @@
     </div>
   </div>
 
+  <!-- Events of the day -->
+  <div id="m-events-modal" class="m-modal-overlay" style="display:none"
+       onclick="if(event.target===this)closeEventsModal()">
+    <div class="m-modal" style="max-width:720px;width:95vw">
+      <div class="m-modal-hd">
+        <span class="m-modal-title" data-i18n="m.events_title">◈ Events of the day</span>
+        <button class="m-btn m-btn-ghost m-btn-sm" onclick="closeEventsModal()"
+                data-i18n-title="m.title_close" title="Close">×</button>
+      </div>
+      <div id="m-events-list" class="m-modal-body"></div>
+      <div class="m-modal-footer">
+        <span class="m-section-meta" data-i18n="m.events_note">A change counts from the next Build timeline.</span>
+      </div>
+    </div>
+  </div>
+
   <!-- Photo Browser modal -->
   <div id="m-photos-modal" class="m-modal-overlay" style="display:none">
     <div class="m-modal" style="width:860px;max-width:95vw;height:82vh;display:flex;flex-direction:column;position:relative">
@@ -1100,6 +1120,7 @@
   <script src="/js/uploads.js"></script>
   <script src="/js/appsettings.js"></script>
   <script src="/js/photos.js"></script>
+  <script src="/js/events.js"></script>
   <script src="/js/mobile.js"></script>
   <script src="/js/taste.js"></script>
   <script src="/js/studio-alternative.js"></script>

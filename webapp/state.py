@@ -43,6 +43,7 @@ SCRIPT_DIR = APP_DIR / "src"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import pipeline  # noqa: E402
+import day_events  # noqa: E402
 import scene_marks  # noqa: E402
 
 
