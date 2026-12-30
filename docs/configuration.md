@@ -84,6 +84,15 @@ Zmiana modelu (lub brak zapisanego hasha modelu) inwaliduje cały cache skanu �
 | `chronology` | `false` | `true`: film idzie według godzin nagrania, zdjęcia i telefon o swojej porze dnia. `false`: godzina nie ma znaczenia, każde ujęcie wybierane jest z całego dnia pod muzykę. W Studio: Project > Render > Chronology. |
 | `climb_story` | `true` | Szutrowy podjazd na szczyt zamyka film jako historia: 4-6 ujęć w kolejności jazdy (początek szutru, podjazd, szczyt), także przy wyłączonej chronologii. Ostatnie ujęcie to wideo ze szczytu, a tuż przed nim jest jedno zdjęcie ze szczytu, jeśli jakieś wybrano. Nagrania z tego odcinka nie pojawiają się w innym miejscu filmu poza otwarciem (gwiazdka wygrywa). Odcinek znajduje Analyze w obrazie z pierwszej kamery i docina brakujące klipy z obu kamer (numery od 501). Podjazd to 1,5 min szutru, postój co najmniej 3 min i znowu 1,5 min szutru. Gdy szutru jest w dniu ponad godzina, gdy nie ma postoju albo klipów jest za mało, film powstaje bez historii, a log podaje powód. |
 
+### `[events]`
+
+| Klucz | Domyślnie | Opis |
+|-------|-----------|------|
+| `enabled` | `true` | Lista wydarzeń dnia na końcu Analyze i ich ujęcia w filmie. `false` = bez kroku, a film pomija istniejącą listę. |
+| `server` | `/opt/llama/llama-server` | Serwer llama.cpp, jest w obrazie. |
+| `model` | `~/.cache/ai-autoedit/models/qwen3.5-9b-q4_k_m.gguf` | Wagi; obok leży `<nazwa>.mmproj.gguf`. Pobranie: [Instalacja](installation.md). Zmiana modelu = opisy od nowa. |
+| `clip_sec` | `10` | Długość klipu docinanego dla wydarzenia, którego nie pokazuje żaden inny. |
+
 ### `[insta360]`
 
 | Klucz | Domyślnie | Opis |
@@ -242,6 +251,15 @@ Changing the model (or a missing model hash) invalidates the whole scan cache �
 | `cam_pattern` | *(empty)* | Order of the cameras, e.g. `ababab`: `a` = the camera looking ahead (helmet), `b` = the one looking sideways and back (back together with 360). Holds for every ordinary shot and the opening; photos and phone clips use no letter. Stronger than `max_consecutive_cam`. A shot is never longer than most clips of the camera whose turn it is. Departures and their reasons are in the Build Timeline log. Empty = automatic. |
 | `chronology` | `false` | `true`: the film follows the hours of recording, photos and phone clips at their time of day. `false`: the hour has no say, every shot is picked from the whole day to suit the music. In Studio: Project > Render > Chronology. |
 | `climb_story` | `true` | A gravel road up to a summit closes the film as a story: 4-6 shots in the order of the ride (start of the gravel, climb, summit), also without chronology. The last shot is a video of the summit, right before it plays one photo taken there, if any is selected. Footage of that road plays nowhere else but in the opening (a star wins). Analyze finds the road in the pictures of the first camera and cuts the clips both cameras lack (numbers from 501). A climb is 1.5 min of gravel, a stop of 3 min or more and 1.5 min of gravel again. With more than an hour of gravel in the day, no such stop or too few clips the film goes without the story, and the log says why. |
+
+### `[events]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | The list of events at the end of Analyze and their shots in the film. `false` = no step, and the film ignores a list that exists. |
+| `server` | `/opt/llama/llama-server` | The llama.cpp server, part of the image. |
+| `model` | `~/.cache/ai-autoedit/models/qwen3.5-9b-q4_k_m.gguf` | The weights, with `<name>.mmproj.gguf` beside them. Download: [Installation](installation.md). Another model = all descriptions again. |
+| `clip_sec` | `10` | Length of a clip cut for an event that no other clip shows. |
 
 ### `[insta360]`
 

@@ -15,6 +15,7 @@ Pipeline zamienia surowy materiał z całego dnia w highlight reel bez ręcznego
 | 5 | Scoring CLIP na GPU — CLIP-first: model z `[clip_scan]` (domyślnie SigLIP2 SO400M); Traditional: model z `[clip_scoring]` → `scene_scores.csv` / `scene_scores_allcam.csv` |
 | 5b | GPS annotation (opcjonalne) — exiftool extraktuje ścieżkę GPS z plików Insta360; prędkość i kąt obrotu per scena dodawane do CSV jako `gps_speed_max`, `gps_turn_max`; blendowane ze score CLIP gdy `gps_weight > 0` |
 | 5c | Szuter (CLIP-first) — klatka co 10 s z pierwszej kamery porównana z opisami szutru i asfaltu (`gravel.py`); szutrowy podjazd na szczyt dostaje dodatkowe klipy do historii na końcu filmu → `gravel.json` |
+| 5d | Wydarzenia dnia (CLIP-first) — ostatni krok: model wizyjny na tej maszynie opisuje ujęcie co ok. 2 minuty, program układa z tego listę najwyżej 8 wydarzeń, a brakujące klipy są docinane → `events.json` |
 
 Wyniki kroków 1–5 są cache'owane — ponowne uruchomienie pomija już przetworzone etapy.
 
@@ -181,6 +182,30 @@ src/edit_plan.py     choose_opening()   → first 4 shots
 
 **Phone clips and photos** have places of their own where they belong in the day, photos in the calmest part nearby. Of two from one moment that show nearly the same only the prettier one plays; two that show something else both play, close together. A photo without an EXIF time and zone gets a place in its equal part of the film. They are at least 10 s apart; without room the spacing shrinks to 4 s, then the lowest-rated phone clip goes. One stop (up to 10 min) gives one clip, a second only when it shows something clearly different.
 
+**Wydarzenia dnia** (`src/events_scan.py`, `src/day_events.py`): model mówi tylko, co widać na pojedynczym ujęciu (4 klatki po 960 px). Oprócz ujęć co 2 minuty ogląda po kilka miejsc, które embeddingi z oceny klatek (`event_texts.npz`) uznają za podobne do mostu, promu, zwierząt itp., bo krótkie rzeczy wypadają między próbkami. O tym, co jest wydarzeniem, decyduje program:
+
+- Waga: przełęcz, szczyt, punkt widokowy, serpentyny; potem prom, most, tunel na przełęczy; potem szuter, przejazd przez wodę, zwierzęta, burza, śnieg, zachód słońca, zabytek i charakterystyczne miasteczko, ludzie, jedzenie, nocleg. Waga jest mnożona przez rzadkość tego dnia. Czas trwania się nie liczy.
+- Myjnie, stacje paliw, zwykłe miasteczka, zwykłe tunele oraz wiadukty nad autostradą nie są wydarzeniami.
+- Z GPS o przełęczach, szczytach i serpentynach decyduje ślad: najwyższy punkt co najmniej 150 m ponad obiema stronami, nazwa z pliku `src/places.tsv.gz`. Bez GPS przełęcz albo szczyt muszą pokazać co najmniej 3 ujęcia, a serpentyny, szuter i zachód słońca co najmniej 2, w odstępach do 10 minut.
+- Zachód słońca liczy się tylko, gdy słońce jest nisko (z daty i pozycji, bez GPS z szerokiego przybliżenia). Ujęcie w pełnym świetle o godzinie, w której jest noc, ma złą godzinę i nie tworzy wydarzenia.
+- Ludzie liczą się tylko na postoju, śnieg tylko przy drodze (nie na szczytach w oddali), a serpentyny i przełęcz z jednego podjazdu to jedno wydarzenie.
+- Szuter potwierdza pomiar z `gravel.py`, bo jasny asfalt myli model. Podjazd na szczyt jest jednym wydarzeniem.
+- Potem model ogląda po kilka klipów i zdjęć z czasu każdego wydarzenia i mówi, czy naprawdę je widać. Wydarzenie, którego nikt by na nich nie rozpoznał, odpada, chyba że wiadomo o nim z GPS. Gdy żaden klip go nie pokazuje, a nagranie tak, klip jest docinany (numery od 801).
+
+Każde wydarzenie dostaje w filmie jedno ujęcie, dwa najważniejsze mogą dostać po dwa, razem najwyżej jedną trzecią filmu; zdjęcie i ujęcie otwarcia też się liczą. Zostają bez zmian bany i gwiazdki, `cam_pattern`, reguła o miejscach i podjazd zamykający film. Klip wydarzenia nie odpada jako najsłabszy ani podobny, ale zbanowany lub za ciemny nie wchodzi. Log Build Timeline podaje przy każdym wydarzeniu sekundę filmu albo powód, dlaczego go nie ma. Listę pokazuje Studio (◈ Wydarzenia); usunięte wydarzenie nie wraca po kolejnym Analyze. Bez `events.json` film jest taki sam jak wcześniej.
+
+**Events of the day** (`src/events_scan.py`, `src/day_events.py`): the model only says what a single shot shows (4 frames, 960 px). Besides the shots every 2 minutes it looks at a few places that the embeddings of the frame scores (`event_texts.npz`) find similar to a bridge, a ferry, animals and so on, because short things fall between the samples. What counts as an event is up to the program:
+
+- Weight: pass, summit, viewpoint, hairpins; then ferry, bridge, tunnel on a pass; then gravel, water crossing, animals, storm, snow, sunset, landmark and a town with character, people, food, lodging. It is multiplied by how rare that was this day. Length does not count.
+- Car washes, petrol stations, ordinary towns, ordinary tunnels and bridges over a motorway are no events.
+- With GPS the track decides about passes, summits and hairpins: a high point at least 150 m above both sides, with a name from `src/places.tsv.gz`. Without GPS a pass or a summit needs 3 shots that say so, hairpins, gravel and a sunset 2, at most 10 minutes apart.
+- A sunset counts only with a low sun (from the date and position, without GPS from a wide guess). A shot in daylight at an hour that is night has a wrong clock and makes no event.
+- People count only at a stop, snow only beside the road (not on distant peaks), and the hairpins and the pass of one climb are one event.
+- Gravel needs the measure of `gravel.py`, pale asphalt fools the model. The climb to a summit is one event.
+- Then the model looks at a few clips and photos from the time of each event and says whether they really show it. An event nobody would recognise on them is dropped, unless GPS knows of it. When no clip shows it but the recording does, a clip is cut (numbers from 801).
+
+Every event gets one shot of the film, the two most important may get two, all together at most a third of the film; a photo and a shot of the opening count. Bans and stars, `cam_pattern`, the rule about places and the climb that closes the film stay as they are. The clip of an event is not dropped as one of the weakest or as a twin, but a banned or dark one stays out. The Build Timeline log tells for each event its second of the film or why it is not there. Studio shows the list (◈ Events); a removed event stays out after another Analyze. Without `events.json` the film is the same as before.
+
 **Obraz** (`src/picture.py`): każda kamera dostaje jedną stałą korektę na projekt, liczoną z klatek dziennych nagranych w tej samej chwili (asfalt i zieleń; tunele i noc pominięte), z ograniczoną siłą. Wartości są w logu i w `camera_looks.json`. Zdjęcia i telefon zostają bez zmian, tak samo projekt z jedną kamerą. Co nie wypełnia 16:9, dostaje w tle własną kopię, powiększoną, rozmytą i przyciemnioną. Film, podglądy i shorty używają tych samych filtrów.
 
 **Picture** (`src/picture.py`): every camera gets one fixed correction per project, measured on daylight frames taken at the same moments (asphalt and greenery; no tunnels, no night), with limited strength. The values are in the log and in `camera_looks.json`. Photos and the phone stay as they are, and so does a project with one camera. Whatever does not fill 16:9 gets an enlarged, blurred and darker copy of itself behind it. The film, the previews and the shorts use the same filters.
@@ -222,6 +247,11 @@ projekt/
     ├── analyze_result.json                 ← cache wyników analizy (threshold, cam_ratio…)
     ├── scene_embeddings.npz                ← embeddingi peaków + metadane model/pretrained (dla mood_score)
     ├── frame_scores.json                   ← CLIP, estetyka i ostrość co 1,5 s każdego klipu
+    ├── events.json                         ← wydarzenia dnia, także te usunięte w Studio
+    ├── event_texts.npz                     ← teksty, po których szukane są krótkie wydarzenia
+    ├── event_notes.json                    ← odpowiedzi modelu (cache na nagranie)
+    ├── event_clips.json                    ← klipy docięte dla wydarzeń (numery od 801)
+    ├── event_pictures/                     ← miniatury do listy w Studio
     └── gps_index.json                      ← cache GPS (speed/turn per scena, gdy gps_weight > 0)
 ```
 
@@ -242,6 +272,7 @@ The pipeline turns a full day of raw footage into a highlight reel without manua
 | 5 | CLIP scoring on GPU — CLIP-first: `[clip_scan]` model (default SigLIP2 SO400M); Traditional: `[clip_scoring]` model → `scene_scores.csv` / `scene_scores_allcam.csv` |
 | 5b | GPS annotation (optional) — exiftool extracts GPS track from Insta360 MP4s; per-scene speed + turn rate added to CSV; blended into CLIP score when `gps_weight > 0` |
 | 5c | Gravel (CLIP-first) — a frame every 10 s of the first camera compared with texts about gravel and asphalt (`gravel.py`); a gravel road up to a summit gets more clips for the story that closes the film → `gravel.json` |
+| 5d | Events of the day (CLIP-first) — the last step: a vision model on this machine describes a shot about every 2 minutes, the program makes a list of up to 8 events out of that, and missing clips are cut → `events.json` |
 
 Steps 1–5 results are cached — rerunning skips already-processed stages.
 
@@ -354,5 +385,10 @@ project/
     ├── selected_scenes.txt                ← ffmpeg concat list
     ├── manual_overrides.json              ← Select scenes overrides
     ├── analyze_result.json               ← analysis cache (threshold, cam_ratio…)
+    ├── events.json                       ← events of the day, with those removed in Studio
+    ├── event_texts.npz                   ← texts used to look for short events
+    ├── event_notes.json                  ← answers of the model (cache by recording)
+    ├── event_clips.json                  ← clips cut for events (numbers from 801)
+    ├── event_pictures/                   ← thumbnails for the list in Studio
     └── gps_index.json                    ← GPS cache (speed/turn per scene, when gps_weight > 0)
 ```

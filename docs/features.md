@@ -16,6 +16,7 @@ Status legend: ✅ Done · 🔄 In progress · 💡 Planned · ❌ Not planned
 | Threshold-based scene selection | ✅ | per-file cap, camera balance; Traditional mode only; instant client-side binary search |
 | GPS speed/turn scoring | ✅ | exiftool GPS extraction, Haversine speed+bearing, `gps_weight` blends into CLIP score |
 | Music-driven render | ✅ | shots of 3-6 s cut exactly on beats, one plan for the whole film (quality along every clip, order of the day, cameras taking turns, the most beautiful views first, best shots in the loudest parts and finale), cameras matched in colour, blurred background behind upright pictures, places for phone clips and photos, camera cut pattern, `include`/`ban`, ban propagated to other cameras by corrected recording time |
+| Events of the day | ✅ | a local vision model describes the day in Analyze (3-23 min for the first time, by the length of the day), the program makes a list of up to 8 events, every one gets a shot of the film; ◈ Events in Studio shows them and removes mistakes |
 | Taste | ✅ | Taste window (♥ next to the project list): rate pairs of 4 s clips from all projects, from 150 ratings on learn a small model from them; films use it only when it agrees with you clearly more often than the present quality |
 | Multi-cam sync (timestamp + clock offset) | ✅ | MP4 creation_time fallback |
 | Intro / outro overlay | ✅ | full-res frame from autocut clip (not thumbnail) |

@@ -48,6 +48,18 @@ Webapp dostępna pod: **http://0.0.0.0:8000**
 docker compose build && docker compose up -d
 ```
 
+### 5. Model do wydarzeń dnia (opcjonalny)
+
+Ostatni krok Analyze używa modelu Qwen3.5 9B (Apache 2.0). Program, który go uruchamia (llama.cpp, MIT), jest w obrazie, a wagi pobiera się raz, 6,6 GB:
+
+```bash
+mkdir -p ~/.cache/ai-autoedit/models
+curl -L -o ~/.cache/ai-autoedit/models/qwen3.5-9b-q4_k_m.gguf https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf
+curl -L -o ~/.cache/ai-autoedit/models/qwen3.5-9b-q4_k_m.mmproj.gguf https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf
+```
+
+Potrzeba ok. 7 GB wolnej pamięci na karcie. Bez wag krok jest pomijany, a log to mówi. Katalog musi istnieć przed `docker compose up`, inaczej Docker założy go jako root. Nic nie wychodzi z maszyny. Lżejsza wersja (4,2 GB na karcie) to te same dwa pliki z `Qwen3.5-4B-GGUF` i `model` w `[events]`.
+
 ---
 
 ### Konfiguracja ffmpeg
@@ -121,6 +133,18 @@ Webapp available at: **http://0.0.0.0:8000**
 ```bash
 docker compose build && docker compose up -d
 ```
+
+### 5. Model for the events of the day (optional)
+
+The last step of Analyze uses Qwen3.5 9B (Apache 2.0). The program that runs it (llama.cpp, MIT) is in the image, the weights are downloaded once, 6.6 GB:
+
+```bash
+mkdir -p ~/.cache/ai-autoedit/models
+curl -L -o ~/.cache/ai-autoedit/models/qwen3.5-9b-q4_k_m.gguf https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf
+curl -L -o ~/.cache/ai-autoedit/models/qwen3.5-9b-q4_k_m.mmproj.gguf https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf
+```
+
+It needs about 7 GB of free memory on the card. Without the weights the step is skipped and the log says so. The directory has to exist before `docker compose up`, or Docker makes it as root. Nothing leaves the machine. A lighter version (4.2 GB on the card) is the same two files of `Qwen3.5-4B-GGUF` and `model` in `[events]`.
 
 ---
 

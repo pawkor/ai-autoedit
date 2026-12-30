@@ -5053,3 +5053,440 @@ class TestScanParamsAsNumbers:
     def test_without_a_saved_scan_the_id_does_not_depend_on_the_writing(self):
         import pipeline
         assert pipeline._params_id("", "2.5", 30.0) == pipeline._params_id("", 2.5, "30") == self.ids("2.5", "30")
+
+
+def _shot(clock, road="curves", events=(), unique=1, view="none", text="a road", light=120.0, extra=False, day=1777334400, **more):
+    """A described shot of 2026-04-28, clock in UTC."""
+    h, m = map(int, clock.split(":"))
+    return {"epoch": day + h * 3600 + m * 60.0, "road": road, "events": list(events), "unique": unique, "view": view, "light": light,
+            "description": text, "extra": extra, "source": "VID", "t": h * 3600 + m * 60.0, "camera": "helmet", **more}
+
+
+def _day(*special):
+    """An ordinary day, a shot every two minutes from 6 to 18, with some replaced."""
+    ordinary = [_shot(f"{h:02d}:{m:02d}") for h in range(6, 18) for m in range(0, 60, 2)]
+    shots = {s["epoch"]: s for s in [*ordinary, *special]}
+    return [shots[t] for t in sorted(shots)]
+
+
+class TestDayEvents:
+    """The list of events is made by the program, from what a model says of single shots."""
+
+    def _find(self, *special, gravel=lambda s: None, where=lambda t: None, **more):
+        import day_events
+        shots = _day(*special)
+        day_events.mark(shots, gravel, where)
+        return day_events.find(shots, **more)
+
+    def test_ordinary_day_has_none(self):
+        assert self._find() == []
+
+    def test_ferry_is_one_event_however_long(self):
+        long = [_shot(f"10:{m:02d}", "ferry", ["ferry"], 3) for m in range(30, 52, 2)]
+        (e,), (short, *_) = self._find(*long), self._find(*long[:2])
+        assert e["kinds"] == ["ferry"] and (e["to"] - e["from"]) == 1200
+        assert e["score"] <= short["score"] * 1.3          # its length hardly counts
+
+    def test_order_of_importance(self):
+        found = self._find(_shot("08:00", "ferry", ["ferry"], 5), _shot("09:00", events=["viewpoint"], unique=5),
+                           _shot("10:00", events=["animals"], unique=5))
+        assert [e["kinds"][0] for e in found] == ["viewpoint", "ferry", "animals"]
+
+    def test_plain_town_petrol_station_and_car_wash_are_no_events(self):
+        assert self._find(_shot("08:00", "town", ["town"], 5, text="A street with shops."),
+                          _shot("09:00", "parking", ["people", "landmark"], 5, text="Riders at a petrol station."),
+                          _shot("10:00", "parking", ["landmark"], 5, text="Two motorcycles at a Clean & Go motorcycle wash station.")) == []
+
+    def test_town_with_a_church_is(self):
+        (e,) = self._find(_shot("14:24", "town", ["town"], 3, text="A square with a red church."))
+        assert e["kinds"] == ["landmark"]
+
+    def test_motorway_bridges_and_tunnels(self):
+        way = [_shot(f"07:{m:02d}", "motorway") for m in range(0, 40, 2)]
+        way[5] |= {"events": ["bridge"], "unique": 4, "description": "passing under a bridge"}
+        way[9] |= {"events": ["tunnel"], "unique": 4}
+        assert self._find(*way) == []
+        way[15] |= {"road": "bridge", "events": ["bridge"], "unique": 4, "description": "a large cable-stayed bridge"}
+        assert [e["kinds"] for e in self._find(*way)] == [["bridge"]]
+
+    def test_tunnel_only_on_a_pass(self):
+        dark = _shot("12:10", "curves", light=5.0)
+        assert self._find(dark) == []
+        top = [_shot(f"12:{m:02d}", events=["pass"], view="mountains", unique=4) for m in (0, 2, 4)]
+        assert {k for e in self._find(dark, *top) for k in e["kinds"]} == {"pass", "tunnel"}
+
+    def test_pass_by_the_model_alone_needs_three_shots(self):
+        two = [_shot(f"12:{m:02d}", events=["pass"], unique=5) for m in (0, 2)]
+        assert self._find(*two) == []
+        assert self._find(*two, _shot("12:30", events=["pass"], unique=5)) == []       # too far away
+        assert len(self._find(*two, _shot("12:06", events=["pass"], unique=5))) == 1
+
+    def test_sunset_only_at_its_hour(self):
+        noon = [_shot(f"15:{m:02d}", events=["sunset"], unique=5) for m in (0, 2)]
+        assert self._find(*noon) == []
+        late = [_shot(f"17:{m:02d}", events=["sunset"], unique=5) for m in (50, 52)]
+        assert [e["kinds"] for e in self._find(*late)] == [["sunset"]]
+        north = lambda t: (62.0, 10.0)
+        assert self._find(*late, where=north) == []         # still high up there
+
+    def test_sun_height(self):
+        import day_events
+        noon = 1782043200 + 0                                                    # 2026-06-21 12:00 UTC
+        assert abs(day_events.sun_height(noon, 51.48, 0.0) - 61.9) < 0.5
+        assert abs(day_events.sun_height(noon + 43200, 51.48, 0.0) + 15.1) < 0.6
+
+    def test_daylight_at_midnight_is_a_wrong_hour(self):
+        shot = _shot("00:27", events=["landmark"], unique=5, text="a lighthouse", extra=True)
+        assert self._find(shot) == []
+        assert len(self._find({**shot, "epoch": shot["epoch"] + 12 * 3600})) == 1
+
+    def test_pale_asphalt_is_not_gravel(self):
+        pale = [_shot(f"10:{m:02d}", "gravel", ["gravel"], 4) for m in (0, 2, 4)]
+        assert self._find(*pale, gravel=lambda s: False) == []
+        assert len(self._find(*pale, gravel=lambda s: s["road"] == "gravel")) == 1
+
+    def test_gravel_climb_is_one_event(self):
+        climb = [_shot(f"13:{m:02d}", "gravel", ["gravel", "summit", "viewpoint"], 5) for m in range(30, 50, 2)]
+        ride = {"start": climb[0]["epoch"], "end": climb[-1]["epoch"]}
+        (e,) = self._find(*climb, _shot("13:24", events=["summit"], unique=5, extra=True), climb=ride)
+        assert e["climb"] and e["kinds"][:2] == ["gravel", "summit"]
+
+    def _track(self, heights, day=1777334400 + 12 * 3600):
+        return [{"ts": day + 10.0 * i, "lat": 47.0 + i * 1e-4, "lon": 12.0, "alt": h} for i, h in enumerate(heights)]
+
+    def test_high_points_and_their_names(self):
+        import day_events
+        up = list(range(1000, 2000, 10))
+        points = self._track(up + up[::-1] + up[:10])
+        (top,) = day_events.high_points(points)
+        assert top["alt"] == 1990 and top["from"] < top["at"] < top["to"]
+        here = (top["lat"], top["lon"])
+        assert day_events.name_of(top, [(*here, "summit", "Peak"), (here[0] + 0.004, here[1], "pass", "The Pass")]) == ("pass", "The Pass")
+        assert day_events.name_of(top, [(here[0] + 0.1, here[1], "pass", "Far")]) == ("pass", "")
+        assert day_events.high_points(self._track(up)) == []        # never came down
+
+    def test_gps_decides_about_passes(self):
+        up = list(range(1000, 2000, 10))
+        points = self._track(up + up[::-1])
+        told = [_shot(f"12:{m:02d}", events=["pass"], unique=5) for m in (0, 2, 4, 6)]
+        (e,) = self._find(*told, points=points)
+        assert e["known_by"] == ["gps"] and e["alt"] == 1990
+
+    def test_bends_of_a_pass_belong_to_it(self, monkeypatch):
+        import day_events
+        up = list(range(1000, 2000, 10))
+        points = self._track(up + up[::-1])
+        top = points[0]["ts"] + 990
+        monkeypatch.setattr(day_events, "hairpins", lambda p: [[top - 500 + 20 * i for i in range(6)], [top + 5000, top + 5100]])
+        first, *others = self._find(points=points)
+        assert first["alt"] == 1990 and set(first["kinds"]) == {"pass", "hairpins"} and first["from"] == top - 500
+        assert [e["kinds"] for e in others] == [["hairpins"]]           # an hour later: another road
+
+    def test_hairpins(self):
+        import math
+        import day_events
+        points, lat, lon, t = [], 47.0, 12.0, 0.0
+        for leg in range(9):                    # to and fro across the slope
+            for _ in range(15):
+                lon += (1 if leg % 2 == 0 else -1) * 15 / (111_000 * math.cos(math.radians(47)))
+                points.append({"ts": (t := t + 1.5), "lat": lat, "lon": lon, "alt": 1000.0 + leg})
+            for _ in range(2):
+                lat += 15 / 111_000
+                points.append({"ts": (t := t + 1.5), "lat": lat, "lon": lon, "alt": 1000.0 + leg})
+        (group,) = day_events.hairpins(points)
+        assert len(group) == 8
+        straight = [{"ts": i * 1.5, "lat": 47 + i * 2e-4, "lon": 12.0, "alt": 1000.0} for i in range(200)]
+        assert day_events.hairpins(straight) == []
+
+
+class TestEventsInFilm:
+    """Each event gets a shot, never more than a third of the film."""
+
+    def _clip(self, scene, source="s", role="a", time=0.0, dur=10.0, way=""):
+        return {"scene": scene, "source": source, "role": role, "time": time, "duration": dur, "way_360": way}
+
+    def _event(self, id, *seen, photos=(), **more):
+        return {"id": id, "clips": [{"scene": s, "at": [src, at], "view": "", "shows": n} for s, src, at, n in seen],
+                "photos": [{"path": p, "shows": 3} for p in photos], **more}
+
+    def _reserve(self, events, clips, there=(), slots=10, room=None, full=lambda c, chosen: False, starts=None):
+        import day_events
+        day_events.link(events, clips, starts or {c["scene"]: 0.0 for c in clips})
+        return day_events.reserve(events, clips, set(there), slots, room or {"a": 9, "b": 9}, lambda c: 0.5, full)
+
+    def test_clip_is_found_by_its_moment_not_its_number(self):
+        e = self._event("x", ("s-clip-003", "s", 105.0, 3))
+        clips = [self._clip("s-clip-003"), self._clip("s-clip-007")]
+        moments, _ = self._reserve([e], clips, starts={"s-clip-003": 0.0, "s-clip-007": 100.0})
+        assert moments == {"s-clip-007": 5.0}
+
+    def test_other_view_of_the_moment_does_not_count(self):
+        e = self._event("x", ("s-clip-001", "s", 5.0, 3))
+        assert self._reserve([e], [self._clip("s-clip-001", way="left")]) == ({}, {"x": "gone"})
+
+    def test_two_shots_only_for_the_most_important(self):
+        events = [self._event(n, (f"{n}1", n, 5.0, 3), (f"{n}2", n, 105.0, 3)) for n in "pqr"]
+        clips = [self._clip(f"{n}{i}", n, time=1000.0 * k + 100 * i) for k, n in enumerate("pqr") for i in (1, 2)]
+        starts = {c["scene"]: 0.0 if c["scene"][1] == "1" else 100.0 for c in clips}
+        moments, why = self._reserve(events, clips, starts=starts)
+        assert sorted(moments) == ["p1", "p2", "q1", "q2", "r1"] and not why
+
+    def test_least_important_go_first_when_there_is_no_room(self):
+        events = [self._event(n, (n, n, 5.0, 3)) for n in "pqr"]
+        moments, why = self._reserve(events, [self._clip(n, n) for n in "pqr"], slots=2)
+        assert sorted(moments) == ["p", "q"] and why == {"r": "room"}
+
+    def test_photo_in_the_film_is_enough(self):
+        e = self._event("x", ("a", "s", 5.0, 2), photos=["/p.jpg"])
+        assert self._reserve([e], [self._clip("a")], there={"/p.jpg"}) == ({}, {})
+
+    def test_clearer_view_wins_and_places_are_not_crowded(self):
+        e = self._event("x", ("a", "s", 5.0, 2), ("b", "t", 5.0, 3))
+        clips = [self._clip("a"), self._clip("b", "t")]
+        assert list(self._reserve([e], clips)[0]) == ["b"]
+        assert list(self._reserve([e], clips, full=lambda c, chosen: c["scene"] == "b")[0]) == ["a"]
+        assert self._reserve([e], clips, full=lambda c, chosen: True)[1] == {"x": "place"}
+
+    def test_every_reason_can_be_told(self):
+        import re
+        from pathlib import Path
+        import day_events
+        text = (Path(__file__).parent.parent / "webapp/static/js/app.js").read_text()
+        for key in [f"ev_why_{k}" for k in day_events.WHY] + [f"ev_{k.replace(' ', '_')}" for k in day_events.KINDS]:
+            assert len(re.findall(rf"'m\.{key}':", text)) == 2, key
+
+    def test_window_holds_the_moment(self):
+        import numpy as np
+        import edit_plan
+        t = np.arange(0.75, 10, 1.5)
+        clip = {"duration": 10.0, "q_t": t, "q": np.where(t < 4, 1.0, 0.0)}
+        _, ss = edit_plan.window_with(clip, 3.0, 0.5, 9.0)
+        assert ss <= 9.0 <= ss + 3.0
+
+    def test_cut_clips_are_kept_apart(self):
+        import day_events
+        import gravel
+        assert day_events.is_cut("VID-clip-801") and not day_events.is_cut("VID-clip-501") and not day_events.is_cut("VID-clip-012")
+        assert gravel.is_extra("VID-clip-801")          # never an ordinary shot
+
+
+class TestEventsScan:
+    """The step of Analyze around the model."""
+
+    class Fake:
+        """Stands in for shot_model.Model."""
+
+        def __init__(self, fail_after=None):
+            import types
+            self.asked, self.closed, self.fail_after = 0, False, fail_after
+            self.process = types.SimpleNamespace(poll=lambda: None)
+
+        def __enter__(self):
+            return self
+
+        def close(self):
+            self.closed = True
+
+        def describe(self, pictures, clock=""):
+            from shot_model import ModelError
+            self.asked += 1
+            if self.fail_after is not None and self.asked > self.fail_after:
+                raise ModelError("out of memory")
+            return {"description": "a road", "road": "curves", "events": [], "view": "none", "flaws": [], "unique": 1}
+
+    def _shots(self, tmp_path, n=4):
+        f = tmp_path / "VID_1.mp4"
+        if not f.exists():
+            f.write_bytes(b"x")
+        return [{"file": f, "at": [i, i + 1], "epoch": 1e9 + i} for i in range(n)]
+
+    @pytest.fixture
+    def picture_bytes(self):
+        import io
+        from PIL import Image
+        out = io.BytesIO()
+        Image.new("RGB", (64, 36), (120, 120, 120)).save(out, "JPEG")
+        return [out.getvalue()]
+
+    def _run(self, tmp_path, shots, model, picture_bytes, key="k"):
+        import time
+        import events_scan as es
+        with es.Looker(es.Notes(tmp_path, key), lambda: model, lambda s: picture_bytes, time.time()) as look:
+            try:
+                return es.describe_all(shots, look)
+            finally:
+                look.notes.save()
+
+    def test_only_new_shots_are_described(self, tmp_path, picture_bytes):
+        shots = self._shots(tmp_path)
+        first, again, more = self.Fake(), self.Fake(), self.Fake()
+        assert len(self._run(tmp_path, shots, first, picture_bytes)) == 4 and first.asked == 4 and first.closed
+        assert len(self._run(tmp_path, shots, again, picture_bytes)) == 4 and again.asked == 0
+        self._run(tmp_path, self._shots(tmp_path, 6), more, picture_bytes)
+        assert more.asked == 2
+
+    def test_another_model_or_prompt_starts_over(self, tmp_path, picture_bytes):
+        self._run(tmp_path, self._shots(tmp_path), self.Fake(), picture_bytes)
+        other = self.Fake()
+        self._run(tmp_path, self._shots(tmp_path), other, picture_bytes, key="other")
+        assert other.asked == 4
+
+    def test_changed_recording_is_looked_at_again(self, tmp_path, picture_bytes):
+        self._run(tmp_path, self._shots(tmp_path), self.Fake(), picture_bytes)
+        shots = self._shots(tmp_path)
+        shots[0]["file"].write_bytes(b"longer")
+        other = self.Fake()
+        self._run(tmp_path, shots, other, picture_bytes)
+        assert other.asked == 4
+
+    def test_failing_model_stops_the_step_and_keeps_what_is_ready(self, tmp_path, picture_bytes):
+        from shot_model import ModelError
+        model = self.Fake(fail_after=2)
+        with pytest.raises(ModelError):
+            self._run(tmp_path, self._shots(tmp_path, 9), model, picture_bytes)
+        assert model.asked == 5 and model.closed            # three failures in a row are enough
+        later = self.Fake()
+        self._run(tmp_path, self._shots(tmp_path, 9), later, picture_bytes)
+        assert later.asked == 7
+
+    def test_time_limit(self, tmp_path, picture_bytes, monkeypatch):
+        import events_scan as es
+        from shot_model import ModelError
+        monkeypatch.setattr(es, "LIMIT_SEC", -1.0)
+        with pytest.raises(ModelError, match="minutes"):
+            self._run(tmp_path, self._shots(tmp_path), self.Fake(), picture_bytes)
+
+    def test_missing_weights_are_told(self, tmp_path, capsys, monkeypatch):
+        import sys
+        import day_events
+        import events_scan as es
+        (tmp_path / "_autoframe").mkdir()
+        (tmp_path / "config.ini").write_text(f"[events]\nserver = {tmp_path}/none\nmodel = {tmp_path}/none.gguf\n")
+        monkeypatch.setattr(sys, "argv", ["events_scan.py", str(tmp_path)])
+        assert es.main() == 1
+        last = capsys.readouterr().out.strip().splitlines()[-1]
+        assert last.startswith(day_events.FAILED) and "is missing" in last and "there is no list" in last
+        assert not (tmp_path / "_autoframe" / day_events.FILE).exists()
+
+    def test_every_recording_gets_a_shot(self):
+        import events_scan as es
+        assert es.middles(30) == [15.0] and len(es.middles(1200)) == 10
+        for dur in (2.0, 8.0, 30.0, 600.0):
+            at = es.spots(dur / 2, dur)
+            assert len(at) == 4 and 0 <= at[0] < at[-1] <= dur
+
+    def test_hints_point_at_what_the_samples_miss(self):
+        import events_scan as es
+        road, bridge, ferry = np.eye(3)
+        texts = {"": road[None], "bridge": bridge[None], "ferry": ferry[None]}
+        clips = [{"scene": f"c{i}", "epoch": 100.0 * i, "dur": 6.0} for i in range(20)]
+        look = {c["scene"]: np.tile(road, (4, 1)) for c in clips}
+        look["c7"], look["c8"], look["c15"] = np.tile(bridge, (4, 1)), np.tile(0.9 * bridge + 0.1 * road, (4, 1)), np.tile(ferry, (4, 1))
+        look["c15"][:2] = road
+        assert [(c["scene"], t) for c, t in es.hints(clips, look, texts)] == [("c7", 0.75), ("c15", 3.75)]      # c8 is the same bridge
+        assert es.hints(clips, {}, texts) == []
+
+    def test_second_camera_fills_the_gaps_of_the_first(self, tmp_path):
+        from pathlib import Path
+        import events_scan as es
+        files = {"h1": Path("h1"), "b1": Path("b1"), "b2": Path("b2"), "p": Path("p")}
+        cams = {"h1": "helmet", "b1": "back", "b2": "back", "p": "phone"}
+        epochs = {"h1": 0.0, "b1": 0.0, "b2": 5000.0, "p": 100.0}
+        shots = es.shots_of_day(files, cams, ["helmet", "back", "phone"], {"phone"}, epochs, lambda f: 240.0, [])
+        assert {s["source"] for s in shots} == {"h1", "b2", "p"} and all(s["extra"] == (s["source"] == "p") for s in shots)
+        alone = es.shots_of_day({"b2": files["b2"]}, cams, ["back"], set(), epochs, lambda f: 240.0, [])
+        assert len(alone) == 2
+
+    def test_cut_clips_keep_their_names(self):
+        import events_scan as es
+        make = lambda *ts: [{"clips": [], "cut": [{"source": "V", "ts": t, "shows": 3}]} for t in ts]
+        first = es.number_cuts(make(10.0, 20.0), {}, 10.0)
+        assert sorted(first) == ["V-clip-801", "V-clip-802"]
+        again = es.number_cuts(make(20.0, 30.0), first, 10.0)
+        assert again["V-clip-802"]["ts"] == 20.0 and again["V-clip-803"]["ts"] == 30.0
+
+    def test_removed_event_stays_out_and_can_be_put_back(self, tmp_path):
+        import day_events
+        e = {"id": "a", "kinds": ["bridge"], "from": 100.0, "to": 200.0}
+        day_events.write(tmp_path, {"events": [e, {**e, "id": "b", "kinds": ["ferry"]}], "cut": {}})
+        assert day_events.set_removed(tmp_path, "a", True) and not day_events.set_removed(tmp_path, "zz", True)
+        assert [x["id"] for x in day_events.for_film(tmp_path)] == ["b"]
+        assert day_events.same_event({"kinds": ["bridge", "people"], "from": 190.0, "to": 260.0}, e)
+        assert not day_events.same_event({"kinds": ["ferry"], "from": 100.0, "to": 200.0}, e)
+        day_events.set_removed(tmp_path, "a", False)
+        assert len(day_events.for_film(tmp_path)) == 2
+
+    def _server(self, tmp_path, body):
+        server, weights = tmp_path / "llama-server", tmp_path / "m.gguf"
+        server.write_text(f"#!{os.sys.executable}\n{body}")
+        server.chmod(0o755)
+        for f in (weights, tmp_path / "m.mmproj.gguf"):
+            f.write_bytes(b"x")
+        return server, weights
+
+    def test_model_that_cannot_start(self, tmp_path, monkeypatch):
+        import shot_model
+        monkeypatch.setattr(shot_model, "_free_mb", lambda: None)
+        server, weights = self._server(tmp_path, "print('load failed: out of memory'); raise SystemExit(1)")
+        with pytest.raises(shot_model.ModelError, match="out of memory"):
+            with shot_model.Model(server, weights):
+                pass
+
+    def test_full_card(self, tmp_path, monkeypatch):
+        import shot_model
+        monkeypatch.setattr(shot_model, "_free_mb", lambda: 100)
+        monkeypatch.setattr(shot_model, "ROOM_WAIT_SEC", 0.0)
+        with pytest.raises(shot_model.ModelError, match="not enough memory"):
+            with shot_model.Model(*self._server(tmp_path, "")):
+                pass
+
+    def test_model_dies_with_the_step(self, tmp_path):
+        """Cancelling Analyze kills events_scan.py, and the model must not outlive it."""
+        import signal
+        import subprocess
+        import sys
+        import time
+        server, weights = self._server(tmp_path, f"import os,time; open(r'{tmp_path}/pid','w').write(str(os.getpid())); time.sleep(60)")
+        src = str(Path(__file__).parent.parent / "src")
+        step = subprocess.Popen([sys.executable, "-c", f"import sys; sys.path.insert(0, {src!r})\nimport shot_model\n"
+                                 "from pathlib import Path\nshot_model._free_mb = lambda: None\n"
+                                 f"shot_model.Model(Path({str(server)!r}), Path({str(weights)!r})).__enter__()"])
+        pid = tmp_path / "pid"
+        for _ in range(100):
+            if pid.exists() and pid.read_text():
+                break
+            time.sleep(0.1)
+        step.send_signal(signal.SIGKILL)            # even without a chance to clean up
+        step.wait()
+        for _ in range(50):
+            try:
+                state = Path(f"/proc/{pid.read_text()}/stat").read_text().split()[2]
+            except OSError:
+                return
+            if state == "Z":
+                return
+            time.sleep(0.1)
+        pytest.fail("the model is still running")
+
+
+class TestEventsEndpoints:
+    def test_remove_and_restore(self, tmp_path, monkeypatch):
+        import asyncio
+        import json
+        import types
+        from fastapi import HTTPException
+        jobs_router = pytest.importorskip("webapp.routers.jobs")
+        import day_events
+        job = types.SimpleNamespace(status="done", auto_dir=lambda: tmp_path)
+        monkeypatch.setitem(jobs_router.jobs, "ev", job)
+        day_events.write(tmp_path, {"events": [{"id": "a", "kinds": ["bridge"], "from": 1.0, "to": 2.0, "text": "t",
+                                                "picture": "event_pictures/a b.jpg"}], "cut": {}})
+        (tmp_path / "preview_sequence.json").write_text(json.dumps({"events": [{"id": "a", "shows": ["s"], "why": ""}]}))
+        (e,) = asyncio.run(jobs_router.get_events("ev"))["events"]
+        assert e["shows"] == ["s"] and not e["removed"] and e["picture_url"].endswith("a%20b.jpg")
+        asyncio.run(jobs_router.put_event("ev", "a", {"removed": True}))
+        assert asyncio.run(jobs_router.get_events("ev"))["events"][0]["removed"]
+        job.status = "running"
+        with pytest.raises(HTTPException) as busy:
+            asyncio.run(jobs_router.put_event("ev", "a", {"removed": False}))
+        assert busy.value.status_code == 409
