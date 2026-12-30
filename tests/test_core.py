@@ -809,17 +809,17 @@ class Test360Settings:
         return settings(cp)
 
     def test_defaults(self):
-        assert self.of() == {"jobs": 2, "forward": None, "stitch_size": "5760x2880", "clip_size": "2560x1440",
+        assert self.of() == {"jobs": 3, "accel": "auto", "forward": None, "stitch_size": "5760x2880", "clip_size": "2560x1440",
                              "clips": {"rear": 4, "left": 2, "right": 2}}
         assert self.of(jobs="", forward_yaw_deg="auto") == self.of()
 
     def test_values(self):
-        got = self.of(jobs="1", stitch_size="3840x1920", clip_size="1920x1080", forward_yaw_deg="-60",
+        got = self.of(jobs="1", accel="CPU", stitch_size="3840x1920", clip_size="1920x1080", forward_yaw_deg="-60",
                       clips="Rear: 3, right=1")
-        assert got == {"jobs": 1, "forward": 300.0, "stitch_size": "3840x1920", "clip_size": "1920x1080",
+        assert got == {"jobs": 1, "accel": "cpu", "forward": 300.0, "stitch_size": "3840x1920", "clip_size": "1920x1080",
                        "clips": {"rear": 3, "left": 0, "right": 1}}
 
-    @pytest.mark.parametrize("bad", [{"jobs": "0"}, {"jobs": "many"}, {"stitch_size": "3840x2160"},
+    @pytest.mark.parametrize("bad", [{"jobs": "0"}, {"jobs": "many"}, {"accel": "gpu"}, {"stitch_size": "3840x2160"},
                                      {"clip_size": "1920"}, {"clip_size": "1921x1081"}, {"forward_yaw_deg": "left"},
                                      {"clips": "rear 4, up 2"}, {"clips": "8"}, {"clips": "rear 0"}, {"clips": "4, left 2"}])
     def test_nonsense_is_named(self, bad):
@@ -829,23 +829,152 @@ class Test360Settings:
     def test_config_ini_is_valid(self):
         import insta360_scan as i
         cp = i.load_cfg(Path("/nonexistent"))
-        assert i.settings(cp)["jobs"] == 2 and i.settings(cp)["forward"] is None
-        assert all(cp.has_option("insta360", k) for k in ("jobs", "stitch_size", "clip_size", "clips"))
+        assert i.settings(cp)["jobs"] == 3 and i.settings(cp)["forward"] is None
+        assert all(cp.has_option("insta360", k) for k in ("jobs", "accel", "stitch_size", "clip_size", "clips"))
         assert i.settings(cp) == self.of()
 
 
-    def test_time_limit_grows_with_the_picture(self, tmp_path, monkeypatch):
-        import insta360_scan as i
-        limits = []
+class TestStitching:
+    """MediaSDK on the GPU with the CPU as backup, with a script in its place."""
 
-        def run(cmd, timeout, **k):
-            limits.append(timeout)
-            raise i.subprocess.TimeoutExpired(cmd, timeout)
-        monkeypatch.setattr(i.subprocess, "run", run)
-        wins, pair = [{"ts": 1.0}] * 8, {"vid00": "a", "vid10": "b"}
-        for size in ("3840x1920", "5760x2880"):
-            assert i.stitch_windows(tmp_path / "sdk", pair, wins, 30, 6, tmp_path / size, size) is None
-        assert limits[0] > 8 * 90 * 2 and limits[1] > 8 * 130 * 2
+    @pytest.fixture(autouse=True)
+    def sdk(self, tmp_path, monkeypatch, capsys):
+        import insta360_scan as i
+        from PIL import Image
+        self.i, self.tmp, self.capsys, self.wait = i, tmp_path, capsys, i.wait_for_room
+        Image.new("RGB", (64, 32), (90, 120, 150)).save(tmp_path / "frame.jpg")
+        Image.new("RGB", (64, 32)).save(tmp_path / "black.jpg")
+        monkeypatch.setattr(i, "STALL_SEC", 1)
+        monkeypatch.setattr(i, "wait_for_room", lambda: True)
+        self.stitcher = i.Stitcher()
+
+    def stitch(self, on_gpu, name="a", on_cpu="", windows=2):
+        """on_gpu, on_cpu: shell commands before a frame $i is written as $f."""
+        sdk = self.tmp / "sdk"
+        sdk.write_text(f"""#!/bin/sh
+while [ $# -gt 0 ]; do case $1 in -image_sequence_dir) d=$2;; -export_frame_index) all=$2;;
+  esac; shift; done
+case $__EGL_VENDOR_LIBRARY_FILENAMES in *nvidia*) on=gpu;; *) on=cpu;; esac
+echo "$on $all" >> {self.tmp}/runs
+echo "flowstate: ON"; echo "keyframeCodingPts_ empty"; echo "glGetError: GL_INVALID_VALUE"
+for i in $(echo $all | tr - " "); do f={self.tmp}/frame.jpg
+  if [ $on = gpu ]; then :; {on_gpu or ":"}; else :; {on_cpu or ":"}; fi
+  cp $f $d/$i.jpg; done
+""")
+        sdk.chmod(0o755)
+        (self.tmp / "runs").write_text("")
+        ready = self.i.stitch_windows(sdk, {"vid00": "a", "vid10": "b"}, [{"ts": 10.0 * k} for k in range(1, windows + 1)],
+                                      1, 3, self.tmp / name, self.stitcher)
+        there = {int(f.stem) for f in (self.tmp / name).glob("*.jpg")}
+        assert there == {n for idxs in ready.values() for n in idxs}
+        self.runs = [line.split() for line in (self.tmp / "runs").read_text().splitlines()]
+        return ready, self.capsys.readouterr().out
+
+    BOTH = {0: [10, 11, 12], 1: [20, 21, 22]}
+
+    def test_the_gpu_does_it_all(self):
+        ready, out = self.stitch("")
+        assert ready == self.BOTH and not out and self.stitcher.on_gpu
+        assert self.runs == [["gpu", "10-11-12-20-21-22"]]
+
+    def test_a_failed_gpu_is_not_tried_again(self):
+        ready, out = self.stitch("kill -11 $$")
+        assert ready == self.BOTH and [r[0] for r in self.runs] == ["gpu", "cpu"]
+        assert out.count("\n") == 1 and "MediaSDK crashed (signal 11)" in out and "keyframe" not in out
+        ready, out = self.stitch("", "b")
+        assert ready == self.BOTH and [r[0] for r in self.runs] == ["cpu"] and not out
+
+    def test_recordings_at_once_share_the_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.stitcher.give_up("first")
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(self.stitcher.give_up, "abcd"))
+        out = self.capsys.readouterr().out
+        assert out.count("GPU cannot be used") == 1 and "first" in out
+
+    def test_a_hanging_gpu_is_stopped_and_the_cpu_makes_the_rest(self):
+        ready, out = self.stitch('[ $i = 21 ] && exec sleep 60')
+        assert ready == self.BOTH and self.runs[1] == ["cpu", "20-21-22"]
+        assert "cannot be used: no new frame for 1 s" in out and out.count("\n") == 1
+
+    @pytest.mark.parametrize("then", ["exec sleep 60", ":"])
+    def test_nothing_made_without_memory_is_kept(self, then):
+        """The seam is worse then, and MediaSDK may even end as if all was well."""
+        ready, out = self.stitch(f'[ $i = 21 ] && echo "cuda error 2 :out of memory cudaMallocPitch" && {then}')
+        assert ready == self.BOTH and self.runs[1] == ["cpu", "10-11-12-20-21-22"]
+        assert "the card is out of memory" in out and out.count("\n") == 1
+
+    def test_waits_for_memory_but_not_for_ever(self, monkeypatch):
+        from types import SimpleNamespace
+        free, slept = [500, 500, 4000], []
+        monkeypatch.setattr(self.i, "_patience", [self.i.ROOM_WAIT_SEC])
+        monkeypatch.setattr(self.i.time, "sleep", slept.append)
+        monkeypatch.setattr(self.i.subprocess, "run",
+                            lambda *a, **k: SimpleNamespace(returncode=0, stdout=f"{free[0] if len(free) == 1 else free.pop(0)}\n"))
+        assert self.wait() and len(slept) == 2 and self.capsys.readouterr().out.count("waiting for") == 1
+        free[:] = [500]
+        assert not self.wait() and sum(slept) == self.i.ROOM_WAIT_SEC
+        assert not self.wait() and sum(slept) == self.i.ROOM_WAIT_SEC    # for the whole scan
+        free[:] = [500] * 100 + [4000]                                   # as long as it takes for our own
+        monkeypatch.setattr(self.i, "_running", {"another recording"})
+        assert self.wait()
+
+    def test_starts_one_after_the_other(self, monkeypatch):
+        """Two that look at the same free memory at once would both run out of it."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        looking, worst, lock = [0], [0], threading.Lock()
+
+        def wait():
+            with lock:
+                looking[0] += 1
+                worst[0] = max(worst[0], looking[0])
+            self.i.time.sleep(0.3)
+            with lock:
+                looking[0] -= 1
+            return True
+        monkeypatch.setattr(self.i, "wait_for_room", wait)
+        dirs = [self.tmp / n for n in "abc"]
+        for d in dirs:
+            d.mkdir()
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(lambda d: self.i.run_sdk(["sleep", "0.1"], d, self.i.GL_ON_GPU), dirs))
+        assert worst == [1] and not self.i._running and not self.i._starting.locked()
+
+    def test_nothing_is_started_without_memory(self, monkeypatch):
+        monkeypatch.setattr(self.i, "wait_for_room", lambda: False)
+        ready, out = self.stitch(":")
+        assert ready == {} and self.runs == [] and out.count("the card is out of memory") == 2
+
+    def test_a_frame_cut_short_does_not_count(self):
+        ready, _ = self.stitch('[ $i = 11 ] && head -c 200 $f > $d/$i.jpg && kill -9 $$')
+        assert ready == self.BOTH and self.runs[1][1] == "10-11-12-20-21-22"
+
+    def test_black_pictures_are_a_failure(self):
+        ready, out = self.stitch(f"f={self.tmp}/black.jpg")
+        assert ready == self.BOTH and "missing or black" in out and not self.stitcher.on_gpu
+
+    def test_what_neither_can_do_is_reported(self):
+        ready, out = self.stitch("exit 3", on_cpu='[ $i = 22 ] && echo "error: no model" && exit 0')
+        assert ready == {} and "2 window(s) not stitched: error: no model" in out
+        ready, out = self.stitch("", on_cpu='[ $i = 22 ] && exit 3')
+        assert ready == {0: self.BOTH[0]} and "1 window(s) not stitched: MediaSDK ended with code 3" in out
+
+    def test_no_driver_in_the_container(self, monkeypatch):
+        driver = self.tmp / "nvidia_egl.json"
+        monkeypatch.setattr(self.i, "GL_ON_GPU", str(driver))
+        driver.write_text('{"ICD": {"library_path": "libc.so.6"}}')
+        self.stitcher.check()
+        assert self.stitcher.on_gpu and "Stitching on the GPU" in self.capsys.readouterr().out
+        driver.write_text('{"ICD": {"library_path": "libnot_there.so.0"}}')
+        self.stitcher.check()
+        assert not self.stitcher.on_gpu and "no NVIDIA OpenGL driver" in self.capsys.readouterr().out
+
+    def test_cpu_by_setting(self):
+        self.stitcher = self.i.Stitcher("cpu")
+        self.stitcher.check()
+        assert "accel = cpu" in self.capsys.readouterr().out
+        assert self.stitch("")[0] == self.BOTH and [r[0] for r in self.runs] == ["cpu"]
 
 
 class TestDirectionAhead:
@@ -1018,6 +1147,19 @@ class TestMakingClipsAgain:
         with open(self.auto / "scene_scores_allcam.csv") as f:
             return {r["scene"]: (r["score"], r["offset_sec"], r["view"]) for r in csv.DictReader(f)}
 
+    def test_clips_stay_whatever_stitched_them(self):
+        self.scan("--accel", "cpu")
+        assert "accel" not in str(self.record()["clips"])
+        for accel in ("auto", "cpu"):
+            assert "6 clip(s) stay" in self.scan("--accel", accel) and not self.stitched
+
+    def test_a_window_that_was_not_stitched_is_tried_again(self):
+        usual = self.i.stitch_windows
+        self.mp.setattr(self.i, "stitch_windows", lambda *a: {0: usual(*a)[0]})
+        assert "Not all clips made" in self.scan() and len(self.record_rows()) == 3
+        self.mp.setattr(self.i, "stitch_windows", usual)
+        assert "3 clip(s) stay" in self.scan() and self.windows == [147.0] * 3
+
     def test_new_moments_for_a_side_do_not_move_the_rear_clip(self):
         self.scan()
         # Something close at 150 s, open at 200 s, and a rear moment better than the old one
@@ -1181,7 +1323,7 @@ class TestMakingClipsAgain:
         assert self.stitched == [self.stem(1)] and self.clip(1).exists()
 
     def test_every_line_of_a_recording_names_it(self):
-        lines = self.scan().split("recordings ready, 2 at once")[1].splitlines()
+        lines = self.scan().split("recordings ready, 3 at once")[1].splitlines()
         own = [ln for ln in lines if "clip " in ln or "stitching" in ln or "clips:" in ln]
         assert len(own) == 12 and all(ln.startswith("[VID_") for ln in own)
 
@@ -3764,6 +3906,68 @@ def _ff(*args):
     r = subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], capture_output=True)
     assert r.returncode == 0, r.stderr.decode()
     return r.stdout
+
+
+def _phone_recording(path, tracks="sound spatial", turned=False):
+    """A recording like an iPhone's. ffmpeg cannot write apac, so an AAC track gets its name."""
+    tracks = tracks.split()
+    _ff("-f", "lavfi", "-i", "testsrc2=s=64x36:r=30:d=2", "-f", "lavfi", "-i", "sine=1000:d=2:r=48000", "-map", "0:v",
+        *sum((["-map", "1:a"] for _ in tracks), []), *sum((["-disposition:a", "0"] for _ in tracks[:1]), []),
+        *sum(([f"-disposition:a:{i}", "default"] for i, t in enumerate(tracks) if t == "spatial"), []),
+        "-c:v", "libx264", "-c:a", "aac", "-f", "mp4", path)
+    if turned:
+        _ff("-display_rotation", "90", "-i", path, "-map", "0", "-c", "copy", "-f", "mp4", path.with_name("t.mov"))
+        path.with_name("t.mov").replace(path)
+    head, *entries = path.read_bytes().split(b"mp4a")
+    assert len(entries) == len(tracks)
+    path.write_bytes(head + b"".join(b"apac" + e.replace(b"esds", b"free", 1) if t == "spatial" else b"mp4a" + e
+                                     for t, e in zip(tracks, entries)))
+
+
+def _streams(path):
+    import subprocess
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", path],
+                         capture_output=True, text=True).stdout
+    return out.split()
+
+
+@needs_ffmpeg
+class TestPhoneSound:
+    CUT = ["-c:v", "libx264", "-c:a", "aac"]
+
+    @pytest.mark.parametrize("tracks, sound", [("sound spatial", ["aac"]), ("spatial sound", ["aac"]),
+                                               ("spatial", []), ("", []), ("sound", ["aac"])])
+    def test_a_recording_is_cut_with_the_sound_it_has(self, tmp_path, tracks, sound):
+        from media_probe import picture_and_sound
+        src, out = tmp_path / "IMG_1.mov", tmp_path / "clip.mp4"
+        _phone_recording(src, tracks)
+        for codecs in (self.CUT, ["-c", "copy"]):
+            _ff("-i", src, *picture_and_sound(src), *codecs, out)
+            assert _streams(out) == ["h264,64,36", *sound]
+        if "sound" in tracks:
+            assert np.abs(np.frombuffer(_ff("-i", out, "-f", "s16le", "-"), np.int16)).max() > 1000
+
+    def test_the_scan_cuts_it_the_right_way_up(self, tmp_path, clip_scan, monkeypatch):
+        """The very command of the scan; only the NVIDIA parts are swapped, tests have no card."""
+        run = clip_scan.subprocess.run
+
+        def without_a_card(cmd, **k):
+            swap = {"h264_nvenc": "libx264", "-cq:v": "-crf", "p4": "fast"}
+            cmd = [swap.get(c, c) for c in cmd]
+            if "-hwaccel" in cmd:
+                del cmd[(i := cmd.index("-hwaccel")):i + 2]
+            return run(cmd, **k)
+        monkeypatch.setattr(clip_scan.subprocess, "run", without_a_card)
+        for tracks, sound in (("sound spatial", ["aac"]), ("", [])):
+            src = tmp_path / f"{len(tracks)}.mov"
+            _phone_recording(src, tracks, turned=True)
+            assert clip_scan._extract_clip(src, 0.5, 1.0, tmp_path / "c.mp4")
+            assert _streams(tmp_path / "c.mp4") == ["h264,36,64", *sound]
+
+    def test_every_place_that_cuts_recordings_asks(self):
+        src = Path(__file__).resolve().parent.parent / "src"
+        uses = {f: (src / f).read_text().count("*picture_and_sound(") for f in ("clip_scan.py", "pipeline.py", "make_shorts.py")}
+        assert uses == {"clip_scan.py": 1, "pipeline.py": 3, "make_shorts.py": 1}
 
 
 def _packet_times(path):
